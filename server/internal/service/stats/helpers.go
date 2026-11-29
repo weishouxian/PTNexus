@@ -2,8 +2,19 @@ package stats
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
 )
+
+// rawRetentionStart 返回原始采样表（traffic_stats）仍保留数据的起点：3 天前的 0 点。
+// 与 repository.AggregateHourlyTraffic 的删除下限（safeCutoff）保持同一口径，
+// 图表做「小时表 + 原始表」拼接时必须以它为界，否则会漏掉
+// 「3 天前 0 点 ~ 72 小时前」这段：小时表还没聚合、原始表又不在查询窗口里。
+func rawRetentionStart(now time.Time) time.Time {
+	day := now.AddDate(0, 0, -3)
+	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, now.Location())
+}
 
 func (s *Service) enabledDownloaders() []map[string]any {
 	cfg := s.cfg.Get()
@@ -72,6 +83,29 @@ func toBool(value any, fallback bool) bool {
 		return typed != 0
 	case float64:
 		return typed != 0
+	default:
+		return fallback
+	}
+}
+
+func toInt(value any, fallback int) int {
+	switch typed := value.(type) {
+	case int:
+		return typed
+	case int64:
+		return int(typed)
+	case float64:
+		return int(typed)
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		if trimmed == "" {
+			return fallback
+		}
+		parsed, err := strconv.Atoi(trimmed)
+		if err != nil {
+			return fallback
+		}
+		return parsed
 	default:
 		return fallback
 	}

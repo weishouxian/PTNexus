@@ -181,6 +181,14 @@ func PublishYemaPT(input publisher.PublishInput) (publisher.PublishResult, error
 		std = s
 	}
 
+	// 站点硬性要求：种子的「动画」属性由标签表达（tag.动画 / tag.动漫），源站类型往往仍是
+	// 电影或剧集，直接按源站类型发会被站点判成分类不符，故命中动画标签后强制归入「动漫」。
+	categorySource := strings.TrimSpace(toStringAny(std["type"], ""))
+	animationTagged := hasAnimationTag(input.UploadData)
+	if animationTagged {
+		categorySource = "category.animation"
+	}
+
 	poster := stripYemaPTImageTags(resolveUploadSection(input.UploadData, "poster"))
 	// imdb 参数必须是纯数字：yemapt 的 imdb 字段不接受 tt 前缀、也不接受完整链接
 	// （站点详情实测返回 "imdb":"0206013"，对应 https://www.imdb.com/title/tt0206013/）。
@@ -207,7 +215,7 @@ func PublishYemaPT(input publisher.PublishInput) (publisher.PublishResult, error
 		"shortDesc":  strings.TrimSpace(input.Subtitle),
 		"longDesc":   normalizeYemaPTDescription(strings.TrimSpace(input.Description)),
 		"mediaInfo":  strings.TrimSpace(input.MediaInfo),
-		"categoryId": pick("分类(categoryId)", cfg.Category, toStringAny(std["type"], ""), cfg.Defaults.Category),
+		"categoryId": pick("分类(categoryId)", cfg.Category, categorySource, cfg.Defaults.Category),
 		"medium":     pick("媒介(medium)", cfg.Medium, normalizeYemaPTParam(toStringAny(std["medium"], ""), "medium."), cfg.Defaults.Medium),
 		"standard":   pick("分辨率(standard)", cfg.Standard, normalizeYemaPTParam(toStringAny(std["resolution"], ""), "resolution.r"), cfg.Defaults.Standard),
 		"codec":      pick("视频编码(codec)", cfg.Codec, strings.ToLower(strings.TrimSpace(toStringAny(std["video_codec"], ""))), cfg.Defaults.Codec),
@@ -242,6 +250,12 @@ func PublishYemaPT(input publisher.PublishInput) (publisher.PublishResult, error
 		fmt.Sprintf("外链字段: imdb=%q douban=%q（imdb 只发纯数字，已去掉 tt 前缀）", imdb, douban),
 	}
 	logLines = append(logLines, fallbackNotes...)
+	if animationTagged {
+		logLines = append(logLines, fmt.Sprintf(
+			"分类纠偏: 种子带「动画/动漫」标签，按站点要求强制归入 动漫(categoryId=%s)，忽略源站类型 %q",
+			textFields["categoryId"], strings.TrimSpace(toStringAny(std["type"], "")),
+		))
+	}
 
 	publishURL, downloadURL, attemptDetail, publishErr := postYemaPTTorrent(uploadURL, baseURL, cookie, textFields, tagIDs, torrentBytes, filepath.Base(torrentPath))
 	if strings.TrimSpace(attemptDetail) != "" {

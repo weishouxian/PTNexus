@@ -92,6 +92,14 @@ func (m *SchemaManager) EnsureSchema() error {
 		return fmt.Errorf("创建站点账号日快照表失败: %w", err)
 	}
 
+	// 任务级自动领取计划与执行日志（site_task_configs / site_task_logs）。
+	if err := NewSiteTaskConfigRepository(m.store).Migrate(); err != nil {
+		return fmt.Errorf("创建任务级自动领取表失败: %w", err)
+	}
+	if err := NewSiteTaskRepository(m.store).Migrate(); err != nil {
+		return fmt.Errorf("创建自动领取任务表失败: %w", err)
+	}
+
 	for tableName, columns := range m.columnSpecs() {
 		if err := m.ensureTableColumns(tableName, columns); err != nil {
 			return err
@@ -119,6 +127,9 @@ func (m *SchemaManager) EnsureSchema() error {
 	if err := m.backfillPublishLogHashes(); err != nil {
 		logx.Warnf(schemaLogModule, "回填 publish_logs.hash 失败 err=%v", err)
 	}
+	if err := m.backfillTorrentFirstSeen(); err != nil {
+		logx.Warnf(schemaLogModule, "回填 torrents.first_seen 失败 err=%v", err)
+	}
 
 	logx.Infof(schemaLogModule, "数据库结构校验完成 db_type=%s", m.store.DBType)
 	return nil
@@ -127,6 +138,38 @@ func (m *SchemaManager) EnsureSchema() error {
 // publishLogHashBackfillBatch 为回填 publish_logs.hash 的单批更新条数。
 // 按主键 IN 批量更新，单批过大在部分驱动上会触发占位符数量上限。
 const publishLogHashBackfillBatch = 500
+
+// backfillTorrentFirstSeen 为升级前的存量种子补「首次收录时间」。
+// 参数/返回：无入参；返回更新错误。
+// 失败场景：数据库更新失败时返回 error。
+// 副作用：把 first_seen 为空的行写成 last_seen。
+//
+// 为什么用 last_seen 兜底：升级前根本没有记首次入库时间，唯一能确定的是
+// 「最近一次同步时它已经在库里」。补成 last_seen 至少保证「添加时间」列有值、
+// 可排序；新种子从这次升级起是精确值（首次插入时写入，之后不再覆盖）。
+func (m *SchemaManager) backfillTorrentFirstSeen() error {
+	if m == nil || m.store == nil || m.store.DB == nil {
+		return nil
+	}
+	// 先判是否有待补行：补完之后每次启动都只是这一条 COUNT，不会反复全表 UPDATE。
+	type countRow struct {
+		Total int64 `gorm:"column:total"`
+	}
+	pending := countRow{}
+	if err := m.store.DB.Raw(`
+		SELECT COUNT(*) AS total FROM torrents
+		WHERE first_seen IS NULL AND last_seen IS NOT NULL
+	`).Scan(&pending).Error; err != nil {
+		return err
+	}
+	if pending.Total == 0 {
+		return nil
+	}
+	return m.store.DB.Exec(`
+		UPDATE torrents SET first_seen = last_seen
+		WHERE first_seen IS NULL AND last_seen IS NOT NULL
+	`).Error
+}
 
 // backfillPublishLogHashes 为历史发布日志回填 hash，供「一种多站」列表关联发布状态。
 // 参数/返回：无入参；返回查询或更新错误。
@@ -520,6 +563,7 @@ func (m *SchemaManager) createTableSQLs() []string {
 				details TEXT,
 				downloader_id VARCHAR(64) NOT NULL,
 				last_seen DATETIME NOT NULL,
+				first_seen DATETIME NULL,
 				iyuu_last_check DATETIME NULL,
 				seeders INT DEFAULT 0,
 				is_hidden TINYINT(1) NOT NULL DEFAULT 0,
@@ -767,6 +811,7 @@ func (m *SchemaManager) createTableSQLs() []string {
 				details TEXT,
 				downloader_id VARCHAR(64) NOT NULL,
 				last_seen TIMESTAMP NOT NULL,
+				first_seen TIMESTAMP NULL,
 				iyuu_last_check TIMESTAMP NULL,
 				seeders INTEGER DEFAULT 0,
 				is_hidden INTEGER NOT NULL DEFAULT 0,
@@ -1011,6 +1056,7 @@ func (m *SchemaManager) createTableSQLs() []string {
 				details TEXT,
 				downloader_id TEXT NOT NULL,
 				last_seen TEXT NOT NULL,
+				first_seen TEXT NULL,
 				iyuu_last_check TEXT NULL,
 				seeders INTEGER DEFAULT 0,
 				is_hidden INTEGER NOT NULL DEFAULT 0,
@@ -1290,6 +1336,9 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			{name: "details", definition: map[string]string{"sqlite": "TEXT", "mysql": "TEXT", "postgresql": "TEXT"}},
 			{name: "downloader_id", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "VARCHAR(64) NOT NULL", "postgresql": "VARCHAR(64) NOT NULL"}},
 			{name: "last_seen", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "DATETIME NOT NULL", "postgresql": "TIMESTAMP NOT NULL"}},
+			// first_seen 是种子第一次被同步进库的时间（「添加时间」列，可按它排序）。
+			// 只在首次插入时写入，之后同步不再覆盖；允许为空是为了兼容升级前的存量行。
+			{name: "first_seen", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
 			{name: "iyuu_last_check", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
 			{name: "seeders", definition: map[string]string{"sqlite": "INTEGER DEFAULT 0", "mysql": "INT DEFAULT 0", "postgresql": "INTEGER DEFAULT 0"}},
 			{name: "is_hidden", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},

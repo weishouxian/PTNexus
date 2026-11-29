@@ -76,6 +76,18 @@ func (h *Handler) PublishQueueDeleteTask(c *gin.Context) {
 	c.JSON(status, result)
 }
 
+// PublishQueueClearFinished 清空已结束的发布队列记录（保留待发布与在途任务）。
+// 参数/返回：无参数；返回删除条数与状态码。
+// 失败场景：队列服务未初始化或删除失败返回 500。
+// 副作用：删除 publish_queue_tasks 中 success/failed/cancelled/exists 的行。
+func (h *Handler) PublishQueueClearFinished(c *gin.Context) {
+	result, status := h.service.ClearFinishedPublishTasks()
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, result)
+}
+
 // PublishQueuePublishNow 跳过排队等待，把一条 queued 队列任务立刻交给后台队列执行。
 // 参数/返回：queue_task_id 从 URL 参数读取；返回操作结果与状态码。
 // 失败场景：任务不存在返回 404，任务非 queued 返回 409，参数非法返回 400，队列未开启返回 400。

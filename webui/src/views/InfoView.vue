@@ -1,20 +1,50 @@
 <template>
   <div class="info-view-container" v-loading="areSettingsLoading">
+    <!-- 流量采集设置：是否采集下载器流量 + 拉取频率 -->
+    <div class="collect-bar glass-card glass-rounded">
+      <div class="collect-item">
+        <span class="collect-label">流量采集</span>
+        <el-switch
+          v-model="trafficCollectEnabled"
+          :loading="isSavingCollect"
+          inline-prompt
+          active-text="开"
+          inactive-text="关"
+          @change="saveCollectSettings"
+        />
+      </div>
+      <div class="collect-item">
+        <span class="collect-label">拉取频率</span>
+        <el-input-number
+          v-model="trafficCollectIntervalMinutes"
+          :min="1"
+          :max="1440"
+          :step="1"
+          :disabled="!trafficCollectEnabled"
+          controls-position="right"
+          size="small"
+          class="collect-interval-input"
+          @change="saveCollectSettings"
+        />
+        <span class="collect-unit">分钟</span>
+      </div>
+      <el-tooltip
+        content="关闭后不再请求下载器，图表不再产生新数据；开启后按设定频率拉取一次累计流量与瞬时速率，最小 1 分钟。"
+        placement="bottom"
+        :hide-after="0"
+      >
+        <span class="collect-status" :class="{ off: !trafficCollectEnabled }">
+          {{ collectStatusText }}
+        </span>
+      </el-tooltip>
+    </div>
+
     <!-- 速率图表 -->
     <div class="chart-card glass-card glass-rounded">
       <div class="chart-header">
         <!-- 左侧：时间段筛选 -->
         <div class="header-left-controls">
           <div class="button-group date-range-group">
-            <!-- [修改] 为“近1分钟”按钮添加禁用状态和提示 -->
-            <el-tooltip content="请在设置页面开启“实时速率”以使用此功能" :disabled="isRealtimeSpeedEnabled" placement="top">
-              <div class="button-wrapper">
-                <button @click="changeSpeedMode('last_1_min')" :class="{ active: speedDisplayMode === 'last_1_min' }"
-                  :disabled="!isRealtimeSpeedEnabled">
-                  近1分钟
-                </button>
-              </div>
-            </el-tooltip>
             <button @click="changeSpeedMode('today')" :class="{ active: speedDisplayMode === 'today' }">
               今日
             </button>
@@ -82,11 +112,9 @@
         <!-- 左侧：时间段筛选 -->
         <div class="header-left-controls">
           <div class="button-group date-range-group">
-            <button @click="changeTrafficMode('today')" :class="{ active: trafficDisplayMode === 'today' }">
-              今日
-            </button>
-            <button @click="changeTrafficMode('yesterday')" :class="{ active: trafficDisplayMode === 'yesterday' }">
-              昨日
+            <button @click="changeTrafficMode('last_7_days')"
+              :class="{ active: trafficDisplayMode === 'last_7_days' }">
+              近7日
             </button>
             <button @click="changeTrafficMode('this_week')" :class="{ active: trafficDisplayMode === 'this_week' }">
               本周
@@ -163,9 +191,9 @@ import { ElTooltip } from 'element-plus'
 import { ElMessage } from '@/utils/uiNotify'
 
 const displayModeTextMap = {
-  last_1_min: '近1分钟',
   today: '今日',
   yesterday: '昨日',
+  last_7_days: '近7日',
   this_week: '本周',
   last_week: '上周',
   this_month: '本月',
@@ -174,9 +202,13 @@ const displayModeTextMap = {
   all: '全部',
 } as const
 
-type SpeedDisplayMode = Exclude<keyof typeof displayModeTextMap, 'this_year'>
-type TrafficDisplayMode = Exclude<keyof typeof displayModeTextMap, 'last_1_min'>
+// 速率图保留「今日/昨日」的小时级视图，不支持按天的「近7日」；数据量图则相反，去掉日级太短的档位。
+type SpeedDisplayMode = Exclude<keyof typeof displayModeTextMap, 'this_year' | 'last_7_days'>
+type TrafficDisplayMode = Exclude<keyof typeof displayModeTextMap, 'today' | 'yesterday'>
 type VisibilityMode = 'all' | 'upload' | 'download'
+
+const DEFAULT_COLLECT_INTERVAL_MINUTES = 30
+const MAX_COLLECT_INTERVAL_MINUTES = 1440
 
 type DownloaderMeta = { id: string; name: string }
 type SpeedLegendArrow = '↑' | '↓'
@@ -237,12 +269,9 @@ const speedChart = ref<HTMLElement | null>(null)
 const trafficChart = ref<HTMLElement | null>(null)
 let speedChartInstance: EChartsType | null = null
 let trafficChartInstance: EChartsType | null = null
-let speedUpdateTimer: ReturnType<typeof setInterval> | null = null
-let isMouseOverChart = false
-let lastTooltipDataIndex: number | null = null
 
-const speedDisplayMode = ref<SpeedDisplayMode>('last_1_min')
-const trafficDisplayMode = ref<TrafficDisplayMode>('today')
+const speedDisplayMode = ref<SpeedDisplayMode>('today')
+const trafficDisplayMode = ref<TrafficDisplayMode>('last_7_days')
 
 const speedChartVisibilityMode = ref<VisibilityMode>('all')
 const trafficChartVisibilityMode = ref<VisibilityMode>('all')
@@ -251,8 +280,19 @@ const speedChartDownloaders = ref<DownloaderMeta[]>([])
 const speedChartLegendItems = ref<SpeedLegendItem[]>([])
 const trafficChartLegendItems = ref<TrafficLegendItem[]>([])
 
-const isRealtimeSpeedEnabled = ref(false)
+const trafficCollectEnabled = ref(false)
+const trafficCollectIntervalMinutes = ref(DEFAULT_COLLECT_INTERVAL_MINUTES)
+// 最后一次成功采样时间，用于关闭采集时明确「数据停在哪一刻」。
+const lastSampleAt = ref('')
+const isSavingCollect = ref(false)
 const areSettingsLoading = ref(true)
+
+const collectStatusText = computed(() => {
+  if (trafficCollectEnabled.value) {
+    return `采集中（每 ${trafficCollectIntervalMinutes.value} 分钟）`
+  }
+  return lastSampleAt.value ? `已关闭 · 数据停止于 ${lastSampleAt.value}` : '已关闭 · 尚无采样数据'
+})
 
 const speedDisplayModeButtonText = computed(() => `(${displayModeTextMap[speedDisplayMode.value]})`)
 const trafficDisplayModeButtonText = computed(
@@ -371,14 +411,59 @@ const syncChartViewportOptions = () => {
 }
 
 // --- App Settings Fetching ---
+// 采集状态走 /api/traffic_collect_status：同时给出开关、频率与最后一次采样时间。
 const fetchAppSettings = async () => {
   try {
-    const { data } = await axios.get<{ realtime_speed_enabled?: boolean }>('/api/settings')
-    isRealtimeSpeedEnabled.value = data.realtime_speed_enabled === true
+    const { data } = await axios.get<{
+      enabled?: boolean
+      interval_minutes?: number
+      last_sample_at?: string
+    }>('/api/traffic_collect_status')
+    trafficCollectEnabled.value = data.enabled === true
+    const minutes = Number(data.interval_minutes)
+    trafficCollectIntervalMinutes.value =
+      Number.isFinite(minutes) && minutes >= 1
+        ? Math.min(Math.round(minutes), MAX_COLLECT_INTERVAL_MINUTES)
+        : DEFAULT_COLLECT_INTERVAL_MINUTES
+    lastSampleAt.value = typeof data.last_sample_at === 'string' ? data.last_sample_at : ''
   } catch (caught: unknown) {
     console.error('获取应用设置失败:', caught)
     ElMessage.error('获取应用设置失败，部分功能可能不正常。')
-    isRealtimeSpeedEnabled.value = false
+    trafficCollectEnabled.value = false
+    trafficCollectIntervalMinutes.value = DEFAULT_COLLECT_INTERVAL_MINUTES
+    lastSampleAt.value = ''
+  }
+}
+
+// 保存流量采集开关与拉取频率：只提交这两项，后端按 key 合并，不影响下载器等其它设置。
+const saveCollectSettings = async () => {
+  if (isSavingCollect.value) return
+  // 输入框被清空时 v-model 会是 null/NaN，这里先收敛回合法值再提交。
+  const minutes = Number(trafficCollectIntervalMinutes.value)
+  if (!Number.isFinite(minutes) || minutes < 1) {
+    trafficCollectIntervalMinutes.value = DEFAULT_COLLECT_INTERVAL_MINUTES
+  } else {
+    trafficCollectIntervalMinutes.value = Math.min(Math.round(minutes), MAX_COLLECT_INTERVAL_MINUTES)
+  }
+  isSavingCollect.value = true
+  try {
+    await axios.post('/api/settings', {
+      traffic_collect_enabled: trafficCollectEnabled.value,
+      traffic_collect_interval_minutes: trafficCollectIntervalMinutes.value,
+    })
+    ElMessage.success(
+      trafficCollectEnabled.value
+        ? `已开启流量采集，每 ${trafficCollectIntervalMinutes.value} 分钟拉取一次`
+        : '已关闭流量采集，不再请求下载器',
+    )
+    // 回读一次以拿到最新采样时间（关闭后「数据停止于」需要它）。
+    await fetchAppSettings()
+  } catch (caught: unknown) {
+    console.error('保存流量采集设置失败:', caught)
+    ElMessage.error('保存流量采集设置失败')
+    await fetchAppSettings()
+  } finally {
+    isSavingCollect.value = false
   }
 }
 
@@ -468,16 +553,6 @@ const initSpeedChart = () => {
         ...item,
         disabled: selected[item.fullName] === false,
       }))
-    })
-    speedChartInstance.on('mouseover', () => (isMouseOverChart = true))
-    speedChartInstance.on('mouseout', () => {
-      isMouseOverChart = false
-      lastTooltipDataIndex = null
-    })
-    speedChartInstance.on('mousemove', (params: unknown) => {
-      if (isRecord(params) && typeof params.dataIndex === 'number') {
-        lastTooltipDataIndex = params.dataIndex
-      }
     })
   }
 }
@@ -609,13 +684,13 @@ type TrafficLabelSeriesOption = {
 
 type TrafficSeriesOption = TrafficBarSeriesOption | TrafficLabelSeriesOption
 
-const fetchSpeedData = async (mode: SpeedDisplayMode, isPeriodicUpdate: boolean = false) => {
+const fetchSpeedData = async (mode: SpeedDisplayMode) => {
   if (!speedChartInstance) return
-  if (!isPeriodicUpdate) speedChartInstance.showLoading()
+  speedChartInstance.showLoading()
   try {
-    const endpoint = mode === 'last_1_min' ? '/api/recent_speed_data' : '/api/speed_chart_data'
-    const params = mode === 'last_1_min' ? { seconds: 60 } : { range: mode }
-    const { data } = await axios.get<SpeedApiResponse>(endpoint, { params })
+    const { data } = await axios.get<SpeedApiResponse>('/api/speed_chart_data', {
+      params: { range: mode },
+    })
 
     speedChartDownloaders.value = Array.isArray(data.downloaders) ? data.downloaders : []
     const series: SpeedLineSeriesOption[] = []
@@ -732,23 +807,13 @@ const fetchSpeedData = async (mode: SpeedDisplayMode, isPeriodicUpdate: boolean 
     applyChartDataZoom(speedChartInstance, data.labels.length, SPEED_MOBILE_VISIBLE_POINTS)
 
     changeSpeedVisibility(speedChartVisibilityMode.value, true)
-    if (!isPeriodicUpdate) {
-      nextTick(() => {
-        speedChartInstance?.resize()
-      })
-    }
-
-    if (isPeriodicUpdate && isMouseOverChart && lastTooltipDataIndex !== null) {
-      speedChartInstance.dispatchAction({
-        type: 'showTip',
-        seriesIndex: 0,
-        dataIndex: lastTooltipDataIndex,
-      })
-    }
+    nextTick(() => {
+      speedChartInstance?.resize()
+    })
   } catch (caught: unknown) {
     console.error('获取速率数据失败:', caught)
   } finally {
-    if (!isPeriodicUpdate) speedChartInstance.hideLoading()
+    speedChartInstance.hideLoading()
   }
 }
 
@@ -927,18 +992,8 @@ const fetchTrafficData = async (range: TrafficDisplayMode) => {
 
 // --- Event Handlers ---
 const changeSpeedMode = (mode: SpeedDisplayMode) => {
-  if (speedUpdateTimer) {
-    clearInterval(speedUpdateTimer)
-    speedUpdateTimer = null
-  }
   speedDisplayMode.value = mode
   fetchSpeedData(mode)
-
-  if (mode === 'last_1_min' && isRealtimeSpeedEnabled.value) {
-    speedUpdateTimer = setInterval(() => {
-      fetchSpeedData(mode, true)
-    }, 1000)
-  }
 }
 const changeTrafficMode = (range: TrafficDisplayMode) => {
   trafficDisplayMode.value = range
@@ -1017,10 +1072,6 @@ onMounted(async () => {
   areSettingsLoading.value = true
   await fetchAppSettings()
 
-  if (!isRealtimeSpeedEnabled.value && speedDisplayMode.value === 'last_1_min') {
-    speedDisplayMode.value = 'today'
-  }
-
   await nextTick()
 
   initSpeedChart()
@@ -1033,9 +1084,6 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
-  if (speedUpdateTimer) {
-    clearInterval(speedUpdateTimer)
-  }
   window.removeEventListener('resize', handleWindowResize)
 })
 </script>
@@ -1048,6 +1096,47 @@ onUnmounted(() => {
   flex-direction: column;
   gap: 20px;
   box-sizing: border-box;
+}
+
+.collect-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 24px;
+  padding: 10px 16px;
+  flex-shrink: 0;
+}
+
+.collect-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.collect-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #333;
+}
+
+.collect-unit {
+  font-size: 12px;
+  color: #666;
+}
+
+.collect-interval-input {
+  width: 110px;
+}
+
+.collect-status {
+  margin-left: auto;
+  font-size: 12px;
+  color: #67c23a;
+  cursor: default;
+}
+
+.collect-status.off {
+  color: #909399;
 }
 
 .chart-card {
@@ -1154,11 +1243,6 @@ onUnmounted(() => {
   background-color: #007bff;
   color: white;
   border-color: #007bff;
-}
-
-/* [新增] 禁用按钮提示的包裹层样式 */
-.button-wrapper {
-  display: inline-block;
 }
 
 .custom-legend-container {
@@ -1341,10 +1425,6 @@ onUnmounted(() => {
 
   .visibility-group button {
     padding: 6px 8px;
-  }
-
-  .button-wrapper {
-    flex-shrink: 0;
   }
 
   .custom-legend-container {

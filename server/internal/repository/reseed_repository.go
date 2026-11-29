@@ -3,6 +3,8 @@ package repository
 import (
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 // ReseedRecord 表示一条 IYUU 辅种记录（每次「资源 × 目标站」一行）。
@@ -113,6 +115,22 @@ func (r *ReseedRepository) List(filter ReseedRecordFilter) ([]ReseedRecord, int6
 	rows := make([]ReseedRecord, 0, pageSize)
 	err := query.Order("id DESC").Offset((page - 1) * pageSize).Limit(pageSize).Find(&rows).Error
 	return rows, total, err
+}
+
+// Clear 清空全部辅种记录，返回删除的行数。
+// 参数/返回：无参数；返回受影响行数。
+// 失败场景：数据库执行失败。
+// 副作用：清空 reseed_records 表。
+//
+// 只删本地的历史流水，不碰下载器：辅种时种子由下载器自己持有，
+// 记录表只是「做过什么」的台账，删了不会让做种中断，也不会重下。
+// GORM 默认拒绝无条件的全表删除，这里显式放开。
+func (r *ReseedRepository) Clear() (int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return 0, nil
+	}
+	res := r.store.DB.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(&ReseedRecord{})
+	return res.RowsAffected, res.Error
 }
 
 // ExistsSeeded 判断某资源在指定站点是否已有真实做种记录（排除「未做种」占位行）。

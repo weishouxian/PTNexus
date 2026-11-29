@@ -62,6 +62,11 @@ const router = createRouter({
       component: () => import('../views/SiteDataView.vue'),
     },
     {
+      path: '/auto-task',
+      name: 'auto-task',
+      component: () => import('../views/AutoTaskView.vue'),
+    },
+    {
       path: '/resource-info',
       name: 'resource-info',
       component: () => import('../views/ResourceInfoView.vue'),

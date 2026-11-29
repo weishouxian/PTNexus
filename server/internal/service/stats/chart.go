@@ -25,7 +25,7 @@ func (s *Service) GetChartData(rangeKey string) (map[string]any, error) {
 			return nil, err
 		}
 
-		recentThreshold := now.Add(-3 * 24 * time.Hour)
+		recentThreshold := rawRetentionStart(now)
 		recentStart := recentThreshold
 		if start.After(recentThreshold) {
 			recentStart = start

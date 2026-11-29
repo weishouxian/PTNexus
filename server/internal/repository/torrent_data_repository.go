@@ -35,6 +35,8 @@ type TorrentRecord struct {
 	Details      *string
 	Downloader   string
 	LastSeen     string
+	// FirstSeen 是种子首次被同步进库的时间（列表「添加时间」列）。
+	FirstSeen    string
 	IYUULast     string
 	Seeders      int64
 	OfficialSite string
@@ -374,7 +376,7 @@ func (r *TorrentDataRepository) UpdateIYUUCheckAndFillDetails(name string, size 
 
 func (r *TorrentDataRepository) ListTorrents(onlyCompleted bool) ([]TorrentRecord, error) {
 	groupColumn := r.store.GroupColumn()
-	query := "SELECT hash, name, save_path, size, progress, state, sites, " + groupColumn + " AS torrent_group, official_site, details, downloader_id AS downloader, last_seen, iyuu_last_check AS iyuu_last, seeders FROM torrents WHERE state != ? AND (is_hidden = 0 OR is_hidden IS NULL)"
+	query := "SELECT hash, name, save_path, size, progress, state, sites, " + groupColumn + " AS torrent_group, official_site, details, downloader_id AS downloader, last_seen, first_seen, iyuu_last_check AS iyuu_last, seeders FROM torrents WHERE state != ? AND (is_hidden = 0 OR is_hidden IS NULL)"
 	args := []any{"不存在"}
 	if onlyCompleted {
 		query += " AND progress >= 100"

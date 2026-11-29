@@ -266,3 +266,12 @@ mappings:
     "tag.AI修复": "31"
     "tag.最佳影片": "30"
     "default": null
+
+# 标签决定分类：带动画/动漫标签的种子强制归入「Cartoon」分类（站点硬性要求）。
+# 站点用标签表达动画属性，源站类型字段未必是动画（常见是电视剧/电影），因此命中标签后
+# 优先于按源站类型解析出的分类；标准值再经 mappings.type 换算为 405。
+type_by_tag:
+  "tag.动画": "category.animation"
+  "tag.动漫": "category.animation"
+  "tag.Anime": "category.animation"
+  "tag.Animation": "category.animation"

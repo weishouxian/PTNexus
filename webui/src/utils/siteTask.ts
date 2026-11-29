@@ -1,0 +1,239 @@
+// 站点任务（自动领取任务）共享类型与纯函数。
+//
+// 为什么单独抽：站点任务页要把同一批任务状态、间隔单位与排期时间口径用在
+// 列表、弹窗与计划预览多处，散在页面里复制会慢慢漂移。
+
+/** 站点侧任务状态。 */
+export type TaskStatus = 'claimable' | 'claimed' | 'running' | 'unknown'
+
+/** 站点侧任务快照（解析 /task.php 得到）。 */
+export type SiteTaskItem = {
+  id: string
+  name: string
+  status: TaskStatus
+  status_text: string
+  reward: string
+  progress: string
+  claim_kind: string
+  claimed_at: string
+  message: string
+  /** 站点任务表格的表头列名（按页面原样，如 名称/指标/开始时间/完成奖励星焱…）。 */
+  columns?: string[]
+  /** 各列的值，key 为 columns 里的列名。 */
+  fields?: Record<string, string>
+}
+
+/** 站点行：该站有哪些任务、上次抓取结果。 */
+export type SiteTaskRow = {
+  site_code: string
+  nickname: string
+  base_url: string
+  last_run_at: string
+  last_message: string
+  last_claimed: number
+  task_path: string
+  tasks_fetched_at: string
+  task_count: number
+  claimable_count: number
+  claimed_count: number
+  plan_count: number
+  running: boolean
+  tasks: SiteTaskItem[]
+}
+
+/** 任务计划行（已设置任务）。 */
+export type TaskPlanRow = {
+  id: number
+  site_code: string
+  nickname: string
+  task_id: string
+  task_name: string
+  enabled: boolean
+  first_run_at: string
+  interval_value: number
+  interval_unit: string
+  delay_minutes: number
+  next_run_at: string
+  /** 领取失败后的重试间隔（分钟）与最多重试次数；retry_max=0 表示不重试。 */
+  retry_interval_minutes: number
+  retry_max: number
+  /** 当前这一轮已经重试的次数（成功/跳过/重试用尽后清零）。 */
+  retry_count: number
+  last_run_at: string
+  last_status: string
+  last_message: string
+  last_claimed: number
+  task_status: TaskStatus | ''
+  task_status_text: string
+  task_reward: string
+  task_progress: string
+  task_requirement: string
+  task_found: boolean
+  running: boolean
+}
+
+/** 执行日志行。 */
+export type TaskLogRow = {
+  id: number
+  site_code: string
+  nickname: string
+  task_id: string
+  task_name: string
+  trigger_type: string
+  status: string
+  message: string
+  claimed: number
+  created_at: string
+}
+
+/** 从请求异常里取人类可读的原因。 */
+export const taskErrorReason = (error: unknown): string => {
+  const anyError = error as {
+    response?: { data?: { message?: string } }
+    message?: string
+  }
+  return anyError?.response?.data?.message || anyError?.message || '未知错误'
+}
+
+const pad = (input: number) => `${input}`.padStart(2, '0')
+
+export const formatDateTime = (value: Date): string =>
+  `${value.getFullYear()}-${pad(value.getMonth() + 1)}-${pad(value.getDate())} ${pad(
+    value.getHours(),
+  )}:${pad(value.getMinutes())}:${pad(value.getSeconds())}`
+
+export const nowText = (): string => formatDateTime(new Date())
+
+/** 解析后端时间串（按本地时区解释，只用于展示相对时间与预览）。 */
+export const parseTime = (value: string): Date | null => {
+  const normalized = (value || '').replace('T', ' ').trim().slice(0, 19)
+  if (!normalized) return null
+  const [datePart, timePart] = normalized.split(' ')
+  if (!datePart || !timePart) return null
+  const [year, month, day] = datePart.split('-').map(Number)
+  const [hour, minute, second] = timePart.split(':').map(Number)
+  if ([year, month, day, hour, minute, second].some((item) => Number.isNaN(item))) return null
+  return new Date(year, month - 1, day, hour, minute, second)
+}
+
+/**
+ * 在基准时间上加 n 个自然月，日超出目标月天数时夹到该月最后一天。
+ *
+ * 与后端 addMonthsClamped 同口径：用户设「每月 31 号」时，2 月落到 28/29、
+ * 3 月仍回 31 号；如果用固定 30 天步长，序列会逐月漂移。
+ */
+export const addMonthsClamped = (base: Date, months: number): Date => {
+  const target = new Date(base.getFullYear(), base.getMonth() + months, 1)
+  const lastDay = new Date(target.getFullYear(), target.getMonth() + 1, 0).getDate()
+  return new Date(
+    target.getFullYear(),
+    target.getMonth(),
+    Math.min(base.getDate(), lastDay),
+    base.getHours(),
+    base.getMinutes(),
+    base.getSeconds(),
+    base.getMilliseconds(),
+  )
+}
+
+/** 间隔单位的中文名（后端存 day/hour/month）。 */
+export const intervalUnitText = (unit?: string): string => {
+  if (unit === 'hour') return '小时'
+  if (unit === 'week') return '周'
+  if (unit === 'month') return '月'
+  return '天'
+}
+
+/** 「3 小时后 / 已过 2 天」这类相对时间标签。 */
+export const relativeLabel = (value: string): string => {
+  const target = parseTime(value)
+  if (!target) return ''
+  const diffMinutes = Math.round((target.getTime() - Date.now()) / 60_000)
+  const abs = Math.abs(diffMinutes)
+  if (abs < 1) return '即将执行'
+  const text =
+    abs >= 24 * 60
+      ? `${Math.floor(abs / (24 * 60))} 天 ${Math.floor((abs % (24 * 60)) / 60)} 小时`
+      : abs >= 60
+        ? `${Math.floor(abs / 60)} 小时 ${abs % 60} 分钟`
+        : `${abs} 分钟`
+  return diffMinutes > 0 ? `${text}后` : `已过 ${text}`
+}
+
+/** 任务在库里的稳定标识：有站点侧 id 用 id，没有则退回 name: 前缀（与后端 planKey 一致）。 */
+export const taskKey = (task: SiteTaskItem): string => {
+  const id = (task.id || '').trim()
+  return id || `name:${(task.name || '').trim()}`
+}
+
+export const taskStatusText = (status: TaskStatus | ''): string => {
+  switch (status) {
+    case 'claimable':
+      return '可领取'
+    case 'claimed':
+      return '已领取'
+    case 'running':
+      return '进行中'
+    default:
+      return '未识别'
+  }
+}
+
+/**
+ * 任务弹框里展示的状态文案。
+ *
+ * 站点页面的可领取状态，按钮文案本来就是「领取」（一个动词），直接透出会让人以为已经领过了；
+ * 弹框里统一显示「未领取」，跟「已领取 / 进行中」形成一组。
+ */
+export const taskStatusDisplayText = (status: TaskStatus | '', statusText: string): string => {
+  if (status === 'claimable') return '未领取'
+  return statusText || taskStatusText(status)
+}
+
+export const taskStatusTagType = (
+  status: TaskStatus | '',
+  found: boolean,
+): 'success' | 'warning' | 'info' | 'primary' | 'danger' => {
+  if (!found) return 'danger'
+  switch (status) {
+    case 'claimable':
+      return 'warning'
+    case 'claimed':
+      return 'success'
+    case 'running':
+      return 'primary'
+    default:
+      return 'info'
+  }
+}
+
+export const planTaskStatusText = (row: TaskPlanRow): string => {
+  if (!row.task_found) return '页面上没找到'
+  return row.task_status_text || taskStatusText(row.task_status)
+}
+
+export const logStatusText = (status: string): string => {
+  switch (status) {
+    case 'success':
+      return '成功'
+    case 'skip':
+      return '跳过'
+    case 'fail':
+      return '失败'
+    default:
+      return status || '—'
+  }
+}
+
+export const logStatusTagType = (status: string): 'success' | 'warning' | 'danger' | 'info' => {
+  switch (status) {
+    case 'success':
+      return 'success'
+    case 'skip':
+      return 'warning'
+    case 'fail':
+      return 'danger'
+    default:
+      return 'info'
+  }
+}

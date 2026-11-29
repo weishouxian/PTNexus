@@ -43,6 +43,7 @@ func ResolveBasicPublishMappings(siteCode string, uploadData map[string]any) map
 
 	apply("type", "category", strings.TrimSpace(toStringAnyBasic(standardized["type"], "")), "type", false)
 	applyTypeByTag(siteCfg, mapped, uploadData, standardized)
+	applyAnimationTypeSplit(siteCfg, mapped, uploadData, standardized)
 	apply("medium", "medium", strings.TrimSpace(toStringAnyBasic(standardized["medium"], "")), "medium", false)
 	apply("video_codec", "video_codec", strings.TrimSpace(toStringAnyBasic(standardized["video_codec"], "")), "codec", false)
 	apply("audio_codec", "audio_codec", strings.TrimSpace(toStringAnyBasic(standardized["audio_codec"], "")), "audiocodec", false)
@@ -95,6 +96,69 @@ func applyTypeByTag(siteCfg *SitePublishConfig, mapped map[string]string, upload
 			return
 		}
 	}
+}
+
+// applyAnimationTypeSplit 按"带动画标签 + 资源形态"细分站点的分类字段。
+// 参数/返回：siteCfg 提供 animation_type 三档取值；mapped 为待提交字段；uploadData/standardized 提供标签与原始类型；无返回。
+// 说明：部分站点把动漫拆成电影/剧集合集/剧集分集三档，而标准化 type 只有一个 category.animation
+// （如冬樱 422=动漫电影、423=动漫剧集(合集)、413=动漫剧集(分集)）。判定顺序：
+// 原类型为电影 → Movie；带"分集"标签 → Episode；其余 → Pack。命中后直接覆盖分类字段。
+// 该规则仅对"种子带动漫/动画标签"生效，非动画资源完全不受影响。
+// 失败场景：站点未配 animation_type、标签里没有动漫标记、对应档位取值为空时跳过（空档位不覆盖，避免清空已算好的分类）。
+// 副作用：直接改写 mapped 中的分类字段。
+func applyAnimationTypeSplit(siteCfg *SitePublishConfig, mapped map[string]string, uploadData map[string]any, standardized map[string]any) {
+	if mapped == nil || siteCfg == nil || siteCfg.AnimationType.isEmpty() {
+		return
+	}
+	allTags := collectAllTags(uploadData, standardized)
+	if !tagging.HasAnimationTag(allTags) {
+		return
+	}
+
+	field := "type"
+	if resolved := strings.TrimSpace(siteCfg.FormFields["category"]); resolved != "" {
+		field = resolved
+	}
+
+	originalType := strings.TrimSpace(toStringAnyBasic(standardized["type"], ""))
+	value := siteCfg.AnimationType.Pack
+	switch {
+	case isMovieTypeValue(originalType) && siteCfg.AnimationType.Movie != "":
+		value = siteCfg.AnimationType.Movie
+	case hasEpisodeTag(allTags) && siteCfg.AnimationType.Episode != "":
+		value = siteCfg.AnimationType.Episode
+	}
+	if strings.TrimSpace(value) == "" || strings.TrimSpace(field) == "" {
+		return
+	}
+	mapped[field] = strings.TrimSpace(value)
+}
+
+// isMovieTypeValue 判断标准化类型是否为电影类（电影/3D 电影）。
+// 参数/返回：value 为标准化 type 值；命中返回 true。
+// 失败场景：无。
+// 副作用：无。
+func isMovieTypeValue(value string) bool {
+	switch strings.ToLower(strings.TrimSpace(value)) {
+	case "category.movie", "category.movie_3d", "category.movies":
+		return true
+	default:
+		return false
+	}
+}
+
+// hasEpisodeTag 判断标签集合里是否含"分集"标记。
+// 参数/返回：tags 为标签集合；命中返回 true。
+// 失败场景：标签为空返回 false。
+// 副作用：无。
+func hasEpisodeTag(tags []string) bool {
+	for _, tag := range tags {
+		normalized := strings.ToLower(strings.TrimSpace(tag))
+		if normalized == "tag.分集" || normalized == "分集" {
+			return true
+		}
+	}
+	return false
 }
 
 // tagKeyCandidates 返回标签在映射表中的候选键，兼容带/不带 tag. 前缀两种写法。

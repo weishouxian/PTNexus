@@ -1,0 +1,2137 @@
+<template>
+  <div class="auto-task-view">
+    <div class="page-header glass-card glass-rounded">
+      <div class="header-main">
+        <div class="header-title">
+          <h2 class="page-title">自动领取任务</h2>
+          <span class="header-hint">
+            按站点读取 <code>/task.php</code>，可对单个任务设置开始时间、间隔与延后
+          </span>
+        </div>
+        <div class="header-actions">
+          <span class="header-stat">
+            有任务 <b>{{ taskSiteCount }}</b> 站 · 已设计划 <b>{{ plans.length }}</b> 个
+          </span>
+          <el-button :icon="Refresh" :loading="refreshing" @click="reloadAll">刷新</el-button>
+        </div>
+      </div>
+    </div>
+
+    <el-tabs v-model="activeTab" class="task-tabs" @tab-change="onTabChange">
+      <!-- ───────────── 站点任务 ───────────── -->
+      <el-tab-pane label="站点任务" name="sites">
+        <div class="tab-pane-body">
+          <div class="tab-toolbar glass-card glass-rounded">
+            <div class="toolbar-left">
+              <el-input
+                v-model="siteKeyword"
+                size="small"
+                clearable
+                placeholder="筛选站点"
+                class="search-input"
+              />
+              <el-switch v-model="showAllSites" size="small" active-text="显示全部站点" />
+            </div>
+          </div>
+
+          <div class="table-card glass-card glass-rounded">
+            <div class="card-head">
+              <div class="card-head-left">
+                <span class="card-title">站点任务</span>
+                <span class="card-hint">
+                  有任务 {{ taskSiteCount }} 站 / 共 {{ sites.length }} 站 · 正在执行
+                  {{ runningCount }}
+                </span>
+              </div>
+            </div>
+
+            <div class="table-body">
+              <el-table
+                v-if="!isMobile"
+                v-loading="loadingSites"
+                :data="filteredSites"
+                row-key="site_code"
+                border
+                height="100%"
+                size="small"
+              >
+                <template #empty>
+                  <el-empty description="当前没有站点抓到任务">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      :loading="runningAll"
+                      @click="runAllSites"
+                      >抓取全部站点</el-button
+                    >
+                    <p class="empty-hint">
+                      还没有任务快照时列表是空的；抓取完成后只有「确实有任务」的站点会留在这里。
+                    </p>
+                  </el-empty>
+                </template>
+
+                <el-table-column label="站点" min-width="170">
+                  <template #default="scope">
+                    <div class="site-cell">
+                      <a
+                        :href="taskPageUrl(scope.row) || undefined"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="site-name site-detail-link"
+                        :title="`在站点打开任务页：${taskPageUrl(scope.row) || '未配置站点域名'}`"
+                        >{{ scope.row.nickname || scope.row.site_code }}</a
+                      >
+                      <el-icon v-if="scope.row.running" class="is-loading running-icon">
+                        <Loading />
+                      </el-icon>
+                      <span class="site-code">{{ scope.row.site_code }}</span>
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="任务" width="200" align="center">
+                  <template #default="scope">
+                    <el-button
+                      v-if="scope.row.task_count > 0"
+                      link
+                      type="primary"
+                      size="small"
+                      @click="openTasks(scope.row)"
+                    >
+                      可领取
+                      <b :class="scope.row.claimable_count > 0 ? 'is-warn' : 'muted'">{{
+                        scope.row.claimable_count
+                      }}</b>
+                      / 共 {{ scope.row.task_count }}
+                    </el-button>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="已设计划" width="100" align="center">
+                  <template #default="scope">
+                    <el-tag
+                      v-if="scope.row.plan_count > 0"
+                      size="small"
+                      effect="light"
+                      type="success"
+                      >{{ scope.row.plan_count }} 个</el-tag
+                    >
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="最近抓取" width="175" align="center">
+                  <template #default="scope">
+                    <span class="time-text">{{ scope.row.tasks_fetched_at || '—' }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="上次抓取结果" min-width="220">
+                  <template #default="scope">
+                    <div class="result-cell">
+                      <span class="time-text">{{ scope.row.last_run_at || '—' }}</span>
+                      <el-tooltip
+                        v-if="scope.row.last_message"
+                        :content="scope.row.last_message"
+                        placement="top"
+                      >
+                        <span class="result-message">{{ scope.row.last_message }}</span>
+                      </el-tooltip>
+                      <span v-else-if="scope.row.last_run_at" class="muted">
+                        领取 {{ scope.row.last_claimed }} 个
+                      </span>
+                    </div>
+                  </template>
+                </el-table-column>
+              </el-table>
+
+              <div v-else v-loading="loadingSites" class="mobile-list">
+                <!-- 移动端卡片：表格列太多，手机上横向滚动看不全 -->
+                <el-empty
+                  v-if="!filteredSites.length"
+                  description="当前没有站点抓到任务"
+                  :image-size="60"
+                />
+                <div v-for="row in filteredSites" :key="row.site_code" class="mobile-card">
+                  <div class="mobile-card-head">
+                    <a
+                      :href="taskPageUrl(row) || undefined"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="mobile-card-title site-detail-link"
+                      :title="`在站点打开任务页：${taskPageUrl(row) || '未配置站点域名'}`"
+                      >{{ row.nickname || row.site_code }}</a
+                    >
+                    <el-icon v-if="row.running" class="is-loading running-icon">
+                      <Loading />
+                    </el-icon>
+                    <el-tag
+                      size="small"
+                      effect="light"
+                      :type="row.claimable_count > 0 ? 'warning' : 'info'"
+                      >可领取 {{ row.claimable_count }} / 共 {{ row.task_count }}</el-tag
+                    >
+                  </div>
+                  <div class="mobile-meta">
+                    <span>已设计划 {{ row.plan_count }}</span>
+                    <span>已领取 {{ row.claimed_count }}</span>
+                    <span>{{ row.tasks_fetched_at || '未抓取' }}</span>
+                  </div>
+                  <div v-if="row.last_message" class="mobile-note">{{ row.last_message }}</div>
+                  <div class="mobile-actions">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      plain
+                      :disabled="!row.task_count"
+                      @click="openTasks(row)"
+                      >任务列表</el-button
+                    >
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-tab-pane>
+
+      <!-- ───────────── 已设置任务 ───────────── -->
+      <el-tab-pane name="plans">
+        <template #label>
+          已设置任务
+          <el-badge v-if="plans.length" :value="plans.length" type="primary" class="tab-badge" />
+        </template>
+        <div class="tab-pane-body">
+          <div class="tab-toolbar glass-card glass-rounded">
+            <div class="toolbar-left">
+              <el-input
+                v-model="planKeyword"
+                size="small"
+                clearable
+                placeholder="筛选站点 / 任务"
+                class="search-input"
+              />
+              <el-switch v-model="onlyEnabledPlans" size="small" active-text="只看已启用" />
+            </div>
+            <div class="toolbar-right">
+              <span class="toolbar-hint">
+                第 1 次 = 开始时间，之后每轮推一个「间隔 + 延后」
+              </span>
+            </div>
+          </div>
+
+          <div class="table-card glass-card glass-rounded">
+            <div class="card-head">
+              <div class="card-head-left">
+                <span class="card-title">任务计划</span>
+                <span class="card-hint">
+                  共 {{ plans.length }} 个 · 已启用 {{ enabledPlanCount }} · 正在执行
+                  {{ runningPlanCount }}
+                </span>
+              </div>
+            </div>
+
+            <div class="table-body">
+              <el-table
+                v-if="!isMobile"
+                v-loading="loadingPlans"
+                :data="filteredPlans"
+                row-key="id"
+                border
+                height="100%"
+                size="small"
+              >
+                <template #empty>
+                  <el-empty description="还没有设置任何任务计划">
+                    <el-button size="small" type="primary" @click="activeTab = 'sites'"
+                      >去站点任务里选任务</el-button
+                    >
+                    <p class="empty-hint">
+                      在「站点任务」里点任务列的「可领取 N / 共 M」，再对具体任务设置计划。
+                    </p>
+                  </el-empty>
+                </template>
+
+                <el-table-column label="站点" min-width="150">
+                  <template #default="scope">
+                    <div class="site-cell">
+                      <a
+                        :href="taskPageUrl(scope.row) || undefined"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="site-name site-detail-link"
+                        :title="`在站点打开任务页：${taskPageUrl(scope.row) || '未配置站点域名'}`"
+                        >{{ scope.row.nickname || scope.row.site_code }}</a
+                      >
+                      <el-icon v-if="scope.row.running" class="is-loading running-icon">
+                        <Loading />
+                      </el-icon>
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="任务名称" min-width="200">
+                  <template #default="scope">
+                    <div class="plan-cell">
+                      <span class="plan-main">{{ scope.row.task_name || scope.row.task_id }}</span>
+                      <span v-if="scope.row.task_requirement" class="plan-sub"
+                        >指标 {{ scope.row.task_requirement }}</span
+                      >
+                      <span class="plan-sub">
+                        <template v-if="scope.row.task_reward"
+                          >奖励 {{ scope.row.task_reward }}</template
+                        >
+                        <template v-if="scope.row.task_progress">
+                          · 进度 {{ scope.row.task_progress }}
+                        </template>
+                      </span>
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="状态" width="190" align="center">
+                  <template #default="scope">
+                    <div class="status-cell">
+                      <el-switch
+                        v-model="scope.row.enabled"
+                        size="small"
+                        :disabled="scope.row.running"
+                        @change="onTogglePlan(scope.row)"
+                      />
+                      <el-tag
+                        size="small"
+                        effect="light"
+                        :type="taskStatusTagType(scope.row.task_status, scope.row.task_found)"
+                        >{{ planTaskStatusText(scope.row) }}</el-tag
+                      >
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="下次执行时间" width="195" align="center">
+                  <template #default="scope">
+                    <div class="plan-cell is-center">
+                      <span class="plan-main">{{ scope.row.next_run_at || '—' }}</span>
+                      <span v-if="scope.row.next_run_at" class="plan-sub">{{
+                        relativeLabel(scope.row.next_run_at)
+                      }}</span>
+                      <span v-if="scope.row.retry_count > 0" class="plan-sub is-retry">
+                        第 {{ scope.row.retry_count }}/{{ scope.row.retry_max }} 次重试
+                      </span>
+                      <span v-else-if="!scope.row.next_run_at" class="plan-sub">{{
+                        scope.row.enabled ? '计划无效' : '已暂停'
+                      }}</span>
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="最近一次" min-width="210">
+                  <template #default="scope">
+                    <div class="result-cell">
+                      <el-tag size="small" effect="light" :type="lastStatusTagType(scope.row)">
+                        {{ lastStatusText(scope.row) }}
+                      </el-tag>
+                      <span class="time-text">{{ scope.row.last_run_at || '—' }}</span>
+                      <el-tooltip
+                        v-if="scope.row.last_message"
+                        :content="scope.row.last_message"
+                        placement="top"
+                      >
+                        <span class="result-message">{{ scope.row.last_message }}</span>
+                      </el-tooltip>
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="操作" width="170" align="center" fixed="right">
+                  <template #default="scope">
+                    <el-button
+                      link
+                      type="primary"
+                      size="small"
+                      :loading="scope.row.running"
+                      @click="runPlan(scope.row)"
+                      >立即执行</el-button
+                    >
+                    <el-button link type="primary" size="small" @click="openLogs(scope.row)"
+                      >执行日志</el-button
+                    >
+                    <el-button link type="primary" size="small" @click="openPlanConfig(scope.row)"
+                      >设置</el-button
+                    >
+                  </template>
+                </el-table-column>
+              </el-table>
+
+              <div v-else v-loading="loadingPlans" class="mobile-list">
+                <!-- 移动端卡片：计划列表 -->
+                <el-empty
+                  v-if="!filteredPlans.length"
+                  description="还没有设置任何任务计划"
+                  :image-size="60"
+                />
+                <div v-for="row in filteredPlans" :key="row.id" class="mobile-card">
+                  <div class="mobile-card-head">
+                    <span class="mobile-card-title">{{ row.task_name || row.task_id }}</span>
+                    <el-icon v-if="row.running" class="is-loading running-icon">
+                      <Loading />
+                    </el-icon>
+                    <el-tag
+                      size="small"
+                      effect="light"
+                      :type="taskStatusTagType(row.task_status, row.task_found)"
+                      >{{ planTaskStatusText(row) }}</el-tag
+                    >
+                  </div>
+                  <div v-if="row.task_requirement" class="mobile-meta">
+                    <span>指标 {{ row.task_requirement }}</span>
+                  </div>
+                  <div class="mobile-meta">
+                    <a
+                      :href="taskPageUrl(row) || undefined"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="site-detail-link"
+                      :title="`在站点打开任务页：${taskPageUrl(row) || '未配置站点域名'}`"
+                      >{{ row.nickname || row.site_code }}</a
+                    >
+                    <span>{{ row.enabled ? '已启用' : '已暂停' }}</span>
+                    <span
+                      >每 {{ row.interval_value }}
+                      {{ intervalUnitText(row.interval_unit) }}</span
+                    >
+                    <span v-if="row.delay_minutes > 0">延后 {{ row.delay_minutes }} 分</span>
+                    <span v-if="row.retry_max > 0"
+                      >失败重试 {{ row.retry_interval_minutes }} 分 ×{{ row.retry_max }}</span
+                    >
+                  </div>
+                  <div class="mobile-meta">
+                    <span>下次 {{ row.next_run_at || '—' }}</span>
+                    <span v-if="row.next_run_at">（{{ relativeLabel(row.next_run_at) }}）</span>
+                    <span v-if="row.retry_count > 0" class="is-retry"
+                      >第 {{ row.retry_count }}/{{ row.retry_max }} 次重试</span
+                    >
+                  </div>
+                  <div class="mobile-meta">
+                    <span>最近 {{ row.last_run_at || '未执行' }}</span>
+                    <el-tag size="small" effect="light" :type="lastStatusTagType(row)">
+                      {{ lastStatusText(row) }}
+                    </el-tag>
+                  </div>
+                  <div v-if="row.last_message" class="mobile-note">{{ row.last_message }}</div>
+                  <div class="mobile-actions">
+                    <el-button
+                      size="small"
+                      type="primary"
+                      plain
+                      :loading="row.running"
+                      @click="runPlan(row)"
+                      >立即执行</el-button
+                    >
+                    <el-button size="small" @click="openLogs(row)">执行日志</el-button>
+                    <el-button size="small" @click="openPlanConfig(row)">设置</el-button>
+                  </div>
+                  <div class="mobile-actions is-inline">
+                    <span class="mobile-meta">自动执行</span>
+                    <el-switch
+                      v-model="row.enabled"
+                      size="small"
+                      :disabled="row.running"
+                      @change="onTogglePlan(row)"
+                    />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-tab-pane>
+
+      <!-- ───────────── 执行日志 ───────────── -->
+      <el-tab-pane label="执行日志" name="logs">
+        <div class="tab-pane-body">
+          <div class="tab-toolbar glass-card glass-rounded log-filter">
+            <div class="toolbar-left">
+              <el-select
+                v-model="logQuery.site"
+                size="small"
+                clearable
+                filterable
+                placeholder="全部站点"
+                class="filter-select"
+                @change="reloadLogs"
+              >
+                <el-option
+                  v-for="item in siteOptions"
+                  :key="item.code"
+                  :label="item.nickname"
+                  :value="item.code"
+                />
+              </el-select>
+              <el-select
+                v-model="logQuery.status"
+                size="small"
+                clearable
+                placeholder="全部结果"
+                class="filter-select narrow"
+                @change="reloadLogs"
+              >
+                <el-option label="成功" value="success" />
+                <el-option label="失败" value="fail" />
+                <el-option label="跳过" value="skip" />
+              </el-select>
+              <el-input
+                v-model="logQuery.keyword"
+                size="small"
+                clearable
+                placeholder="任务名 / 说明关键字"
+                class="search-input"
+                @keyup.enter="reloadLogs"
+              />
+              <el-date-picker
+                v-model="logQuery.range"
+                type="datetimerange"
+                size="small"
+                value-format="YYYY-MM-DD HH:mm:ss"
+                start-placeholder="开始时间"
+                end-placeholder="结束时间"
+                class="filter-datetime"
+                @change="reloadLogs"
+              />
+            </div>
+            <div class="toolbar-right">
+              <el-button v-if="logQuery.task_id" size="small" @click="clearTaskFilter"
+                >清除任务筛选</el-button
+              >
+              <el-button size="small" :icon="Search" @click="reloadLogs">查询</el-button>
+            </div>
+          </div>
+
+          <div class="table-card glass-card glass-rounded">
+            <div class="card-head">
+              <div class="card-head-left">
+                <span class="card-title">执行日志</span>
+                <span class="card-hint">共 {{ logTotal }} 条 · 只保留最近 30 天</span>
+                <el-tag
+                  v-if="logTaskLabel"
+                  size="small"
+                  effect="plain"
+                  closable
+                  @close="clearTaskFilter"
+                  >任务：{{ logTaskLabel }}</el-tag
+                >
+              </div>
+              <div class="card-head-right">
+                <el-pagination
+                  v-model:current-page="logPage"
+                  v-model:page-size="logPageSize"
+                  size="small"
+                  layout="total, sizes, prev, pager, next"
+                  :page-sizes="[20, 50, 100]"
+                  :total="logTotal"
+                  @current-change="loadLogs"
+                  @size-change="reloadLogs"
+                />
+              </div>
+            </div>
+
+            <div class="table-body">
+              <el-table
+                v-if="!isMobile"
+                v-loading="loadingLogs"
+                :data="logs"
+                row-key="id"
+                border
+                height="100%"
+                size="small"
+              >
+                <template #empty>
+                  <el-empty description="没有符合条件的执行日志" :image-size="60" />
+                </template>
+
+                <el-table-column label="时间" width="175" align="center">
+                  <template #default="scope">
+                    <span class="time-text">{{ scope.row.created_at }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="站点" width="150">
+                  <template #default="scope">
+                    <span class="site-name">{{ scope.row.nickname || scope.row.site_code }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="任务" min-width="180">
+                  <template #default="scope">
+                    <span class="plan-main">{{ scope.row.task_name || scope.row.task_id }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="触发" width="90" align="center">
+                  <template #default="scope">
+                    <el-tag
+                      size="small"
+                      effect="plain"
+                      :type="scope.row.trigger_type === 'manual' ? 'info' : 'primary'"
+                    >
+                      {{ scope.row.trigger_type === 'manual' ? '手动' : '定时' }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="结果" width="90" align="center">
+                  <template #default="scope">
+                    <el-tag size="small" effect="light" :type="logStatusTagType(scope.row.status)">
+                      {{ logStatusText(scope.row.status) }}
+                    </el-tag>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="说明" min-width="320">
+                  <template #default="scope">
+                    <span class="log-message">{{ scope.row.message || '—' }}</span>
+                  </template>
+                </el-table-column>
+              </el-table>
+
+              <div v-else v-loading="loadingLogs" class="mobile-list">
+                <!-- 移动端卡片：执行日志 -->
+                <el-empty
+                  v-if="!logs.length"
+                  description="没有符合条件的执行日志"
+                  :image-size="60"
+                />
+                <div v-for="row in logs" :key="row.id" class="mobile-card">
+                  <div class="mobile-card-head">
+                    <span class="mobile-card-title">{{ row.task_name || row.task_id }}</span>
+                    <el-tag size="small" effect="light" :type="logStatusTagType(row.status)">
+                      {{ logStatusText(row.status) }}
+                    </el-tag>
+                  </div>
+                  <div class="mobile-meta">
+                    <span>{{ row.nickname || row.site_code }}</span>
+                    <el-tag
+                      size="small"
+                      effect="plain"
+                      :type="row.trigger_type === 'manual' ? 'info' : 'primary'"
+                      >{{ row.trigger_type === 'manual' ? '手动' : '定时' }}</el-tag
+                    >
+                    <span>{{ row.created_at }}</span>
+                  </div>
+                  <div v-if="row.message" class="mobile-note">{{ row.message }}</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-tab-pane>
+    </el-tabs>
+
+    <!-- 站点任务明细：点「任务」列弹出该站点全部任务。
+         移动端全屏 + 头部 sticky，避免「关闭按钮被顶部导航/滚动带走」 -->
+    <el-dialog
+      v-model="tasksVisible"
+      :title="`${currentSite?.nickname || ''} · 任务列表`"
+      :width="tasksDialogWidth"
+      :fullscreen="isMobile"
+      top="6vh"
+      class="task-list-dialog"
+      append-to-body
+    >
+      <div class="dialog-summary">
+        <span>任务页：{{ currentSite?.task_path || '/task.php' }}</span>
+        <span>最近抓取：{{ currentSite?.tasks_fetched_at || '—' }}</span>
+        <span>
+          可领取 <b class="is-warn">{{ currentSite?.claimable_count || 0 }}</b> / 共
+          {{ currentSite?.task_count || 0 }}
+        </span>
+        <el-button
+          link
+          type="primary"
+          size="small"
+          :loading="currentSite?.running"
+          @click="currentSite && runSite(currentSite)"
+          >重新抓取并领取</el-button
+        >
+      </div>
+
+      <el-table
+        v-if="!isMobile"
+        :data="dialogTasks"
+        row-key="rowKey"
+        border
+        size="small"
+        max-height="56vh"
+      >
+        <template #empty>
+          <el-empty description="还没有任务快照，点上方「重新抓取并领取」" :image-size="60" />
+        </template>
+
+        <!-- 操作列放最左：右侧有站点动态列 + 执行计划/最近执行，按钮在最右要横向滑很远。 -->
+        <el-table-column label="操作" width="100" align="center" fixed="left">
+          <template #default="scope">
+            <el-button link type="primary" size="small" @click="openTaskConfig(scope.row)"
+              >设置计划</el-button
+            >
+          </template>
+        </el-table-column>
+
+        <el-table-column label="名称" min-width="200" fixed="left">
+          <template #default="scope">
+            <span class="plan-main">{{ scope.row.name }}</span>
+          </template>
+        </el-table-column>
+
+        <!-- 状态紧跟名称：用户先要判断能不能领，再关心站点自己的列。 -->
+        <el-table-column label="状态" width="105" align="center">
+          <template #default="scope">
+            <el-tag size="small" effect="light" :type="taskStatusTagType(scope.row.status, true)">
+              {{ taskStatusDisplayText(scope.row.status, scope.row.status_text) }}
+            </el-tag>
+          </template>
+        </el-table-column>
+
+        <!-- 站点任务表格自己的列（指标/开始时间/结束时间/目标用户/奖励/扣除/认领人数/描述…） -->
+        <el-table-column
+          v-for="column in dialogColumns"
+          :key="column"
+          :label="column"
+          :min-width="dialogColumnWidth(column)"
+          show-overflow-tooltip
+        >
+          <template #default="scope">
+            <span :class="scope.row.fields?.[column] ? '' : 'muted'">{{
+              scope.row.fields?.[column] || '—'
+            }}</span>
+          </template>
+        </el-table-column>
+
+        <template v-if="!dialogColumns.length">
+          <el-table-column label="奖励" width="130" align="center">
+            <template #default="scope">
+              <span class="muted">{{ scope.row.reward || '—' }}</span>
+            </template>
+          </el-table-column>
+
+          <el-table-column label="进度" width="100" align="center">
+            <template #default="scope">
+              <span class="muted">{{ scope.row.progress || '—' }}</span>
+            </template>
+          </el-table-column>
+        </template>
+
+        <el-table-column label="执行计划" min-width="190" fixed="right">
+          <template #default="scope">
+            <div v-if="planOf(scope.row)" class="plan-cell">
+              <span class="plan-main">
+                {{ scope.row.planEnabled ? '已启用' : '已暂停' }} · 每
+                {{ scope.row.planInterval }}
+                <template v-if="scope.row.planDelay > 0">
+                  · 延后 {{ scope.row.planDelay }} 分钟
+                </template>
+              </span>
+              <span class="plan-sub">下次 {{ scope.row.planNext || '—' }}</span>
+              <span v-if="scope.row.planRetry" class="plan-sub">{{ scope.row.planRetry }}</span>
+              <span
+                v-if="planOf(scope.row) && planOf(scope.row)!.retry_count > 0"
+                class="plan-sub is-retry"
+                >第 {{ planOf(scope.row)!.retry_count }}/{{
+                  planOf(scope.row)!.retry_max
+                }}
+                次重试</span
+              >
+            </div>
+            <span v-else class="muted">未设置</span>
+          </template>
+        </el-table-column>
+
+        <el-table-column label="最近执行" width="165" align="center">
+          <template #default="scope">
+            <div class="plan-cell is-center">
+              <span class="plan-main">{{ scope.row.planLastRun || '—' }}</span>
+              <span v-if="scope.row.planLastStatus" class="plan-sub">{{
+                logStatusText(scope.row.planLastStatus)
+              }}</span>
+            </div>
+          </template>
+        </el-table-column>
+      </el-table>
+
+      <div v-else class="mobile-list is-dialog">
+        <!-- 移动端卡片：名称 + 站点原表头字段竖排，长文本换行不截断 -->
+        <el-empty
+          v-if="!dialogTasks.length"
+          description="还没有任务快照，点上方「重新抓取并领取」"
+          :image-size="60"
+        />
+        <div v-for="row in dialogTasks" :key="row.rowKey" class="mobile-card">
+          <div class="mobile-card-head">
+            <span class="mobile-card-title">{{ row.name }}</span>
+            <el-tag size="small" effect="light" :type="taskStatusTagType(row.status, true)">
+              {{ taskStatusDisplayText(row.status, row.status_text) }}
+            </el-tag>
+          </div>
+
+          <div class="kv-grid">
+            <template v-if="dialogColumns.length">
+              <template v-for="column in dialogColumns" :key="column">
+                <span class="kv-label">{{ column }}</span>
+                <span class="kv-value" :class="row.fields?.[column] ? '' : 'muted'">{{
+                  row.fields?.[column] || '—'
+                }}</span>
+              </template>
+            </template>
+            <template v-else>
+              <span class="kv-label">奖励</span>
+              <span class="kv-value">{{ row.reward || '—' }}</span>
+              <span class="kv-label">进度</span>
+              <span class="kv-value">{{ row.progress || '—' }}</span>
+            </template>
+          </div>
+
+          <div class="mobile-meta">
+            <span v-if="planOf(row)">
+              {{ row.planEnabled ? '已启用' : '已暂停' }} · 每 {{ row.planInterval }}
+              <template v-if="row.planDelay > 0"> · 延后 {{ row.planDelay }} 分</template>
+              <template v-if="row.planRetry"> · {{ row.planRetry }}</template>
+            </span>
+            <span v-else>未设置计划</span>
+            <span v-if="row.planNext">下次 {{ row.planNext }}</span>
+          </div>
+          <div v-if="row.planLastRun" class="mobile-meta">
+            <span>最近 {{ row.planLastRun }}</span>
+            <span v-if="row.planLastStatus">{{ logStatusText(row.planLastStatus) }}</span>
+          </div>
+          <div v-if="row.message" class="mobile-note">{{ row.message }}</div>
+
+          <div class="mobile-actions">
+            <el-button size="small" type="primary" plain @click="openTaskConfig(row)"
+              >设置计划</el-button
+            >
+          </div>
+        </div>
+      </div>
+
+      <template #footer>
+        <div class="dialog-footer">
+          <a
+            v-if="currentSite && taskPageUrl(currentSite)"
+            :href="taskPageUrl(currentSite)"
+            target="_blank"
+            rel="noopener noreferrer"
+            class="detail-entry"
+            >在站点打开任务页 →</a
+          >
+          <el-button @click="tasksVisible = false">关闭</el-button>
+        </div>
+      </template>
+    </el-dialog>
+
+    <!-- 单任务计划设置：开始时间 + 间隔（天/小时/周/月）+ 延后分钟，延后逐轮累计 -->
+    <el-dialog
+      v-model="configVisible"
+      :title="`任务设置 · ${configSiteName}`"
+      width="540px"
+      top="12vh"
+      :fullscreen="isMobile"
+      class="task-config-dialog"
+      append-to-body
+    >
+      <div class="config-task-name">{{ configTaskName }}</div>
+      <el-form label-width="92px">
+        <el-form-item label="启用">
+          <el-switch v-model="configForm.enabled" />
+          <span class="form-hint inline">关闭后不再按计划执行，仍可手动「立即执行」</span>
+        </el-form-item>
+        <el-form-item label="开始时间">
+          <el-date-picker
+            v-model="configForm.first_run_at"
+            type="datetime"
+            placeholder="选择开始时间"
+            value-format="YYYY-MM-DD HH:mm:ss"
+            :clearable="false"
+            class="config-datetime"
+          />
+          <span class="form-hint inline">第 1 次就在这个时间执行，延后从第 2 次起算</span>
+        </el-form-item>
+        <el-form-item label="间隔">
+          <el-input-number
+            v-model="configForm.interval_value"
+            :min="1"
+            :max="365"
+            controls-position="right"
+            class="config-number"
+          />
+          <el-select v-model="configForm.interval_unit" class="config-unit">
+            <el-option label="天" value="day" />
+            <el-option label="小时" value="hour" />
+            <el-option label="周" value="week" />
+            <el-option label="月" value="month" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="延后">
+          <el-input-number
+            v-model="configForm.delay_minutes"
+            :min="0"
+            :max="1440"
+            controls-position="right"
+            class="config-number"
+          />
+          <span class="form-hint inline">单位分钟，每轮累计</span>
+        </el-form-item>
+        <el-form-item label="失败重试">
+          <el-input-number
+            v-model="configForm.retry_interval_minutes"
+            :min="1"
+            :max="1440"
+            :disabled="configForm.retry_max === 0"
+            controls-position="right"
+            class="config-number"
+          />
+          <span class="form-hint inline">分钟后重试，最多</span>
+          <el-input-number
+            v-model="configForm.retry_max"
+            :min="0"
+            :max="10"
+            controls-position="right"
+            class="config-number is-retry"
+          />
+          <span class="form-hint inline">次（0 = 不重试）</span>
+        </el-form-item>
+      </el-form>
+
+      <div class="preview-box">
+        <span class="preview-title">接下来 3 次执行时间</span>
+        <div v-if="previewRuns.length" class="preview-list">
+          <span v-for="(item, index) in previewRuns" :key="index" class="preview-item">{{
+            item
+          }}</span>
+        </div>
+        <span v-else class="muted">先填开始时间</span>
+      </div>
+
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="第 1 次 = 开始时间（这一轮不加延后），第 N 次 = 开始时间 + (N-1) × 间隔 + (N-1) × 延后；按「月」时按自然月推进（月末自动取当月最后一天）；时间按服务器时区（Asia/Shanghai）解释。"
+      />
+      <el-alert
+        class="retry-alert"
+        type="warning"
+        :closable="false"
+        show-icon
+        title="只有领取成功才按「间隔」排下一次；领取失败（站点报错、限流、Cookie 失效等）会按上面设置的「失败重试」隔几分钟重试，重试期间不推进正常轮次。站点已领取 / 任务进行中这类情况不算失败，不重试，直接等下一个正常周期。"
+      />
+      <template #footer>
+        <el-button @click="configVisible = false">取消</el-button>
+        <el-button type="primary" :loading="configSaving" @click="saveConfig">保存</el-button>
+      </template>
+    </el-dialog>
+  </div>
+</template>
+
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import axios from 'axios'
+import { Loading, Refresh, Search } from '@element-plus/icons-vue'
+import { ElMessage } from '@/utils/uiNotify'
+import type { SiteTaskItem, SiteTaskRow, TaskLogRow, TaskPlanRow } from '@/utils/siteTask'
+import {
+  addMonthsClamped,
+  formatDateTime,
+  intervalUnitText,
+  logStatusTagType,
+  logStatusText,
+  nowText,
+  parseTime,
+  planTaskStatusText,
+  relativeLabel,
+  taskErrorReason as errorReason,
+  taskKey,
+  taskStatusDisplayText,
+  taskStatusTagType,
+} from '@/utils/siteTask'
+
+/** 弹窗里的一行：任务快照 + 已设置的计划（拍平便于表格直接取用）。 */
+type DialogTaskRow = SiteTaskItem & {
+  rowKey: string
+  planEnabled: boolean
+  planInterval: string
+  planDelay: number
+  /** 失败重试配置的展示文本（空串表示不重试）。 */
+  planRetry: string
+  planNext: string
+  planLastRun: string
+  planLastStatus: string
+}
+
+// 窄屏（手机）走卡片视图：任务表格少则 5 列、多则 9 列，手机上横向滚动永远看不全。
+const MOBILE_BREAKPOINT = 768
+const isMobile = ref(false)
+const syncViewport = () => {
+  isMobile.value = window.innerWidth <= MOBILE_BREAKPOINT
+}
+
+const activeTab = ref<'sites' | 'plans' | 'logs'>('sites')
+
+const sites = ref<SiteTaskRow[]>([])
+const plans = ref<TaskPlanRow[]>([])
+const loadingSites = ref(false)
+const loadingPlans = ref(false)
+const refreshing = ref(false)
+const runningAll = ref(false)
+const showAllSites = ref(false)
+const siteKeyword = ref('')
+const planKeyword = ref('')
+const onlyEnabledPlans = ref(false)
+
+const taskSiteCount = computed(() => sites.value.filter(hasTasks).length)
+const runningCount = computed(() => sites.value.filter((row) => row.running).length)
+const enabledPlanCount = computed(() => plans.value.filter((row) => row.enabled).length)
+const runningPlanCount = computed(() => plans.value.filter((row) => row.running).length)
+
+function hasTasks(row: SiteTaskRow): boolean {
+  return row.task_count > 0 || (Array.isArray(row.tasks) && row.tasks.length > 0)
+}
+
+/**
+ * 站点自己的任务页地址（新窗口打开）：base_url + task_path，站点没配域名时返回空串。
+ *
+ * ⚠️ sites 表里的 base_url 常写成裸域名（如 pt.xingyungept.org），直接拼进 href 会变成
+ * 相对路径，所以这里同后端 normalizeBaseURL 口径补 https://。
+ */
+const siteTaskUrl = (row: { base_url?: string; task_path?: string }): string => {
+  const path = (row.task_path || '/task.php').trim()
+  // 个别站点解析出来的就是完整地址，直接用。
+  if (/^https?:\/\//i.test(path)) return path
+  let base = (row.base_url || '').trim().replace(/\/+$/, '')
+  if (!base) return ''
+  if (!/^https?:\/\//i.test(base)) base = `https://${base}`
+  return `${base}/${path.replace(/^\/+/, '')}`
+}
+
+/**
+ * 取某一行的站点任务页地址。
+ * 计划行（已设置任务）不带 base_url/task_path，按 site_code 回站点列表里查。
+ */
+const taskPageUrl = (row: { site_code: string; base_url?: string; task_path?: string }): string => {
+  if (row.base_url) return siteTaskUrl(row)
+  const found = sites.value.find((item) => item.site_code === row.site_code)
+  return found ? siteTaskUrl(found) : ''
+}
+
+const filteredSites = computed(() => {
+  const needle = siteKeyword.value.trim().toLowerCase()
+  return sites.value.filter((row) => {
+    // 正在执行的站点始终展示，否则刚点「立即执行」的站会因为还没抓到任务而消失。
+    if (!showAllSites.value && !hasTasks(row) && !row.running) return false
+    if (!needle) return true
+    return (
+      row.nickname.toLowerCase().includes(needle) || row.site_code.toLowerCase().includes(needle)
+    )
+  })
+})
+
+const filteredPlans = computed(() => {
+  const needle = planKeyword.value.trim().toLowerCase()
+  return plans.value.filter((row) => {
+    if (onlyEnabledPlans.value && !row.enabled) return false
+    if (!needle) return true
+    return (
+      row.nickname.toLowerCase().includes(needle) ||
+      row.site_code.toLowerCase().includes(needle) ||
+      row.task_name.toLowerCase().includes(needle)
+    )
+  })
+})
+
+// ───────────────────────── 计划执行状态（页面专属展示） ─────────────────────────
+
+const lastStatusText = (row: TaskPlanRow): string => {
+  if (row.running) return '执行中'
+  if (!row.last_run_at) return '未执行'
+  return logStatusText(row.last_status)
+}
+
+const lastStatusTagType = (
+  row: TaskPlanRow,
+): 'success' | 'warning' | 'danger' | 'info' | 'primary' => {
+  if (row.running) return 'primary'
+  if (!row.last_run_at) return 'info'
+  switch (row.last_status) {
+    case 'success':
+      return 'success'
+    case 'skip':
+      return 'warning'
+    case 'fail':
+      return 'danger'
+    default:
+      return 'info'
+  }
+}
+
+// ───────────────────────── 数据加载 ─────────────────────────
+
+const loadSites = async (silent = false) => {
+  if (!silent) loadingSites.value = true
+  try {
+    const response = await axios.get('/api/sites/tasks')
+    const data = response.data?.data
+    sites.value = Array.isArray(data) ? (data as SiteTaskRow[]) : []
+    syncCurrentSite()
+  } catch (error) {
+    if (!silent) ElMessage.error(`获取站点任务失败：${errorReason(error)}`)
+  } finally {
+    if (!silent) loadingSites.value = false
+  }
+}
+
+const loadPlans = async (silent = false) => {
+  if (!silent) loadingPlans.value = true
+  try {
+    const response = await axios.get('/api/sites/tasks/items')
+    const data = response.data?.data
+    plans.value = Array.isArray(data) ? (data as TaskPlanRow[]) : []
+  } catch (error) {
+    if (!silent) ElMessage.error(`获取任务计划失败：${errorReason(error)}`)
+  } finally {
+    if (!silent) loadingPlans.value = false
+  }
+}
+
+const reloadAll = async () => {
+  refreshing.value = true
+  await Promise.all([loadSites(), loadPlans()])
+  refreshing.value = false
+}
+
+// 执行是异步的：提交后轮询，直到没有 running 的行（最多 90 次 ≈ 3 分钟）
+let pollTimer: number | null = null
+let pollTicks = 0
+
+const stopPolling = () => {
+  if (pollTimer !== null) {
+    window.clearInterval(pollTimer)
+    pollTimer = null
+  }
+  pollTicks = 0
+}
+
+const startPolling = () => {
+  stopPolling()
+  pollTimer = window.setInterval(async () => {
+    pollTicks += 1
+    await Promise.all([loadSites(true), loadPlans(true)])
+    const stillRunning =
+      sites.value.some((row) => row.running) || plans.value.some((row) => row.running)
+    if (!stillRunning || pollTicks >= 90) {
+      stopPolling()
+      runningAll.value = false
+      if (activeTab.value === 'logs') void loadLogs(true)
+    }
+  }, 2500)
+}
+
+// ───────────────────────── 站点执行 ─────────────────────────
+
+const runSite = async (row: SiteTaskRow) => {
+  try {
+    await axios.post('/api/sites/tasks/run', { site: row.site_code })
+    row.running = true
+    ElMessage.success(`已开始执行：${row.nickname || row.site_code}`)
+    startPolling()
+  } catch (error) {
+    ElMessage.error(`执行失败：${errorReason(error)}`)
+  }
+}
+
+const runAllSites = async () => {
+  if (!sites.value.length) return
+  runningAll.value = true
+  try {
+    const response = await axios.post('/api/sites/tasks/run', {
+      sites: sites.value.map((row) => row.site_code),
+    })
+    const started = response.data?.data?.started ?? 0
+    ElMessage.success(`已开始执行 ${started} 个站点`)
+    sites.value.forEach((row) => {
+      row.running = true
+    })
+    startPolling()
+  } catch (error) {
+    runningAll.value = false
+    ElMessage.error(`执行失败：${errorReason(error)}`)
+  }
+}
+
+const runPlan = async (row: TaskPlanRow) => {
+  try {
+    await axios.post('/api/sites/tasks/items/run', {
+      site: row.site_code,
+      task_id: row.task_id,
+    })
+    row.running = true
+    ElMessage.success(`已开始执行：${row.task_name || row.task_id}`)
+    startPolling()
+  } catch (error) {
+    ElMessage.error(`执行失败：${errorReason(error)}`)
+  }
+}
+
+// ───────────────────────── 站点任务弹窗 ─────────────────────────
+
+const tasksVisible = ref(false)
+const currentSite = ref<SiteTaskRow | null>(null)
+
+const openTasks = (row: SiteTaskRow) => {
+  currentSite.value = row
+  tasksVisible.value = true
+}
+
+/** 列表刷新后把弹窗指向最新的那一行（避免弹窗里还是旧快照）。 */
+const syncCurrentSite = () => {
+  if (!tasksVisible.value || !currentSite.value) return
+  const latest = sites.value.find((row) => row.site_code === currentSite.value?.site_code)
+  if (latest) currentSite.value = latest
+}
+
+const planOf = (task: SiteTaskItem): TaskPlanRow | undefined => {
+  const siteCode = currentSite.value?.site_code || ''
+  const key = taskKey(task)
+  return plans.value.find((plan) => plan.site_code === siteCode && plan.task_id === key)
+}
+
+const dialogTasks = computed<DialogTaskRow[]>(() => {
+  const list = currentSite.value?.tasks ?? []
+  return list.map((task) => {
+    const plan = planOf(task)
+    return {
+      ...task,
+      rowKey: taskKey(task),
+      planEnabled: plan?.enabled ?? false,
+      planInterval: plan
+        ? `${plan.interval_value || 1} ${intervalUnitText(plan.interval_unit)}`
+        : '',
+      planDelay: plan?.delay_minutes ?? 0,
+      planRetry: plan && (plan.retry_max ?? 0) > 0
+        ? `失败重试 ${plan.retry_interval_minutes || 5} 分 ×${plan.retry_max}`
+        : '',
+      planNext: plan?.next_run_at || '',
+      planLastRun: plan?.last_run_at || '',
+      planLastStatus: plan?.last_status || '',
+    }
+  })
+})
+
+/**
+ * 弹窗里的动态列：取站点任务表格自己的表头（名称/指标/开始时间/结束时间/目标用户/
+ * 完成奖励星焱/失败扣除星焱/认领人数/描述…）。
+ *
+ * 为什么不写死列：各站任务页的列不一样（星陨阁叫「完成奖励星焱」，其他站叫「奖励」），
+ * 直接按站点表头渲染，站点改列也不用改前端。名称列已单独展示、状态列有固定标签，都跳过。
+ */
+const dialogColumns = computed<string[]>(() => {
+  const result: string[] = []
+  for (const task of dialogTasks.value) {
+    for (const column of task.columns || []) {
+      if (!result.includes(column)) result.push(column)
+    }
+  }
+  // 名称列已在卡片/表格首列单独展示，状态用固定标签，繁体站（名稱/狀態）同样跳过。
+  return result.filter((column) => !/名称|名稱|任务名|任務名|^任务$|^任務$|状态|狀態/.test(column))
+})
+
+/** 列宽：时间列和描述列给宽一点，其余紧凑。 */
+const dialogColumnWidth = (label: string): number => {
+  if (/描述|说明|备注/.test(label)) return 220
+  if (/时间/.test(label)) return 165
+  if (/指标|目标/.test(label)) return 140
+  return 110
+}
+
+/** 列多了弹窗要跟着变宽，否则九列挤在一起。 */
+const tasksDialogWidth = computed(() =>
+  dialogColumns.value.length >= 4 ? 'min(1320px, 96vw)' : 'min(1060px, 94vw)',
+)
+
+// ───────────────────────── 任务计划设置 ─────────────────────────
+const configVisible = ref(false)
+const configSaving = ref(false)
+const configSiteCode = ref('')
+const configSiteName = ref('')
+const configTaskKey = ref('')
+const configTaskName = ref('')
+const configForm = ref({
+  enabled: true,
+  first_run_at: '',
+  interval_value: 1,
+  interval_unit: 'day',
+  delay_minutes: 0,
+  retry_interval_minutes: 5,
+  retry_max: 3,
+})
+
+/** 弹窗里「设置计划」：任务快照 → 计划表单。 */
+const openTaskConfig = (row: DialogTaskRow) => {
+  const plan = planOf(row)
+  configSiteCode.value = currentSite.value?.site_code || ''
+  configSiteName.value = currentSite.value?.nickname || currentSite.value?.site_code || ''
+  configTaskKey.value = row.rowKey
+  configTaskName.value = row.name
+  configForm.value = {
+    enabled: plan?.enabled ?? true,
+    first_run_at: plan?.first_run_at || nowText(),
+    interval_value: plan?.interval_value || 1,
+    interval_unit: plan?.interval_unit || 'day',
+    delay_minutes: plan?.delay_minutes || 0,
+    retry_interval_minutes: plan?.retry_interval_minutes || 5,
+    retry_max: plan?.retry_max ?? 3,
+  }
+  configVisible.value = true
+}
+
+/** 已设置任务列表里「设置」：计划行 → 计划表单（不需要站点快照）。 */
+const openPlanConfig = (row: TaskPlanRow) => {
+  configSiteCode.value = row.site_code
+  configSiteName.value = row.nickname || row.site_code
+  configTaskKey.value = row.task_id
+  configTaskName.value = row.task_name || row.task_id
+  configForm.value = {
+    enabled: row.enabled,
+    first_run_at: row.first_run_at || nowText(),
+    interval_value: row.interval_value || 1,
+    interval_unit: row.interval_unit || 'day',
+    delay_minutes: row.delay_minutes || 0,
+    retry_interval_minutes: row.retry_interval_minutes || 5,
+    retry_max: row.retry_max ?? 3,
+  }
+  configVisible.value = true
+}
+
+/** 预览接下来 3 次执行时间（与后端一致：第 1 次 = 开始时间，第 N 次 = 开始时间 + (N-1)×（间隔 + 延后））。 */
+const previewRuns = computed(() => {
+  const first = parseTime(configForm.value.first_run_at)
+  if (!first) return []
+  const value = Math.max(1, Number(configForm.value.interval_value) || 1)
+  const unit = configForm.value.interval_unit
+  const delayMs = Math.max(0, Number(configForm.value.delay_minutes) || 0) * 60_000
+  const monthMode = unit === 'month'
+  const unitMs =
+    unit === 'hour' ? 3600_000 : unit === 'week' ? 7 * 86_400_000 : 86_400_000
+
+  // 第 k 次执行时间（k 从 1 开始）：第 1 次就是开始时间本身，之后每轮各推一个「间隔 + 延后」。
+  // 月按自然月推进 + 月末夹取，天/小时/周按固定步长。
+  const runAtMs = (k: number) => {
+    const steps = k - 1
+    return monthMode
+      ? addMonthsClamped(first, value * steps).getTime() + steps * delayMs
+      : first.getTime() + steps * value * unitMs + steps * delayMs
+  }
+
+  // 宽限窗口：与后端 scheduleGrace 同口径（10 分钟）——开始时间刚过一点点仍算第 1 次，
+  // 不然用户把开始时间选成「现在」，填完表点保存第 1 次就被跳过了。
+  const now = Date.now() - 10 * 60_000
+  let skipped: number
+  if (monthMode) {
+    // 自然月没有固定毫秒步长：先用平均月长估算轮次，再前后修正到「第一个未到点的轮次」。
+    skipped = Math.max(1, Math.floor((now - first.getTime()) / (30.44 * 86_400_000 * value)) + 1)
+    while (skipped > 1 && runAtMs(skipped - 1) > now) skipped -= 1
+    while (skipped < 100000 && runAtMs(skipped) <= now) skipped += 1
+  } else {
+    const stepMs = value * unitMs + delayMs
+    if (stepMs <= 0) return []
+    skipped = Math.max(1, Math.floor((now - first.getTime()) / stepMs) + 1)
+    while (skipped > 1 && runAtMs(skipped - 1) > now) skipped -= 1
+    while (skipped < 100000 && runAtMs(skipped) <= now) skipped += 1
+  }
+
+  const result: string[] = []
+  for (let index = 0; index < 3; index += 1) {
+    result.push(formatDateTime(new Date(runAtMs(skipped + index))))
+  }
+  return result
+})
+
+const saveConfig = async () => {
+  if (!configSiteCode.value || !configTaskKey.value) return
+  if (configForm.value.enabled && !configForm.value.first_run_at) {
+    ElMessage.warning('启用自动领取前请先设置开始时间')
+    return
+  }
+  configSaving.value = true
+  try {
+    const response = await axios.post('/api/sites/tasks/items/config', {
+      site: configSiteCode.value,
+      task_id: configTaskKey.value,
+      task_name: configTaskName.value,
+      enabled: configForm.value.enabled,
+      first_run_at: configForm.value.first_run_at,
+      interval_value: configForm.value.interval_value,
+      interval_unit: configForm.value.interval_unit,
+      delay_minutes: configForm.value.delay_minutes,
+      retry_interval_minutes: configForm.value.retry_interval_minutes,
+      retry_max: configForm.value.retry_max,
+    })
+    const data = response.data?.data as TaskPlanRow | undefined
+    ElMessage.success(
+      configForm.value.enabled
+        ? `已保存：${data?.next_run_at || previewRuns.value[0] || ''} 开始按计划执行`
+        : '已保存（未启用自动执行）',
+    )
+    configVisible.value = false
+    await Promise.all([loadPlans(true), loadSites(true)])
+  } catch (error) {
+    ElMessage.error(`保存失败：${errorReason(error)}`)
+  } finally {
+    configSaving.value = false
+  }
+}
+
+/** 行内开关：启用前要求已有开始时间。 */
+const onTogglePlan = async (row: TaskPlanRow) => {
+  if (row.enabled && !row.first_run_at) {
+    row.enabled = false
+    ElMessage.warning('请先设置开始时间，再启用自动领取')
+    openPlanConfig(row)
+    return
+  }
+  try {
+    await axios.post('/api/sites/tasks/items/config', {
+      site: row.site_code,
+      task_id: row.task_id,
+      task_name: row.task_name,
+      enabled: row.enabled,
+      first_run_at: row.first_run_at || nowText(),
+      interval_value: row.interval_value || 1,
+      interval_unit: row.interval_unit || 'day',
+      delay_minutes: row.delay_minutes || 0,
+      retry_interval_minutes: row.retry_interval_minutes || 5,
+      retry_max: row.retry_max ?? 3,
+    })
+    ElMessage.success(row.enabled ? '已启用自动领取' : '已暂停自动领取')
+    await loadPlans(true)
+  } catch (error) {
+    row.enabled = !row.enabled
+    ElMessage.error(`保存失败：${errorReason(error)}`)
+  }
+}
+
+// ───────────────────────── 执行日志 ─────────────────────────
+
+const logs = ref<TaskLogRow[]>([])
+const loadingLogs = ref(false)
+const logTotal = ref(0)
+const logPage = ref(1)
+const logPageSize = ref(20)
+const logQuery = ref({
+  site: '',
+  task_id: '',
+  status: '',
+  keyword: '',
+  range: [] as string[],
+})
+
+const siteOptions = computed(() => {
+  const map = new Map<string, string>()
+  sites.value.forEach((row) => map.set(row.site_code, row.nickname || row.site_code))
+  plans.value.forEach((row) => map.set(row.site_code, row.nickname || row.site_code))
+  return Array.from(map, ([code, nickname]) => ({ code, nickname })).sort((a, b) =>
+    a.nickname.localeCompare(b.nickname, 'zh-CN'),
+  )
+})
+
+const logTaskLabel = computed(() => {
+  if (!logQuery.value.task_id) return ''
+  const found = plans.value.find((plan) => plan.task_id === logQuery.value.task_id)
+  return found?.task_name || logQuery.value.task_id
+})
+
+const loadLogs = async (silent = false) => {
+  if (!silent) loadingLogs.value = true
+  try {
+    const range = logQuery.value.range || []
+    const response = await axios.get('/api/sites/tasks/logs', {
+      params: {
+        site: logQuery.value.site || undefined,
+        task_id: logQuery.value.task_id || undefined,
+        status: logQuery.value.status || undefined,
+        keyword: logQuery.value.keyword || undefined,
+        from: range[0] || undefined,
+        to: range[1] || undefined,
+        page: logPage.value,
+        page_size: logPageSize.value,
+      },
+    })
+    const data = response.data?.data
+    logs.value = Array.isArray(data?.items) ? data.items : []
+    logTotal.value = data?.total ?? 0
+  } catch (error) {
+    if (!silent) ElMessage.error(`查询执行日志失败：${errorReason(error)}`)
+  } finally {
+    if (!silent) loadingLogs.value = false
+  }
+}
+
+const reloadLogs = () => {
+  logPage.value = 1
+  void loadLogs()
+}
+
+/** 从「已设置任务」跳到日志 Tab 并按该任务过滤。 */
+const openLogs = (row: TaskPlanRow) => {
+  activeTab.value = 'logs'
+  logQuery.value.site = row.site_code
+  logQuery.value.task_id = row.task_id
+  logQuery.value.status = ''
+  logQuery.value.keyword = ''
+  logPage.value = 1
+  void loadLogs()
+}
+
+const clearTaskFilter = () => {
+  logQuery.value.task_id = ''
+  reloadLogs()
+}
+
+const onTabChange = (name: string | number) => {
+  if (name === 'logs' && !logs.value.length) void loadLogs()
+  if (name === 'plans' && !plans.value.length) void loadPlans()
+}
+
+onMounted(async () => {
+  syncViewport()
+  window.addEventListener('resize', syncViewport)
+  await Promise.all([loadSites(), loadPlans()])
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('resize', syncViewport)
+  stopPolling()
+})
+</script>
+
+<style scoped>
+.auto-task-view {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  padding: 12px;
+  box-sizing: border-box;
+}
+
+.glass-rounded {
+  border-radius: 12px;
+}
+
+.page-header {
+  padding: 14px 18px;
+  flex-shrink: 0;
+}
+
+.header-main {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.header-title {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.page-title {
+  margin: 0;
+  font-size: 18px;
+  font-weight: 600;
+}
+
+.header-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.header-hint code {
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  font-size: 11px;
+}
+
+.header-actions {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.header-stat {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.header-stat b {
+  color: var(--el-text-color-primary);
+}
+
+.task-tabs {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.task-tabs :deep(.el-tabs__header) {
+  flex-shrink: 0;
+  margin-bottom: 8px;
+}
+
+.task-tabs :deep(.el-tabs__content) {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.task-tabs :deep(.el-tab-pane) {
+  height: 100%;
+  box-sizing: border-box;
+}
+
+.tab-badge {
+  margin-left: 4px;
+  vertical-align: middle;
+}
+
+.tab-pane-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100%;
+  min-height: 0;
+}
+
+.tab-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 12px;
+  flex-shrink: 0;
+}
+
+.toolbar-left,
+.toolbar-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.toolbar-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.search-input {
+  width: 200px;
+}
+
+.filter-select {
+  width: 160px;
+}
+
+.filter-select.narrow {
+  width: 120px;
+}
+
+.filter-datetime {
+  max-width: 380px;
+}
+
+.table-card {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+  padding: 8px;
+  overflow: hidden;
+}
+
+.card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 6px 8px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+
+.card-head-left,
+.card-head-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.card-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.card-hint {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.empty-hint {
+  margin: 10px 0 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.table-body {
+  flex: 1;
+  min-height: 0;
+}
+
+.site-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.site-name {
+  font-weight: 600;
+}
+
+/* 站点名即站点任务页入口（新窗口打开）：保持文字观感，hover 才出现下划线。 */
+.site-detail-link {
+  color: inherit;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.site-detail-link:hover {
+  color: var(--el-color-primary);
+  text-decoration: underline;
+}
+
+/* 站点没配域名时 href 为空，退化成纯文本，别给可点手型。 */
+.site-detail-link:not([href]),
+.site-detail-link:not([href]):hover {
+  cursor: default;
+  color: inherit;
+  text-decoration: none;
+}
+
+.dialog-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.detail-entry {
+  font-size: 12px;
+  color: var(--el-color-primary);
+  text-decoration: none;
+}
+
+.detail-entry:hover {
+  text-decoration: underline;
+}
+
+.site-code {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.running-icon {
+  color: var(--el-color-primary);
+}
+
+.plan-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.plan-cell.is-center {
+  align-items: center;
+}
+
+.plan-main {
+  font-size: 12px;
+}
+
+.plan-sub {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+/* 重试状态用警示色：失败重试期间下次时间不在正常序列上，容易被误读成「计划跑偏」。 */
+.plan-sub.is-retry,
+.mobile-meta .is-retry {
+  color: var(--el-color-warning);
+}
+
+.status-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.result-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.result-message {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.log-message {
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+
+.is-warn {
+  color: var(--el-color-warning);
+}
+
+.muted {
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+}
+
+.time-text {
+  font-size: 12px;
+}
+
+.dialog-summary {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.config-task-name {
+  margin-bottom: 12px;
+  padding: 8px 12px;
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.config-datetime {
+  flex: 1;
+}
+
+.config-number {
+  width: 130px;
+}
+
+/* 「失败重试」一行要塞两个数字框 + 三段说明，窄一点才不换行。 */
+.config-number.is-retry {
+  width: 96px;
+  margin-left: 4px;
+}
+
+.retry-alert {
+  margin-top: 8px;
+}
+
+.config-unit {
+  width: 90px;
+  margin-left: 8px;
+}
+
+.form-hint {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.form-hint.inline {
+  margin-left: 8px;
+}
+
+.preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border-radius: 8px;
+  background: var(--el-fill-color-light);
+}
+
+.preview-title {
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.preview-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.preview-item {
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+
+/* ───────────── 移动端卡片 ─────────────
+   桌面是满屏表格（height:100%），手机上一列都看不全；
+   ≤768px 改为自然文档流 + 卡片列表：字段竖排、长文本换行、操作按钮整行可点。 */
+.mobile-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 2px;
+}
+
+.mobile-list.is-dialog {
+  max-height: 62vh;
+}
+
+.mobile-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 10px;
+  background: var(--el-fill-color-blank);
+}
+
+.mobile-card-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mobile-card-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.mobile-meta {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.mobile-note {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--el-text-color-regular);
+  word-break: break-word;
+}
+
+.mobile-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.mobile-actions .el-button {
+  flex: 1 1 0;
+  margin-left: 0;
+}
+
+.mobile-actions.is-inline {
+  justify-content: space-between;
+  padding-top: 6px;
+  border-top: 1px dashed var(--el-border-color-lighter);
+}
+
+/* 任务明细：站点原表头 → label/value 两列网格 */
+.kv-grid {
+  display: grid;
+  grid-template-columns: minmax(72px, auto) minmax(0, 1fr);
+  gap: 4px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.kv-label {
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+}
+
+.kv-value {
+  color: var(--el-text-color-primary);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 768px) {
+  .auto-task-view {
+    /* 手机上让整页纵向滚动，而不是固定高度 + 表格内部滚动。
+       flex: 0 0 auto 必须写：父级 .main-content 是 flex 容器，
+       默认 flex-shrink:1 会把这块压回一屏高，溢出的卡片被裁掉、滚不到。 */
+    flex: 0 0 auto;
+    height: auto;
+    min-height: 0;
+    padding: 8px;
+    gap: 8px;
+  }
+
+  .page-header {
+    padding: 10px 12px;
+  }
+
+  .page-title {
+    font-size: 16px;
+  }
+
+  /* Element Plus 的 .el-tabs__content 默认 flex:1 1 0 + overflow:hidden，
+     在「页面高度 auto」的移动端布局里会把内容区算成 0 高并裁掉，
+     所以这里连 flex / overflow 一起重置，让内容自然撑高、由外层滚动。 */
+  .task-tabs,
+  .task-tabs :deep(.el-tabs__content),
+  .task-tabs :deep(.el-tab-pane),
+  .tab-pane-body {
+    flex: none;
+    height: auto;
+    min-height: 0;
+  }
+
+  .task-tabs :deep(.el-tabs__content) {
+    overflow: visible;
+  }
+
+  .table-card {
+    flex: 0 0 auto;
+    padding: 6px;
+  }
+
+  .table-body {
+    height: auto;
+  }
+
+  .mobile-list {
+    flex: none;
+    overflow: visible;
+  }
+
+  /* 工具栏：输入框/下拉/日期占满整行，按钮等分 */
+  .tab-toolbar {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 8px;
+  }
+
+  .toolbar-left,
+  .toolbar-right {
+    width: 100%;
+  }
+
+  .search-input,
+  .filter-select,
+  .filter-select.narrow,
+  .filter-datetime {
+    width: 100%;
+    max-width: none;
+  }
+
+  .toolbar-right .el-button {
+    flex: 1 1 0;
+  }
+
+  .dialog-summary {
+    gap: 8px;
+  }
+
+  /* 弹窗已 append-to-body，挂在 body 上，scoped 的 data-v 祖先匹配不到，
+     这类针对弹窗内部的样式统一用 :global + 弹窗自身 class 限定。 */
+  :global(.task-list-dialog .el-dialog__header),
+  :global(.task-config-dialog .el-dialog__header) {
+    /* 全屏弹窗的 .el-dialog 是 overflow:auto，头部会随内容滚出去；
+       改成 sticky 固定在顶部，滚到哪儿关闭按钮都在 */
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    margin-right: 0;
+    padding: calc(10px + env(safe-area-inset-top, 0px)) 44px 10px 12px;
+    background: var(--el-bg-color);
+    border-bottom: 1px solid var(--el-border-color-lighter);
+  }
+
+  :global(.task-list-dialog .el-dialog__headerbtn),
+  :global(.task-config-dialog .el-dialog__headerbtn) {
+    /* 关闭按钮跟着 sticky 头部走，别被刘海/状态栏压住 */
+    top: calc(10px + env(safe-area-inset-top, 0px));
+    right: 8px;
+    width: 32px;
+    height: 32px;
+  }
+
+  :global(.task-list-dialog .el-dialog__body),
+  :global(.task-config-dialog .el-dialog__body) {
+    padding: 10px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  }
+
+  :global(.task-list-dialog .el-dialog__title),
+  :global(.task-config-dialog .el-dialog__title) {
+    font-size: 15px;
+    line-height: 24px;
+  }
+
+  /* 全屏弹窗里让卡片跟着页面滚，避免内层再套一层滚动 */
+  .mobile-list.is-dialog {
+    max-height: none;
+  }
+
+  :global(.task-config-dialog .el-form-item__content) {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  :global(.task-config-dialog .config-datetime),
+  :global(.task-config-dialog .config-number),
+  :global(.task-config-dialog .config-unit) {
+    width: 100%;
+    flex: 1 1 auto;
+    margin-left: 0;
+  }
+
+  /* 移动端表单标签窄一点，给输入框留宽度 */
+  :global(.task-config-dialog .el-form-item__label) {
+    width: 72px !important;
+  }
+}
+</style>

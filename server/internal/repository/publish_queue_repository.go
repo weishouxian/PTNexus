@@ -711,6 +711,34 @@ func (r *PublishQueueRepository) CleanupFinishedTasks(olderThan time.Time) (int6
 	return result.RowsAffected, nil
 }
 
+// ClearFinishedTasks 清空所有已结束的队列任务（不影响待发布）。
+// 参数/返回：无参数；返回删除条数与 error。
+// 失败场景：DB 未初始化或删除失败返回 error。
+// 副作用：删除 publish_queue_tasks 中 success/failed/cancelled/exists 的行。
+//
+// 「已结束」用白名单判定，而不是「不属于 queued/running/dispatched 就删」：
+// 以后新增中间状态时，宁可留着也不能被误删。
+// queued（待发布）、dispatched（已派发待执行）、running（正在发布）都保留 ——
+// 删掉在途行会让发布线程回写失败。
+func (r *PublishQueueRepository) ClearFinishedTasks() (int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return 0, errors.New("publish queue repo is nil")
+	}
+
+	result := r.store.DB.Table("publish_queue_tasks").
+		Where("status IN ?", []string{
+			PublishQueueStatusSuccess,
+			PublishQueueStatusFailed,
+			PublishQueueStatusCancelled,
+			PublishQueueStatusExists,
+		}).
+		Delete(&PublishQueueTask{})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
+}
+
 // PublishQueueTaskQuery 定义发布队列任务的分页查询条件。
 // 参数/返回：数值字段为 0 表示使用默认值；字符串字段为空表示不过滤；切片字段为空表示不限定。
 // 失败场景：无。

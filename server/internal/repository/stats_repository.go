@@ -928,6 +928,44 @@ func (r *StatsRepository) QueryLatestSpeeds() ([]LatestSpeedRow, error) {
 	return rows, nil
 }
 
+// QueryLatestSampleTime 返回最近一条流量采样的时间文本（YYYY-MM-DD HH:MM:SS）。
+// 参数/返回：无参数；表为空或表不存在时返回空字符串。
+// 失败场景：查询语法或连接异常时返回错误。
+// 副作用：无副作用，仅读取 traffic_stats 与 traffic_stats_hourly。
+// 说明：原始表只保留近两天，必须同时看小时聚合表，否则采集停掉两天后「最后采样时间」会变空。
+func (r *StatsRepository) QueryLatestSampleTime() (string, error) {
+	expr := "strftime('%Y-%m-%d %H:%M:%S', MAX(stat_datetime))"
+	switch r.store.DBType {
+	case "mysql":
+		expr = "DATE_FORMAT(MAX(stat_datetime), '%Y-%m-%d %H:%i:%s')"
+	case "postgresql":
+		expr = "to_char(MAX(stat_datetime), 'YYYY-MM-DD HH24:MI:SS')"
+	}
+	var rows []struct {
+		Latest *string `gorm:"column:latest"`
+	}
+	combined := "SELECT " + expr + " AS latest FROM (" +
+		"SELECT stat_datetime FROM traffic_stats UNION ALL SELECT stat_datetime FROM traffic_stats_hourly" +
+		") combined"
+	if err := r.store.DB.Raw(combined).Scan(&rows).Error; err != nil {
+		if !isMissingTableError(err) {
+			return "", err
+		}
+		// 小时表尚未建立时退回原始表。
+		rows = rows[:0]
+		if retryErr := r.store.DB.Raw("SELECT " + expr + " AS latest FROM traffic_stats").Scan(&rows).Error; retryErr != nil {
+			if isMissingTableError(retryErr) {
+				return "", nil
+			}
+			return "", retryErr
+		}
+	}
+	if len(rows) == 0 || rows[0].Latest == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(*rows[0].Latest), nil
+}
+
 func (r *StatsRepository) QuerySiteStats() ([]SiteStatRow, error) {
 	query := `
 		SELECT sites AS site_name,

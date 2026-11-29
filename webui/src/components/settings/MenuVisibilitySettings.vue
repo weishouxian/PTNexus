@@ -77,6 +77,7 @@ const menuItems: MenuItem[] = [
   { key: 'publish_logs', label: '发种日志', path: '/publish-logs' },
   { key: 'sites', label: '做种检索', path: '/sites' },
   { key: 'site_data', label: '站点数据', path: '/site-data' },
+  { key: 'auto_task', label: '自动领取任务', path: '/auto-task' },
   { key: 'resource_info', label: '资源信息', path: '/resource-info' },
   { key: 'bangumi', label: '番组数据', path: '/bangumi' },
   { key: 'settings', label: '设置', path: '/settings' },

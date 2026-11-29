@@ -40,6 +40,10 @@ const SPECIAL_LEVEL_ALIASES: string[][] = [
   // TTG 的「资深组」是元老组（免考核、长期不活动也保留账号），同样升不上去。
   // 只匹配「资深组」全词：ptcafe 的普通等级「Crazy User 资深玩家」不能被误伤。
   ['seniorgroup', '资深组'],
+  // 不可说 ssd 的元老/编辑/助理组：都是工作组任命，不靠做种量升级。
+  ['legend', '传说', '傳說'],
+  ['editor', '编辑员', '編輯員'],
+  ['assistant', '助理员', '助理員'],
 ]
 
 /** 判断某个等级名是否属于特殊用户组（`种子管理员(Torrent Manager)`、`贵宾(VIP)` 都能命中）。 */

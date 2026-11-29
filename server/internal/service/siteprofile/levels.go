@@ -1203,7 +1203,10 @@ func truncateText(value string, limit int) string {
 // 站点实际生效的是自定义「熊」等级体系（做种积分 + 抬高后的周数/分享率）。
 // 版本 16 起 杜比 hddolby 同口径补齐：FAQ 的做种积分/注册周数是旧值（且把「做种积分」
 // 写成「种积分」，前端匹配不到），按站点当前规则表覆盖。
-const levelsSchemaVersion = 16
+// 版本 17 起：青蛙补权限列与 Veteran 保号；我的PT mypt 改内置 10 级门槛（FAQ 只能回落标准表）；
+// 龙PT longpt 补「恐龙」别名；躺平 tangpt 默认保号为 User；可乐 colapt 改内置 7 级「罐子」体系。
+// 旧缓存里这些站的等级名/门槛/保号都是错的，必须重抓。
+const levelsSchemaVersion = 17
 
 // levelsCache 是落库的等级体系 JSON 结构。
 type levelsCache struct {

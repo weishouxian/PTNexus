@@ -81,3 +81,49 @@
     max-height: calc(100vh - 20px) !important;
   }
 }
+
+/* 日期选择面板：Element Plus 把面板宽度写死（单面板 322px、范围面板 646px），
+   小屏上会横向溢出视口。这里按视口收窄，并让日期表格跟着缩小。 */
+@media (max-width: 400px) {
+  .el-picker-panel.el-date-picker {
+    width: calc(100vw - 20px) !important;
+    max-width: 322px !important;
+  }
+
+  .el-picker-panel.el-date-picker .el-picker-panel__content {
+    width: auto !important;
+    margin: 0 6px !important;
+  }
+
+  .el-picker-panel.el-date-picker .el-date-table {
+    width: 100% !important;
+  }
+
+  /* has-time 的时间输入行原本靠两个 156px 定宽单元格撑开，同步收一下内边距 */
+  .el-picker-panel.el-date-picker .el-date-picker__time-header {
+    padding: 8px 4px 5px !important;
+  }
+}
+
+/* 范围选择器（datetimerange）原生 646px 并排两栏，小屏改成上下两栏堆叠 */
+@media (max-width: 680px) {
+  .el-picker-panel.el-date-range-picker {
+    width: calc(100vw - 20px) !important;
+    max-width: 646px !important;
+  }
+
+  .el-picker-panel.el-date-range-picker .el-picker-panel__body {
+    min-width: 0 !important;
+    display: block !important;
+  }
+
+  .el-picker-panel.el-date-range-picker .el-date-range-picker__content {
+    display: block !important;
+    width: 100% !important;
+  }
+
+  .el-picker-panel.el-date-range-picker .el-date-range-picker__content.is-left {
+    border-right: none !important;
+    border-bottom: 1px solid var(--el-border-color-light);
+  }
+}

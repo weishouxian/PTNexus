@@ -2,6 +2,7 @@ package siteprofile
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pt-nexus/server/internal/repository"
 )
 
 // 本文件实现自研/官方 JSON API 站的账号数据抓取。
@@ -30,6 +33,7 @@ const (
 	jsonChannelRousi   = "rousi"
 	jsonChannelYemaPT  = "yemapt"
 	jsonChannelZhuque  = "zhuque"
+	jsonChannelSunny   = "sunny"
 	requestTimeoutEach = 20 * time.Second
 )
 
@@ -69,6 +73,11 @@ func detectJSONChannel(siteCode, baseURL string) (jsonEndpoint, bool) {
 	case strings.Contains(haystack, "zhuque") || strings.Contains(haystack, "朱雀"):
 		// getSecurityInfo 只有身份；getInfo 才带 upload/download/seeding/bonus/seedBonus。
 		return jsonEndpoint{Channel: jsonChannelZhuque, Path: "/api/user/getInfo", Method: http.MethodGet, NeedCSRF: true}, true
+	case strings.ToLower(strings.TrimSpace(siteCode)) == "sunny" || strings.Contains(haystack, "sunnypt"):
+		// Sunny 是 Next.js 前端 + 独立 API 子域：网页侧全是 SPA 路由（userdetails.php / faq.php 都 404），
+		// 账号数据只能走 api.sunnypt.top 的 /api/v1/user/details/info。
+		// 鉴权也不是直接发 Cookie —— 要解出 AuthSession 里的 accessToken 再 Bearer（见 sunnyAccessToken）。
+		return jsonEndpoint{Channel: jsonChannelSunny, Path: "/api/v1/user/details/info", Method: http.MethodGet}, true
 	}
 	return jsonEndpoint{}, false
 }
@@ -152,12 +161,158 @@ func mteamRoleFromRoot(root any) string {
 }
 
 // jsonRequestBase 返回该 JSON 通道实际请求的域名。
-// 绝大多数站点的接口就在网页域下；M-Team 例外，网页域对 /api/* 直接 403。
+// 绝大多数站点的接口就在网页域下；M-Team 与 Sunny 例外，网页域不带 /api/*。
 func jsonRequestBase(channel, webBase string) string {
 	if channel == jsonChannelMTeam {
 		return mteamAPIBase
 	}
+	if channel == jsonChannelSunny {
+		return sunnyAPIBase
+	}
 	return webBase
+}
+
+// sunnyAPIBase 是 Sunny 的接口域名。网页域 sunnypt.top 是 Next.js 的 SPA，
+// 未匹配的前端路由会回落成 HTML（实测 /api/v1/user/details/info 返回 38142 字节的页面），
+// 接口只在 api.sunnypt.top 上。
+const sunnyAPIBase = "https://api.sunnypt.top"
+
+// sunnyClassNames 是 Sunny 的等级编号 → 等级名（站点前端同一套 NexusPHP 枚举：
+// 0 Peasant / 1 User / 2 Power User / … / 9 Nexus Master）。
+// 括号里是站点界面显示的中文别名；别名影响不了编号，接口只回 class 数字。
+var sunnyClassNames = map[int]string{
+	0: "Peasant（漂泊之人）",
+	1: "User（海贼新人）",
+	2: "Power User（船团精英）",
+	3: "Elite User（海贼船长）",
+	4: "Crazy User（过亿海贼）",
+	5: "Insane User（超新星）",
+	6: "Veteran User（王下七武海）",
+	7: "Extreme User（海上皇帝）",
+	8: "Ultimate User（海贼王）",
+	9: "Nexus Master（传说海贼）",
+}
+
+// sunnyAccessToken 从 Sunny 的会话 Cookie（AuthSession）里取出 API 真正要的访问令牌。
+//
+// 为什么不能直接把 Cookie 发过去：Sunny 的 AuthSession 是个 HS256 JWT，payload 里才装着
+// `accessToken`（形如 {"accessToken":"eyJ…","userId":12336,"class":4,…}）。
+// 实测把 Cookie、passkey、X-API-Key 直接发给 /api/v1/user/details/info 全部返回
+// 401 {"code":401000,"msg":"用户未登录"}；只有 `Authorization: Bearer <payload.accessToken>` 能过。
+// 如果用户直接在 Cookie 栏贴了裸 accessToken（三段 JWT 但 payload 没有 accessToken 字段），原样返回。
+func sunnyAccessToken(raw string) string {
+	value := strings.TrimSpace(raw)
+	if value == "" {
+		return ""
+	}
+	if index := strings.Index(strings.ToLower(value), "authsession="); index >= 0 {
+		value = value[index+len("authsession="):]
+		if end := strings.Index(value, ";"); end >= 0 {
+			value = value[:end]
+		}
+		value = strings.TrimSpace(value)
+	}
+	segments := strings.Split(value, ".")
+	if len(segments) != 3 {
+		return value
+	}
+	payload, ok := decodeJWTPayload(segments[1])
+	if !ok {
+		return value
+	}
+	if token, ok := payload["accessToken"].(string); ok && strings.TrimSpace(token) != "" {
+		return strings.TrimSpace(token)
+	}
+	return value
+}
+
+// decodeJWTPayload 解出 JWT 的 payload（base64url，不带签名校验 —— 这里只取字段，真伪由站点接口判定）。
+func decodeJWTPayload(segment string) (map[string]any, bool) {
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(segment), "="))
+	if err != nil {
+		return nil, false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		return nil, false
+	}
+	return payload, true
+}
+
+// sunnyApplyProfile 修正通用解析在 Sunny 上取反/取不到的字段。
+//
+// 三处必须单独处理：
+//  1. class 是纯数字（4），applyJSONPayload 会把纯数字当 ID 跳过 → 等级整列为空，需按枚举翻名；
+//  2. seed_bonus 是魔力值、seed_points 才是做种积分 —— 与通用别名的语义正好相反，不覆写就会把
+//     魔力值当成做种积分（升级进度里「做种积分」那一项会显示成 170445 而不是 281385）；
+//  3. added 是注册时间（unix 秒），通用别名里没有它，注册周数会算不出来。
+//
+// 等级表：站点没有任何等级体系接口（classes/classes.php 全 404），门槛只在规则页里，
+// 按内置 10 级直出。
+func sunnyApplyProfile(profile *Profile, root any) {
+	if data := jsonObjectAt(root, "data"); data != nil {
+		if name := sunnyClassName(data["class"]); name != "" {
+			profile.UserClass = name
+		}
+		if value, ok := sunnyNumber(data["seed_points"]); ok {
+			profile.SeedBonus = value
+		}
+		if value, ok := sunnyNumber(data["seed_bonus"]); ok {
+			profile.Bonus = value
+		}
+		if value, ok := sunnyNumber(data["added"]); ok && value > 0 {
+			profile.JoinDate = time.Unix(int64(value), 0).In(repository.DatabaseTimeZone).Format("2006-01-02 15:04:05")
+		}
+	}
+	if builtin, ok := builtinSiteLevels("sunny"); ok {
+		profile.Levels = builtin
+	}
+}
+
+// sunnyClassName 把接口的 class 数字翻成等级名；未知编号返回空（不猜）。
+func sunnyClassName(value any) string {
+	switch typed := value.(type) {
+	case float64:
+		return sunnyClassNames[int(typed)]
+	case string:
+		trimmed := strings.TrimSpace(typed)
+		number, err := strconv.Atoi(trimmed)
+		if err != nil {
+			return trimmed
+		}
+		return sunnyClassNames[number]
+	default:
+		return ""
+	}
+}
+
+// sunnyNumber 把 JSON 的数值（数字或数字字符串）转成 float64。
+func sunnyNumber(value any) (float64, bool) {
+	switch typed := value.(type) {
+	case float64:
+		return typed, true
+	case string:
+		parsed, err := strconv.ParseFloat(strings.TrimSpace(typed), 64)
+		if err != nil {
+			return 0, false
+		}
+		return parsed, true
+	default:
+		return 0, false
+	}
+}
+
+// jsonObjectAt 取根对象下某个键的对象值；不是对象时返回 nil。
+func jsonObjectAt(root any, key string) map[string]any {
+	payload, ok := root.(map[string]any)
+	if !ok {
+		return nil
+	}
+	object, ok := payload[key].(map[string]any)
+	if !ok {
+		return nil
+	}
+	return object
 }
 
 // fetchJSONProfile 走 JSON 接口抓取站点账号数据。
@@ -206,6 +361,14 @@ func fetchJSONProfile(ctx context.Context, target SiteTarget, endpoint jsonEndpo
 			cookie = "__Host-peergo_session=" + cookie
 		}
 		headers["Cookie"] = cookie
+	case jsonChannelSunny:
+		token := sunnyAccessToken(firstNonEmpty(cookie, passkey))
+		if token == "" {
+			return Profile{}, fmt.Errorf("未填写 Sunny 会话 Cookie（AuthSession）")
+		}
+		headers["Authorization"] = "Bearer " + token
+		headers["Origin"] = webBase
+		headers["Referer"] = webBase + "/"
 	default:
 		if cookie == "" {
 			return Profile{}, fmt.Errorf("未填写 Cookie")
@@ -262,6 +425,13 @@ func fetchJSONProfile(ctx context.Context, target SiteTarget, endpoint jsonEndpo
 			}
 		}
 	}
+	// 可乐的接口只回当前等级名（`经典罐`），站点没有等级体系接口，
+	// 7 级「罐子」体系（迷你罐 → 可乐大亨）按内置表直出，否则等级阶梯只剩一条占位行。
+	if endpoint.Channel == jsonChannelColapt {
+		if builtin, ok := builtinSiteLevels("colapt"); ok {
+			profile.Levels = builtin
+		}
+	}
 	// 朱雀的接口只返回当前等级名（`getInfo` 里的等级字段），没有任何等级体系接口，
 	// 规则写成「筑基 → 结丹 → … → 真仙」8 级且只在站点规则页里，所以按内置表直出，
 	// 否则等级阶梯与升级进度全空（之前只有一条「仅同步当前等级」的占位行）。
@@ -269,6 +439,11 @@ func fetchJSONProfile(ctx context.Context, target SiteTarget, endpoint jsonEndpo
 		if builtin, ok := builtinSiteLevels("zhuque"); ok {
 			profile.Levels = builtin
 		}
+	}
+	// Sunny 的 class 是裸数字（4）、seed_bonus/seed_points 语义与通用别名相反、
+	// added 是 unix 注册时间，统一在 sunnyApplyProfile 里修正。
+	if endpoint.Channel == jsonChannelSunny {
+		sunnyApplyProfile(&profile, root)
 	}
 	profile.UserID = firstNonEmpty(profile.UserID, target.UserID)
 	if profile.Username == "" && profile.UserID == "" {

@@ -44,6 +44,15 @@
               <span
                 >平均分享率 <b>{{ averageRatio }}</b></span
               >
+              <span class="is-ok"
+                >已保号 <b>{{ keepAliveCounts.kept }}</b></span
+              >
+              <span class="is-fail"
+                >未保号 <b>{{ keepAliveCounts.unmet }}</b></span
+              >
+              <span
+                >无法判断 <b>{{ keepAliveCounts.unknown }}</b></span
+              >
             </span>
             <el-button
               link
@@ -86,6 +95,46 @@
               <span class="summary-value">{{ averageRatio }}</span>
               <span class="summary-sub">无限分享率不计入</span>
             </div>
+            <!-- 保号状态三连：数字本身是筛选入口，点一下就把下方列表筛成对应状态 -->
+            <div
+              class="summary-card glass-card glass-rounded summary-card-link"
+              :class="{ 'is-active': keepAliveFilter === 'kept' }"
+              role="button"
+              tabindex="0"
+              title="只看已保号的站点"
+              @click="toggleKeepAliveFilter('kept')"
+              @keydown.enter.prevent="toggleKeepAliveFilter('kept')"
+            >
+              <span class="summary-label">保号站点数</span>
+              <span class="summary-value is-ok">{{ keepAliveCounts.kept }}</span>
+              <span class="summary-sub">已达保号线 · 点击筛选</span>
+            </div>
+            <div
+              class="summary-card glass-card glass-rounded summary-card-link"
+              :class="{ 'is-active': keepAliveFilter === 'unmet' }"
+              role="button"
+              tabindex="0"
+              title="只看未保号的站点"
+              @click="toggleKeepAliveFilter('unmet')"
+              @keydown.enter.prevent="toggleKeepAliveFilter('unmet')"
+            >
+              <span class="summary-label">未保号站点数</span>
+              <span class="summary-value is-fail">{{ keepAliveCounts.unmet }}</span>
+              <span class="summary-sub">还没养到保号线 · 点击筛选</span>
+            </div>
+            <div
+              class="summary-card glass-card glass-rounded summary-card-link"
+              :class="{ 'is-active': keepAliveFilter === 'unknown' }"
+              role="button"
+              tabindex="0"
+              title="只看无法判断保号状态的站点"
+              @click="toggleKeepAliveFilter('unknown')"
+              @keydown.enter.prevent="toggleKeepAliveFilter('unknown')"
+            >
+              <span class="summary-label">无法判断站点数</span>
+              <span class="summary-value is-muted">{{ keepAliveCounts.unknown }}</span>
+              <span class="summary-sub">站点没写保号规则或等级未匹配 · 点击筛选</span>
+            </div>
           </div>
 
           <div class="table-card main-card glass-card glass-rounded">
@@ -113,6 +162,17 @@
                   <el-option label="获取成功" value="ok" />
                   <el-option label="获取失败" value="fail" />
                   <el-option label="尚未获取" value="pending" />
+                </el-select>
+                <!-- 保号状态：按「当前等级是否达到该站保号等级」筛选，方便挑出还没养到保号线的站 -->
+                <el-select
+                  v-model="keepAliveFilter"
+                  placeholder="全部保号状态"
+                  clearable
+                  class="keep-select"
+                >
+                  <el-option label="已保号" value="kept" />
+                  <el-option label="未保号" value="unmet" />
+                  <el-option label="无法判定" value="unknown" />
                 </el-select>
                 <!-- 标签来自「站点管理」里给站点打的标签；多选时命中任一标签即显示 -->
                 <el-select
@@ -1071,6 +1131,11 @@ type SiteProfileRow = {
   keep_alive_level?: string
   /** 站点权限**自动识别**出的保号等级名（不受手动设置影响，用于提示会回到哪一级） */
   keep_alive_auto?: string
+  /**
+   * 是否已达保号线：true 已保号 / false 未保号 / null 无法判定。
+   * 由后端在刷新数据时算好并落在 site_profiles.keep_alive_reached，前端直接读，不再自己推。
+   */
+  keep_alive_reached?: boolean | null
   /** 站点在「站点管理」里打的标签（sites.tags） */
   tags?: string[]
 }
@@ -1139,6 +1204,11 @@ const keyword = ref('')
 const statusFilter = ref('')
 /** 标签筛选（多选，命中任一标签即显示；空数组 = 不筛选） */
 const tagFilter = ref<string[]>([])
+/**
+ * 保号状态筛选：kept 已保号 / unmet 未保号 / unknown 无法判定；空串 = 不筛。
+ * 与「状态」「标签」并列，各自独立生效。
+ */
+const keepAliveFilter = ref<'' | KeepAliveState>('')
 
 // 当日增量表：日期为空表示「今天」，由后端按服务器时区判定（避免浏览器时区与库时区不一致）
 const dailyDate = ref('')
@@ -1151,8 +1221,10 @@ const dailyTotals = ref({
   seed_bonus: 0,
 })
 
-/** 当前 Tab：账号累计数据 / 当日增量 / 上传趋势（图表只在对应 Tab 可见时才需要计算尺寸） */
+/** 当前 Tab：账号累计数据 / 当日增量 / 上传趋势 / 自动领取任务（图表只在对应 Tab 可见时才需要计算尺寸） */
 const activeTab = ref<'cumulative' | 'daily' | 'trend'>('cumulative')
+
+/** 自动领取任务面板：切到该 Tab 时重新拉一次（下次执行时间/执行结果都要最新） */
 
 // 当日上传 / 下载的站点占比饼图
 const uploadPieRef = ref<HTMLDivElement | null>(null)
@@ -1689,6 +1761,7 @@ const filteredRows = computed(() => {
   const tags = tagFilter.value
   return rows.value.filter((row) => {
     if (statusFilter.value && row.status !== statusFilter.value) return false
+    if (keepAliveFilter.value && keepAliveState(row) !== keepAliveFilter.value) return false
     if (tags.length) {
       const rowTags = (row.tags || []).map((tag) => tag.trim().toLowerCase())
       // 多选为「任一命中」，符合按标签浏览的习惯；要精确交集可只选一个标签
@@ -1885,22 +1958,85 @@ const levelTagType = (name: string): 'success' | 'warning' | 'danger' | 'info' |
   return 'info'
 }
 
+/** 保号状态：已保号 / 未保号 / 无法判定 */
+type KeepAliveState = 'kept' | 'unmet' | 'unknown'
+
+/**
+ * 判断该站账号是否已经养到保号线。
+ *
+ * 优先读后端落库的 `keep_alive_reached`（刷新数据时按等级表算好并保存，见
+ * server/internal/service/siteprofile/keep_alive_state.go）：true 已保号、false 未保号、
+ * null 无法判定。字段缺失时（老版本后端 / 本地缓存）才按等级表现算兜底，口径与后端一致：
+ * 等级表数组顺序即高低（后端 order = 下标，由低到高），当前等级下标 >= 保号等级下标即已保号。
+ *
+ * 无法判定（unknown）的三种情况：站点没有等级数据、站点没写保号规则、当前等级在表里匹配不上。
+ * 这三种**不能**算成「未保号」——否则会把压根没有保号概念的站点误报成需要养号。
+ */
+const keepAliveState = (row: SiteProfileRow): KeepAliveState => {
+  if (row.keep_alive_reached === true) return 'kept'
+  if (row.keep_alive_reached === false) return 'unmet'
+  if (row.keep_alive_reached === null) return 'unknown'
+  const levels = row.levels || []
+  if (!levels.length) return 'unknown'
+  const keepIndex = levels.findIndex((level) => level.keep_alive)
+  if (keepIndex < 0) return 'unknown'
+  const currentIndex = findCurrentLevelIndex(levels, row.user_class)
+  if (currentIndex < 0) return 'unknown'
+  return currentIndex >= keepIndex ? 'kept' : 'unmet'
+}
+
+/**
+ * 汇总卡里的保号三计数（已保号 / 未保号 / 无法判定）。
+ * 直接复用表格的 keepAliveState 口径，保证「卡片数字」与「点进去筛出的行数」永远一致。
+ */
+const keepAliveCounts = computed(() => {
+  const counts: Record<KeepAliveState, number> = { kept: 0, unmet: 0, unknown: 0 }
+  for (const row of rows.value) counts[keepAliveState(row)] += 1
+  return counts
+})
+
+/**
+ * 点汇总卡里的保号数字 → 自动筛出对应站点；再点一次取消筛选。
+ * 说明：汇总卡可以收起，但筛选结果在下方明细表，这里顺手把表格滚进视野，
+ * 避免小屏幕上点完数字看不到任何变化（以为没生效）。
+ */
+const toggleKeepAliveFilter = (state: KeepAliveState): void => {
+  keepAliveFilter.value = keepAliveFilter.value === state ? '' : state
+  nextTick(() => {
+    document.querySelector('.main-card')?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  })
+}
+
 /** 该站的保号等级名称（无等级数据时返回空串） */
 const keepAliveLevelName = (row: SiteProfileRow): string =>
   row.levels?.find((level) => level.keep_alive)?.name || ''
+
+/** 悬停提示里的进度文案：当前等级 + 距保号线还差几级（用于解释筛选结果） */
+const keepProgressText = (row: SiteProfileRow): string => {
+  const levels = row.levels || []
+  const keepIndex = levels.findIndex((level) => level.keep_alive)
+  if (keepIndex < 0) return ''
+  const current = (row.user_class || '').trim()
+  const currentIndex = findCurrentLevelIndex(levels, row.user_class)
+  if (currentIndex < 0) return current ? `当前等级 ${current}，未在等级表中匹配到` : ''
+  if (currentIndex >= keepIndex) return `当前 ${current}，已保号`
+  return `当前 ${current}，还差 ${keepIndex - currentIndex} 级`
+}
 
 /** 保号等级单元格的悬停说明：区分手动指定/自动识别，并提示可点击修改 */
 const keepAliveTooltip = (row: SiteProfileRow): string => {
   if (!hasLevels(row)) return '该站点还没有等级数据，刷新后即可设置保号等级'
   const name = keepAliveLevelName(row)
   const manual = (row.keep_alive_level || '').trim()
+  const progress = keepProgressText(row)
   // 手动值可能因站点改名而失效：此时行内仍显示自动结果，必须说明清楚，不能假装是手动选的那一级。
   if (manual && normalizeLevel(manual) !== normalizeLevel(name)) {
     return `手动指定：${manual}（当前等级表中已不存在，暂按自动识别：${name || '无'}）· 点击可修改`
   }
   if (!name) return '未从站点权限识别到保号等级，点击可手动指定'
   const source = manual ? '手动指定' : '按站点权限自动识别'
-  return `保号等级：${name}（${source}；该等级及以上账号永久保留）· 点击可修改`
+  const suffix = progress ? `；${progress}` : ''
+  return `保号等级：${name}（${source}；该等级及以上账号永久保留）${suffix} · 点击可修改`
 }
 
 /** 保号等级手动指定弹窗的状态 */
@@ -2603,6 +2739,11 @@ onBeforeUnmount(() => {
   width: 140px;
 }
 
+/* 保号状态筛选：三个选项文字长度接近，和状态下拉同宽即可 */
+.keep-select {
+  width: 140px;
+}
+
 /* 标签筛选：多选后要能放下两个标签 + 计数，给得比状态下拉宽一点 */
 .tag-select {
   width: 190px;
@@ -2692,7 +2833,8 @@ onBeforeUnmount(() => {
 
 .summary-grid {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  /* 8 张卡（含保号三连）按 4 列排两行；窄屏在下面的 media 查询里降列 */
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 12px;
   flex-shrink: 0;
 }
@@ -2702,6 +2844,31 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: 4px;
   padding: 12px 16px;
+}
+
+/* 保号三连是筛选入口：可点、可键盘回车，选中态描边提亮 */
+.summary-card-link {
+  cursor: pointer;
+  transition:
+    border-color 0.2s ease,
+    box-shadow 0.2s ease,
+    transform 0.2s ease;
+  border: 1px solid transparent;
+}
+
+.summary-card-link:hover {
+  transform: translateY(-1px);
+  border-color: var(--el-color-primary-light-5);
+}
+
+.summary-card-link.is-active {
+  border-color: var(--el-color-primary);
+  box-shadow: 0 0 0 1px var(--el-color-primary-light-5) inset;
+}
+
+.summary-card-link:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: 2px;
 }
 
 .summary-label {
@@ -2729,6 +2896,19 @@ onBeforeUnmount(() => {
 .summary-sub .is-fail {
   color: var(--el-color-danger);
   font-weight: 600;
+}
+
+/* 保号三连的数值同样上语义色，扫一眼就知道哪类站点多 */
+.summary-value.is-ok {
+  color: var(--el-color-success);
+}
+
+.summary-value.is-fail {
+  color: var(--el-color-danger);
+}
+
+.summary-value.is-muted {
+  color: var(--el-text-color-secondary);
 }
 
 .table-card {

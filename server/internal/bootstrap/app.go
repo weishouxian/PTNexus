@@ -27,6 +27,7 @@ import (
 	"github.com/pt-nexus/server/internal/service/scheduledseed"
 	"github.com/pt-nexus/server/internal/service/sitehealth"
 	"github.com/pt-nexus/server/internal/service/siteprofile"
+	"github.com/pt-nexus/server/internal/service/sitetask"
 	"github.com/pt-nexus/server/internal/service/trafficdaily"
 )
 
@@ -213,6 +214,13 @@ func NewApp() (*App, error) {
 	// 站点数据定时刷新：默认关闭，用户在页面顶部设置每天的执行时刻后由后台调度器触发全量抓取。
 	siteDataScheduler := siteprofile.NewScheduler(siteDataService, settingsService)
 	siteDataScheduler.Start()
+	// 自动领取任务：按站点读取 /task.php 任务列表并领取可领取的任务，计划由用户逐站设置。
+	siteTaskRepo := repository.NewSiteTaskRepository(store)
+	siteTaskConfigRepo := repository.NewSiteTaskConfigRepository(store)
+	siteTaskService := sitetask.NewService(siteRepo, siteTaskRepo, siteTaskConfigRepo)
+	siteTaskHandler := handler.NewSiteTaskHandler(siteTaskService)
+	siteTaskScheduler := sitetask.NewScheduler(siteTaskService)
+	siteTaskScheduler.Start()
 	torrentsHandler := handler.NewTorrentsHandler(torrentRepo)
 	torrentDataHandler := handler.NewTorrentDataHandler(torrentDataService)
 	// IYUU 指定站点辅种：以目标站为维度，把本地已做种资源在目标站重新做种。
@@ -266,6 +274,7 @@ func NewApp() (*App, error) {
 		bangumiHandler,
 		reseedHandler,
 		siteDataHandler,
+		siteTaskHandler,
 	)
 
 	return &App{Engine: engine, trackerWorker: trackerService, dailyWorker: trafficDailyService}, nil
@@ -293,6 +302,7 @@ func registerRoutes(
 	bangumiHandler *handler.BangumiHandler,
 	reseedHandler *handler.ReseedHandler,
 	siteDataHandler *handler.SiteDataHandler,
+	siteTaskHandler *handler.SiteTaskHandler,
 ) {
 	engine.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "服务正常", "service": "pt-nexus-go"})
@@ -385,11 +395,13 @@ func registerRoutes(
 		api.GET("/reseed/progress", reseedHandler.Progress)
 		api.POST("/reseed/stop", reseedHandler.Stop)
 		api.GET("/reseed/records", reseedHandler.Records)
+		api.DELETE("/reseed/records", reseedHandler.ClearRecords)
 
 		api.GET("/chart_data", statsHandler.ChartData)
 		api.GET("/speed_data", statsHandler.SpeedData)
 		api.GET("/recent_speed_data", statsHandler.RecentSpeedData)
 		api.GET("/speed_chart_data", statsHandler.SpeedChartData)
+		api.GET("/traffic_collect_status", statsHandler.CollectStatus)
 		api.GET("/site_stats", statsHandler.SiteStats)
 		api.GET("/group_stats", statsHandler.GroupStats)
 
@@ -431,6 +443,7 @@ func registerRoutes(
 		migrateAPI.POST("/publish_queue/next_wave", migrateHandler.PublishQueuePublishNextWave)
 		migrateAPI.POST("/publish_queue/tasks/:queue_task_id/publish_now", migrateHandler.PublishQueuePublishNow)
 		migrateAPI.DELETE("/publish_queue/tasks/:queue_task_id", migrateHandler.PublishQueueDeleteTask)
+		migrateAPI.DELETE("/publish_queue/finished", migrateHandler.PublishQueueClearFinished)
 
 		migrateAPI.POST("/batch_fetch_seed_data", migrateHandler.BatchFetchSeedData)
 		migrateAPI.POST("/update_preview_data", migrateHandler.UpdatePreviewData)
@@ -487,6 +500,14 @@ func registerRoutes(
 		sitesAPI.GET("/profiles/daily", siteDataHandler.Daily)
 		// 上传增量趋势：按天/按月聚合，供趋势折线图使用。
 		sitesAPI.GET("/profiles/trend", siteDataHandler.Trend)
+		// 自动领取任务：GET 读计划与任务快照，POST /config 保存计划，POST /run 立即执行（异步）。
+		sitesAPI.GET("/tasks", siteTaskHandler.List)
+		sitesAPI.POST("/tasks/run", siteTaskHandler.Run)
+		// 任务级计划：GET 列表，POST /items/config 保存，POST /items/run 立即执行单任务，GET /logs 查日志。
+		sitesAPI.GET("/tasks/items", siteTaskHandler.ListPlans)
+		sitesAPI.POST("/tasks/items/config", siteTaskHandler.SavePlan)
+		sitesAPI.POST("/tasks/items/run", siteTaskHandler.RunPlan)
+		sitesAPI.GET("/tasks/logs", siteTaskHandler.Logs)
 	}
 
 	configAPI := engine.Group("/api/config")

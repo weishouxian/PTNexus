@@ -93,8 +93,16 @@ sync_frontend_dist_tree() {
     rsync -a --delete --exclude 'placeholder.txt' "$src/" "$dst/"
     return
   fi
-  find "$dst" -mindepth 1 -maxdepth 1 ! -name 'placeholder.txt' -exec rm -rf {} +
+  # 增量同步而不是「清空重建」：整目录 rm 会触发批量删除保护（>50 文件），
+  # 且 Windows 下 find -exec 派生子进程还可能因环境块过大失败。
   cp -R "$src/." "$dst/"
+  local rel
+  while IFS= read -r rel; do
+    [[ -z "$rel" ]] && continue
+    [[ "$rel" == "placeholder.txt" ]] && continue
+    [[ -e "$src/$rel" ]] && continue
+    rm -f "$dst/$rel"
+  done < <(cd "$dst" && find . -type f -print | sed 's|^\./||')
 }
 
 require_makensis() {

@@ -2,6 +2,7 @@ package reseed
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strconv"
@@ -12,6 +13,9 @@ import (
 	"github.com/pt-nexus/server/internal/repository"
 	"github.com/pt-nexus/server/internal/service/iyuu"
 )
+
+// ErrReseedRunning 表示辅种任务正在运行，此时不允许清空记录。
+var ErrReseedRunning = errors.New("辅种任务正在运行，请先停止或等待结束后再清空记录")
 
 const (
 	// supportedTTL 是「已确知 IYUU 支持站点」的内存缓存时长。
@@ -435,6 +439,29 @@ func (s *Service) Progress(taskID string) (*Task, bool) {
 // 副作用：只读数据库。
 func (s *Service) Records(filter repository.ReseedRecordFilter) ([]repository.ReseedRecord, int64, error) {
 	return s.repo.List(filter)
+}
+
+// ClearRecords 清空全部辅种记录，返回删除的行数。
+// 参数/返回：无参数；返回删除条数。
+// 失败场景：数据库执行失败。
+// 副作用：清空 reseed_records 表。
+//
+// 只清记录台账，不动下载器里的种子，也不改 torrents 表的做种状态：
+// 任务正在运行时拒绝清空，否则后面的记录会立刻补回来，看起来像没清干净。
+func (s *Service) ClearRecords() (int64, error) {
+	s.mu.Lock()
+	running := false
+	for _, task := range s.tasks {
+		if task.IsRunning {
+			running = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if running {
+		return 0, ErrReseedRunning
+	}
+	return s.repo.Clear()
 }
 
 // Stop 请求停止当前任务（仅在组与组之间生效）。

@@ -17,7 +17,13 @@ const (
 	trackerModule                 = "流量采集"
 	defaultAggregationIntervalSec = 21600
 	defaultRetentionHours         = 48
-	defaultFlushPeriodSec         = 60
+
+	// collectCheckIntervalSec 是调度节拍：每 5 秒探测一次采集开关与间隔，到点才真正请求下载器。
+	collectCheckIntervalSec = 5
+	// 拉取频率默认 30 分钟，最小 1 分钟（低于 1 分钟对累计流量统计没有意义，只会徒增下载器负载）。
+	defaultCollectIntervalMinutes = 30
+	minCollectIntervalMinutes     = 1
+	maxCollectIntervalMinutes     = 1440
 )
 
 type downloaderConfig struct {
@@ -45,12 +51,10 @@ type Service struct {
 	stopCh    chan struct{}
 	doneCh    chan struct{}
 
-	stateMu          sync.Mutex
-	started          bool
-	trafficBuffer    []repository.TrafficStatRecord
-	lastCumulative   map[string]repository.CumulativeSnapshot
-	lastFlushTime    time.Time
-	aggregationCount int
+	stateMu        sync.Mutex
+	started        bool
+	trafficBuffer  []repository.TrafficStatRecord
+	lastCumulative map[string]repository.CumulativeSnapshot
 }
 
 // New 创建流量采集服务实例。
@@ -65,7 +69,6 @@ func New(repo *repository.StatsRepository, cfg *config.Manager) *Service {
 		doneCh:         make(chan struct{}),
 		trafficBuffer:  make([]repository.TrafficStatRecord, 0),
 		lastCumulative: map[string]repository.CumulativeSnapshot{},
-		lastFlushTime:  time.Now(),
 	}
 }
 
@@ -117,18 +120,21 @@ func (s *Service) run() {
 		s.stateMu.Unlock()
 	}
 
-	intervalSeconds := s.resolveIntervalSeconds()
-	batchSize := s.resolveBatchSize(intervalSeconds)
+	intervalSeconds := collectCheckIntervalSec
 	// logx.Infof(
 	// 	trackerModule,
-	// 	"采集线程已启动 interval=%ds batch_size=%d aggregation_interval=%ds",
+	// 	"采集线程已启动 check_interval=%ds aggregation_interval=%ds",
 	// 	intervalSeconds,
-	// 	batchSize,
 	// 	defaultAggregationIntervalSec,
 	// )
 
 	ticker := time.NewTicker(time.Duration(intervalSeconds) * time.Second)
 	defer ticker.Stop()
+
+	// 采集开关/间隔由设置页控制：关闭时不请求任何下载器；开启后到点采集一次。
+	enabledPrev := false
+	var lastCollectAt time.Time
+	lastAggregateAt := time.Now()
 
 	for {
 		select {
@@ -136,30 +142,38 @@ func (s *Service) run() {
 			s.flushBuffer("停止前刷新")
 			logx.Infof(trackerModule, "采集线程已停止")
 			return
-		case <-ticker.C:
-			currentInterval := s.resolveIntervalSeconds()
-			if currentInterval != intervalSeconds {
-				intervalSeconds = currentInterval
-				batchSize = s.resolveBatchSize(intervalSeconds)
-				ticker.Reset(time.Duration(intervalSeconds) * time.Second)
-				logx.Infof(trackerModule, "采集间隔已更新 interval=%ds batch_size=%d", intervalSeconds, batchSize)
+		case now := <-ticker.C:
+			enabled, intervalMinutes := s.resolveCollectConfig()
+			if !enabled {
+				if enabledPrev {
+					s.flushBuffer("流量采集已关闭")
+					logx.Infof(trackerModule, "流量采集已关闭，暂停拉取下载器数据")
+				}
+				enabledPrev = false
+				lastCollectAt = time.Time{}
+				continue
 			}
+
+			if !enabledPrev {
+				enabledPrev = true
+				lastCollectAt = time.Time{}
+				logx.Infof(trackerModule, "流量采集已开启 interval=%dm", intervalMinutes)
+			}
+
+			// 刚开启时立即采一次，之后按设置间隔（最小 1 分钟）采集。
+			if !lastCollectAt.IsZero() && now.Sub(lastCollectAt) < time.Duration(intervalMinutes)*time.Minute {
+				continue
+			}
+			lastCollectAt = now
 
 			records := s.collectTrafficRecords()
 			if len(records) > 0 {
 				s.appendRecords(records)
-				if s.bufferSize() >= batchSize {
-					s.flushBuffer("达到批量阈值")
-				}
+				s.flushBuffer("采集完成")
 			}
 
-			if s.shouldPeriodicFlush() {
-				s.flushBuffer("达到周期刷新阈值")
-			}
-
-			s.aggregationCount += intervalSeconds
-			if s.aggregationCount >= defaultAggregationIntervalSec {
-				s.aggregationCount = 0
+			if now.Sub(lastAggregateAt) >= time.Duration(defaultAggregationIntervalSec)*time.Second {
+				lastAggregateAt = now
 				aggregated, deleted, aggErr := s.repo.AggregateHourlyTraffic(defaultRetentionHours)
 				if aggErr != nil {
 					logx.Warnf(trackerModule, "小时聚合失败 err=%v", aggErr)
@@ -171,24 +185,23 @@ func (s *Service) run() {
 	}
 }
 
-func (s *Service) resolveIntervalSeconds() int {
+// resolveCollectConfig 返回流量采集是否开启，以及拉取间隔（分钟，已按上下限收敛）。
+// 参数/返回：无参数；关闭时返回 (false, 0)，开启时返回 (true, 1~1440)。
+// 失败场景：设置为空或类型异常时回落默认值（关闭 / 5 分钟）。
+// 副作用：无，仅读取配置。
+func (s *Service) resolveCollectConfig() (bool, int) {
 	settings := s.cfg.Get()
-	realtimeEnabled := toBool(settings["realtime_speed_enabled"], false)
-	if realtimeEnabled {
-		return 1
+	if !toBool(settings["traffic_collect_enabled"], true) {
+		return false, 0
 	}
-	return 60
-}
-
-func (s *Service) resolveBatchSize(intervalSeconds int) int {
-	if intervalSeconds <= 0 {
-		return 1
+	minutes := toInt(settings["traffic_collect_interval_minutes"], defaultCollectIntervalMinutes)
+	if minutes < minCollectIntervalMinutes {
+		minutes = minCollectIntervalMinutes
 	}
-	size := defaultFlushPeriodSec / intervalSeconds
-	if size <= 0 {
-		return 1
+	if minutes > maxCollectIntervalMinutes {
+		minutes = maxCollectIntervalMinutes
 	}
-	return size
+	return true, minutes
 }
 
 func (s *Service) collectTrafficRecords() []repository.TrafficStatRecord {
@@ -291,21 +304,6 @@ func (s *Service) appendRecords(records []repository.TrafficStatRecord) {
 	s.stateMu.Unlock()
 }
 
-func (s *Service) bufferSize() int {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	return len(s.trafficBuffer)
-}
-
-func (s *Service) shouldPeriodicFlush() bool {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
-	if len(s.trafficBuffer) == 0 {
-		return false
-	}
-	return time.Since(s.lastFlushTime) >= time.Duration(defaultFlushPeriodSec)*time.Second
-}
-
 func (s *Service) flushBuffer(reason string) {
 	_ = reason
 
@@ -317,7 +315,6 @@ func (s *Service) flushBuffer(reason string) {
 	pending := make([]repository.TrafficStatRecord, len(s.trafficBuffer))
 	copy(pending, s.trafficBuffer)
 	s.trafficBuffer = s.trafficBuffer[:0]
-	s.lastFlushTime = time.Now()
 	s.stateMu.Unlock()
 
 	_, err := s.repo.UpsertTrafficStats(pending)

@@ -22,6 +22,15 @@
       </div>
     </div>
 
+    <!-- 流量采集关闭提示：避免把「数字不动」误判成下载器或统计异常 -->
+    <div v-if="collectStatus && !collectStatus.enabled" class="collect-off-banner glass-card glass-rounded">
+      <span class="collect-off-text">
+        流量采集已关闭，今日 / 本月 / 累计流量数据停止于
+        <b>{{ collectStatus.last_sample_at || '（尚无采样）' }}</b>
+      </span>
+      <el-link type="primary" underline="never" @click="goToInfo">前往流量统计页开启</el-link>
+    </div>
+
     <!-- 转种规则说明（下载器卡片上方） -->
     <el-card class="rules-card glass-card glass-rounded">
       <div class="rules-header">
@@ -114,6 +123,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted } from 'vue'
+import { useRouter } from 'vue-router'
 import axios from 'axios'
 import { ElNotification } from '@/utils/uiNotify'
 
@@ -127,7 +137,34 @@ interface DownloaderInfo {
   } | null
 }
 
+interface CollectStatus {
+  enabled: boolean
+  interval_minutes: number
+  last_sample_at: string
+}
+
+const router = useRouter()
 const downloaderInfo = ref<DownloaderInfo[]>([])
+const collectStatus = ref<CollectStatus | null>(null)
+
+const goToInfo = () => {
+  router.push('/info')
+}
+
+// 首页的今日/本月/累计来自流量采样表，采集关闭后只会冻结不再增长：
+// 拉一次状态，用于在页面上说明「数据停在哪一刻」。
+const fetchCollectStatus = async () => {
+  try {
+    const { data } = await axios.get<CollectStatus>('/api/traffic_collect_status')
+    collectStatus.value = {
+      enabled: data?.enabled === true,
+      interval_minutes: Number(data?.interval_minutes) || 30,
+      last_sample_at: typeof data?.last_sample_at === 'string' ? data.last_sample_at : '',
+    }
+  } catch (error) {
+    console.error('获取流量采集状态失败:', error)
+  }
+}
 
 const fetchDownloaderInfo = async () => {
   try {
@@ -141,10 +178,12 @@ const fetchDownloaderInfo = async () => {
 
 onMounted(() => {
   fetchDownloaderInfo()
+  fetchCollectStatus()
 
   // 每30秒自动刷新一次下载器信息
   setInterval(() => {
     fetchDownloaderInfo()
+    fetchCollectStatus()
   }, 30000)
 })
 </script>
@@ -167,6 +206,24 @@ onMounted(() => {
 .home-container {
   -ms-overflow-style: none; /* IE and Edge */
   scrollbar-width: none; /* Firefox */
+}
+
+.collect-off-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 10px 16px;
+  margin-bottom: 16px;
+  font-size: 13px;
+  color: #b88230;
+  border-left: 3px solid #e6a23c;
+}
+
+.collect-off-text b {
+  color: #8a5b00;
+  font-weight: 600;
 }
 
 .warning-banner {

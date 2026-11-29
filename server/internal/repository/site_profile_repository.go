@@ -44,6 +44,13 @@ type SiteProfile struct {
 	// ⚠️ 必须单独存一列，不能写进 LevelsJSON：等级体系每 7 天会重抓一次，写进缓存会被覆盖，
 	// 用户改过的保号线就白改了。Upsert 的更新清单里也刻意不含本列。
 	KeepAliveLevel string `json:"keep_alive_level" gorm:"column:keep_alive_level;size:128"`
+	// KeepAliveReached 记录「当前等级是否已达到该站保号线」：true 已保号 / false 未保号 / NULL 无法判定
+	// （站点没有等级数据、没写保号规则、或当前等级在等级表里匹配不到）。
+	//
+	// 为什么要落库而不是每次前端现算：这是一份抓取快照的结论，随刷新一起更新，
+	// 前端筛选/排序直接读字段即可，口径也只在后端维护一份。
+	// 计算入口是 siteprofile 服务的 refreshKeepAliveState（抓取落库后 + 手动改保号线后各跑一次）。
+	KeepAliveReached *bool `json:"keep_alive_reached" gorm:"column:keep_alive_reached"`
 	// Source 记录本次数据来源通道：nexusphp / json，便于排错时定位解析分支。
 	Source string `json:"source" gorm:"column:source;size:16"`
 	// Status 为 ok / fail / skip，前端据此着色；Message 存放失败原因或解析告警。
@@ -141,28 +148,34 @@ func (r *SiteProfileRepository) Upsert(profile SiteProfile) error {
 		if strings.TrimSpace(profile.LevelsJSON) == "" {
 			profile.LevelsJSON = existing.LevelsJSON
 		}
+		// 保号结论同 levels_json：本次没算出结果（失败/跳过）就保留上次的，
+		// 否则一次 Cookie 失效会把「已保号」冲成「无法判定」。
+		if profile.KeepAliveReached == nil {
+			profile.KeepAliveReached = existing.KeepAliveReached
+		}
 		profile.ID = existing.ID
 		return r.store.DB.Model(&SiteProfile{}).Where("id = ?", existing.ID).Updates(map[string]any{
-			"nickname":    profile.Nickname,
-			"base_url":    profile.BaseURL,
-			"user_id":     profile.UserID,
-			"username":    profile.Username,
-			"user_class":  profile.UserClass,
-			"uploaded":    profile.Uploaded,
-			"downloaded":  profile.Downloaded,
-			"ratio":       profile.Ratio,
-			"bonus":       profile.Bonus,
-			"seed_bonus":  profile.SeedBonus,
-			"seeding":     profile.Seeding,
-			"leeching":    profile.Leeching,
-			"invites":     profile.Invites,
-			"join_date":   profile.JoinDate,
-			"source":      profile.Source,
-			"status":      profile.Status,
-			"message":     profile.Message,
-			"levels_json": profile.LevelsJSON,
-			"fetched_at":  profile.FetchedAt,
-			"updated_at":  profile.UpdatedAt,
+			"nickname":           profile.Nickname,
+			"base_url":           profile.BaseURL,
+			"user_id":            profile.UserID,
+			"username":           profile.Username,
+			"user_class":         profile.UserClass,
+			"uploaded":           profile.Uploaded,
+			"downloaded":         profile.Downloaded,
+			"ratio":              profile.Ratio,
+			"bonus":              profile.Bonus,
+			"seed_bonus":         profile.SeedBonus,
+			"seeding":            profile.Seeding,
+			"leeching":           profile.Leeching,
+			"invites":            profile.Invites,
+			"join_date":          profile.JoinDate,
+			"source":             profile.Source,
+			"status":             profile.Status,
+			"message":            profile.Message,
+			"levels_json":        profile.LevelsJSON,
+			"keep_alive_reached": profile.KeepAliveReached,
+			"fetched_at":         profile.FetchedAt,
+			"updated_at":         profile.UpdatedAt,
 		}).Error
 	}
 	return r.store.DB.Create(&profile).Error
@@ -194,6 +207,32 @@ func (r *SiteProfileRepository) UpdateKeepAliveLevel(siteCode, name string) erro
 	}
 	return r.store.DB.Model(&SiteProfile{}).Where("id = ?", existing.ID).
 		Update("keep_alive_level", strings.TrimSpace(name)).Error
+}
+
+// UpdateKeepAliveReached 写入「当前等级是否已达保号线」的判定结果。
+// 参数/返回：siteCode 必填；reached 为 true 已保号 / false 未保号 / nil 无法判定；返回 error。
+// 失败场景：数据库未初始化、站点代码为空、站点无数据行、写入失败。
+// 副作用：只更新 keep_alive_reached 一列（nil 写成 NULL）。
+//
+// 说明：与 UpdateKeepAliveLevel 同理用单列写 —— 这里只是把等级表的判定结论落下来，
+// 不能顺手覆盖上传量/等级/状态。用 map 而不是 Update 结构体，nil 才能写成 NULL。
+func (r *SiteProfileRepository) UpdateKeepAliveReached(siteCode string, reached *bool) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil
+	}
+	siteCode = strings.TrimSpace(siteCode)
+	if siteCode == "" {
+		return errors.New("站点代码不能为空")
+	}
+	existing, err := r.GetBySiteCode(siteCode)
+	if err != nil {
+		return err
+	}
+	if existing.ID == 0 {
+		return ErrSiteProfileNotFound
+	}
+	return r.store.DB.Model(&SiteProfile{}).Where("id = ?", existing.ID).
+		Updates(map[string]any{"keep_alive_reached": reached}).Error
 }
 
 // ErrSiteProfileNotFound 表示该站点还没有抓取过数据（site_profiles 里没有对应行）。

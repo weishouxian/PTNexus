@@ -171,6 +171,22 @@ func (s *TorrentDataService) sortData(data []map[string]any, sortProp, sortOrder
 		sortProp = value
 	}
 
+	// 时间列（目前只有「添加时间」）：转 unix 再比，避免 MySQL RFC3339 与 SQLite 空格格式混排。
+	if sortProp == "first_seen" {
+		sort.SliceStable(data, func(i, j int) bool {
+			left := torrentTimeValue(stringValue(data[i][sortProp], ""))
+			right := torrentTimeValue(stringValue(data[j][sortProp], ""))
+			if left != right {
+				if descending {
+					return left > right
+				}
+				return left < right
+			}
+			return numberValue(data[i]["size"]) > numberValue(data[j]["size"])
+		})
+		return
+	}
+
 	numericFields := map[string]struct{}{
 		"size":               {},
 		"progress":           {},

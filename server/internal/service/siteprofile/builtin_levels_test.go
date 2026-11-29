@@ -7,7 +7,7 @@ import (
 )
 
 // 青蛙的 FAQ 已 302 到 Nuxt Wiki，抓不到等级表，只能按内置表直出。
-// 这里锁住「等级数、顺序、无保号、两条路线」这几件容易回归的事。
+// 这里锁住「等级数、顺序、保号起点、两条路线、权限列」这几件容易回归的事。
 func TestBuiltinSiteLevelsQingwap(t *testing.T) {
 	levels, ok := builtinSiteLevels("qingwapt")
 	if !ok {
@@ -20,8 +20,9 @@ func TestBuiltinSiteLevelsQingwap(t *testing.T) {
 		if level.Order != index {
 			t.Fatalf("第 %d 级 order = %d", index, level.Order)
 		}
-		if level.KeepAlive {
-			t.Fatalf("青蛙没有「永远保留账号」表述，%s 不应标保号", level.Name)
+		// 权限里写明「veteran 及以上用户会永远保留账号」，保号线落在 Veteran（下标 6）
+		if want := index == 6; level.KeepAlive != want {
+			t.Fatalf("第 %d 级 %s 的保号标记 = %v，期望 %v", index, level.Name, level.KeepAlive, want)
 		}
 	}
 	if levels[0].Name != "Peasant(青蛙卵)" || levels[8].Name != "Ultimate User(极巨化妙蛙花)" {
@@ -34,10 +35,112 @@ func TestBuiltinSiteLevelsQingwap(t *testing.T) {
 	if !strings.Contains(power.Requirements, "35 天") {
 		t.Fatalf("Power User 应带注册天数门槛，实际：%s", power.Requirements)
 	}
+	if !strings.Contains(power.Privileges, "邀请名额") {
+		t.Fatalf("Power User 应带权限列，实际：%q", power.Privileges)
+	}
+	if !strings.Contains(levels[6].Privileges, "永远保留账号") {
+		t.Fatalf("Veteran 权限应写明永远保留账号，实际：%q", levels[6].Privileges)
+	}
 
 	// 其它站点不应命中内置表（仍走 FAQ 解析）
 	if _, ok := builtinSiteLevels("hdsky"); ok {
 		t.Fatalf("非青蛙站点不应命中内置等级表")
+	}
+}
+
+// 我的PT（mypt）的 FAQ 解析不出等级表，只能回落到标准 10 级；
+// 站点真实规则（做种积分 40000 起、Veteran 保号）按内置表直出。
+func TestBuiltinSiteLevelsMypt(t *testing.T) {
+	levels, ok := builtinSiteLevels("mypt")
+	if !ok {
+		t.Fatalf("mypt 应命中内置等级表")
+	}
+	if len(levels) < 10 {
+		t.Fatalf("等级数 = %d，期望至少 10（Peasant..Nexus Master）", len(levels))
+	}
+	keepIndex := -1
+	for index, level := range levels {
+		if level.KeepAlive {
+			if keepIndex >= 0 {
+				t.Fatalf("保号等级应只有一个，发现 %s 与 %s", levels[keepIndex].Name, level.Name)
+			}
+			keepIndex = index
+		}
+	}
+	if keepIndex != 6 {
+		t.Fatalf("保号线下标 = %d，期望 6(Veteran User)", keepIndex)
+	}
+	if levels[6].Name != "Veteran User" {
+		t.Fatalf("保号等级 = %s，期望 Veteran User", levels[6].Name)
+	}
+	if !strings.Contains(levels[2].Requirements, "40000") {
+		t.Fatalf("Power User 门槛应为站点值（做种积分 40000），实际：%s", levels[2].Requirements)
+	}
+	if strings.Contains(levels[2].Requirements, "14888") {
+		t.Fatalf("Power User 不应沿用标准 10 级表的 14888 门槛，实际：%s", levels[2].Requirements)
+	}
+}
+
+// 可乐是自研接口站，只回当前等级名，7 级「罐子」体系按内置表直出。
+func TestBuiltinSiteLevelsColapt(t *testing.T) {
+	levels, ok := builtinSiteLevels("colapt")
+	if !ok {
+		t.Fatalf("colapt 应命中内置等级表")
+	}
+	want := []string{"迷你罐", "经典罐", "玻璃瓶", "分享装", "家庭装", "可乐收藏家", "可乐大亨"}
+	if len(levels) != len(want) {
+		t.Fatalf("等级数 = %d，期望 %d", len(levels), len(want))
+	}
+	for index, level := range levels {
+		if level.Name != want[index] {
+			t.Fatalf("第 %d 级 = %s，期望 %s", index, level.Name, want[index])
+		}
+		if level.KeepAlive != (index == len(want)-1) {
+			t.Fatalf("%s 的保号标记 = %v，期望 %v（仅可乐大亨保号）", level.Name, level.KeepAlive, index == len(want)-1)
+		}
+	}
+	if !strings.Contains(levels[6].Requirements, "50 TiB") {
+		t.Fatalf("可乐大亨应带 50 TiB 上传门槛，实际：%s", levels[6].Requirements)
+	}
+}
+
+// 龙PT 的 FAQ 能解析出英文等级名，别名（恐龙）按内置表补齐。
+func TestApplyBuiltinLevelAliasesLongpt(t *testing.T) {
+	levels := []UserLevel{
+		{Name: "Peasant", Order: 0},
+		{Name: "Power User", Order: 1},
+		{Name: "Nexus Master", Order: 2},
+	}
+	applyBuiltinLevelAliases("longpt", levels)
+	if levels[0].Name != "Peasant(无颚龙)" || levels[1].Name != "Power User(甲龙)" || levels[2].Name != "Nexus Master(霸王龙)" {
+		t.Fatalf("龙PT 别名未应用：%v", []string{levels[0].Name, levels[1].Name, levels[2].Name})
+	}
+	// 其它站点不受影响
+	other := []UserLevel{{Name: "Power User", Order: 0}}
+	applyBuiltinLevelAliases("hdsky", other)
+	if other[0].Name != "Power User" {
+		t.Fatalf("非龙PT 站点不应改等级名：%s", other[0].Name)
+	}
+}
+
+// 躺平站 FAQ 没写保号规则，用户确认默认保号为 User。
+func TestApplyBuiltinKeepAliveTangpt(t *testing.T) {
+	levels := []UserLevel{
+		{Name: "Peasant", Order: 0},
+		{Name: "User", Order: 1},
+		{Name: "Power User", Order: 2, KeepAlive: true},
+	}
+	applyBuiltinKeepAlive("tangpt", levels)
+	for index, level := range levels {
+		if level.KeepAlive != (index == 1) {
+			t.Fatalf("%s 保号标记 = %v，期望仅 User 为 true", level.Name, level.KeepAlive)
+		}
+	}
+	// 没配置内置保号线的站点保持原样
+	other := []UserLevel{{Name: "User", Order: 0, KeepAlive: true}}
+	applyBuiltinKeepAlive("hdsky", other)
+	if !other[0].KeepAlive {
+		t.Fatalf("非躺平站不应改动保号标记")
 	}
 }
 

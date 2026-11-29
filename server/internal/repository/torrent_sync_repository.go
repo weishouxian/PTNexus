@@ -66,6 +66,7 @@ type torrentUpsertRow struct {
 	OfficialSite string  `gorm:"column:official_site"`
 	DownloaderID string  `gorm:"column:downloader_id"`
 	LastSeen     string  `gorm:"column:last_seen"`
+	FirstSeen    string  `gorm:"column:first_seen"`
 	Seeders      int64   `gorm:"column:seeders"`
 	IsHidden     int     `gorm:"column:is_hidden"`
 	HiddenReason string  `gorm:"column:hidden_reason"`
@@ -243,6 +244,9 @@ func (r *TorrentDataRepository) SyncDownloaderTorrents(downloaderID string, reco
 				OfficialSite: strings.TrimSpace(record.OfficialSite),
 				DownloaderID: trimmedID,
 				LastSeen:     lastSeen,
+				// FirstSeen 只在首次插入时生效（冲突时不在 DoUpdates 列表里），
+				// 所以「添加时间」不会被后续同步刷成最新时间。
+				FirstSeen:    lastSeen,
 				Seeders:      record.Seeders,
 				IsHidden:     0,
 				HiddenReason: "",

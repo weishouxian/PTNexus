@@ -63,6 +63,14 @@ func (h *StatsHandler) SpeedChartData(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+// CollectStatus 返回流量采集开关、拉取间隔与最后一次采样时间。
+// 参数/返回：无参数；HTTP 200 返回 {enabled, interval_minutes, last_sample_at}。
+// 失败场景：无，采样时间查询失败时 last_sample_at 为空字符串。
+// 副作用：无，仅读取配置与数据库。
+func (h *StatsHandler) CollectStatus(c *gin.Context) {
+	c.JSON(http.StatusOK, h.service.GetCollectStatus())
+}
+
 func (h *StatsHandler) SiteStats(c *gin.Context) {
 	result, err := h.service.GetSiteStats()
 	if err != nil {

@@ -84,6 +84,9 @@ func (m *Manager) UseStore(store SettingsStore) error {
 	if found {
 		merged := deepCopyMap(defaultConfig())
 		mergeMap(merged, dbConfig)
+		// 旧版本用 realtime_speed_enabled（每秒采集）控制流量采集，现已由
+		// traffic_collect_enabled + traffic_collect_interval_minutes 取代，加载时清掉残留 key。
+		delete(merged, "realtime_speed_enabled")
 		m.config = merged
 	} else {
 		m.config = deepCopyMap(m.config)
@@ -186,8 +189,10 @@ func (m *Manager) ensureAuthBootstrapLocked() {
 
 func defaultConfig() map[string]any {
 	return map[string]any{
-		"downloaders":            []any{},
-		"realtime_speed_enabled": false,
+		"downloaders": []any{},
+		// 流量统计采集：关闭则完全不请求下载器；开启后按 interval 分钟拉取一次（最小 1 分钟）。
+		"traffic_collect_enabled":          true,
+		"traffic_collect_interval_minutes": 30,
 		"torrent_refresh_enabled":          true,
 		"torrent_refresh_interval_minutes": 30,
 		"downloader_queue": map[string]any{

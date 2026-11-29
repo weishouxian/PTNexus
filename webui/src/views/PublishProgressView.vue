@@ -53,6 +53,23 @@
         <el-button size="small" :icon="Refresh" :loading="loading" @click="fetchTasks()">
           刷新
         </el-button>
+        <el-tooltip
+          content="删除已发布 / 已存在 / 失败 / 已取消的记录，待发布和正在发布的任务会保留。只清这里的队列记录，不影响下载器里的种子。"
+          placement="bottom"
+          :hide-after="0"
+        >
+          <el-button
+            size="small"
+            type="danger"
+            plain
+            :icon="Delete"
+            :loading="clearing"
+            :disabled="clearing"
+            @click="clearFinishedTasks"
+          >
+            清空记录
+          </el-button>
+        </el-tooltip>
       </div>
     </div>
 
@@ -335,7 +352,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { Refresh, Promotion } from '@element-plus/icons-vue'
+import { Refresh, Promotion, Delete } from '@element-plus/icons-vue'
 import axios from 'axios'
 import { useGlobalDownloaderStore } from '@/stores/globalDownloader'
 import type { Downloader } from '@/types'
@@ -396,6 +413,8 @@ const error = ref('')
 // promotingWave：正在「发布下一波」；publishingTaskId：正在单条「立即发布」的任务 ID（0 表示无）。
 const promotingWave = ref(false)
 const publishingTaskId = ref(0)
+// clearing 表示「清空记录」请求进行中，避免重复点击。
+const clearing = ref(false)
 
 const rows = ref<QueueTaskRow[]>([])
 const total = ref(0)
@@ -457,6 +476,13 @@ const resolveStatusCount = (key: string) => {
   if (key === 'cancelled') return counts.cancelled
   return counts.total
 }
+
+// finishedCount 是「清空记录」能删掉的行数：已结束的四种状态之和。
+// 待发布（queued + dispatched）与发布中（running）不算在内，清空时会保留。
+const finishedCount = computed(() => {
+  const counts = statusCounts.value
+  return counts.success + counts.exists + counts.failed + counts.cancelled
+})
 
 const isStatusActive = (key: string) =>
   key === '' ? statusFilter.value.length === 0 : statusFilter.value.includes(key)
@@ -726,6 +752,46 @@ const handleSizeChange = async (size: number) => {
 const handleCurrentChange = async (page: number) => {
   currentPage.value = page
   await fetchTasks()
+}
+
+// clearFinishedTasks 清空已结束的发布记录（已发布/已存在/失败/已取消），待发布与在途任务保留。
+// 只删 publish_queue_tasks 的行，下载器里的种子、publish_logs 的历史日志都不动。
+const clearFinishedTasks = async () => {
+  if (clearing.value) return
+  // 计数带当前筛选/下载器范围，而清空是全局的：只拿来提示规模，不做拦截。
+  const scopeHint =
+    finishedCount.value > 0 ? `（当前筛选范围内 ${finishedCount.value} 条）` : ''
+  try {
+    await ElMessageBox.confirm(
+      `将删除全部已结束的发布记录${scopeHint}，包括已发布、已存在、失败和已取消。待发布和正在发布的任务会保留，删除后不可恢复。下载器中的种子不会受影响。`,
+      '清空发布记录',
+      {
+        type: 'warning',
+        confirmButtonText: '确认清空',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger',
+        distinguishCancelAndClose: true,
+      },
+    )
+  } catch {
+    return
+  }
+
+  clearing.value = true
+  try {
+    const response = await axios.delete('/api/migrate/publish_queue/finished')
+    if (!response.data?.success) {
+      throw new Error(response.data?.message || '清空发布记录失败')
+    }
+    ElMessage.success(response.data.message || '已清空发布记录')
+    currentPage.value = 1
+    await fetchTasks()
+  } catch (e) {
+    console.error('清空发布记录失败:', e)
+    ElMessage.error(resolveRequestError(e, '清空发布记录失败'))
+  } finally {
+    clearing.value = false
+  }
 }
 
 // resolveRequestError 统一提取接口错误信息，优先使用后端返回的 message/error。

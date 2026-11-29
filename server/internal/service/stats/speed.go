@@ -8,6 +8,30 @@ import (
 	"github.com/pt-nexus/server/internal/repository"
 )
 
+// GetCollectStatus 返回流量采集开关、拉取频率与最近一次采样时间。
+// 参数/返回：无参数；返回 enabled / interval_minutes / last_sample_at。
+// 失败场景：采样时间查询失败时 last_sample_at 返回空字符串，不影响开关信息。
+// 副作用：无副作用，仅读取配置与数据库。
+func (s *Service) GetCollectStatus() map[string]any {
+	cfg := s.cfg.Get()
+	minutes := toInt(cfg["traffic_collect_interval_minutes"], 30)
+	if minutes < 1 {
+		minutes = 1
+	}
+	if minutes > 1440 {
+		minutes = 1440
+	}
+	lastSampleAt, err := s.repo.QueryLatestSampleTime()
+	if err != nil {
+		lastSampleAt = ""
+	}
+	return map[string]any{
+		"enabled":          toBool(cfg["traffic_collect_enabled"], true),
+		"interval_minutes": minutes,
+		"last_sample_at":   lastSampleAt,
+	}
+}
+
 func (s *Service) GetSpeedData() (map[string]any, error) {
 	rows, err := s.repo.QueryLatestSpeeds()
 	if err != nil {
@@ -59,7 +83,7 @@ func (s *Service) GetSpeedChartData(rangeKey string) (map[string]any, error) {
 			return nil, err
 		}
 
-		recentThreshold := now.Add(-3 * 24 * time.Hour)
+		recentThreshold := rawRetentionStart(now)
 		recentStart := recentThreshold
 		if start.After(recentThreshold) {
 			recentStart = start
@@ -220,6 +244,10 @@ func resolveTimeRange(rangeKey string, forSpeed bool) (time.Time, time.Time, str
 		} else {
 			format = "%Y-%m-%d %H:00"
 		}
+	case "last_7_days":
+		// 含今天在内共 7 个自然日，按天聚合。
+		start = todayStart.AddDate(0, 0, -6)
+		format = "%Y-%m-%d"
 	case "this_week":
 		start = todayStart.AddDate(0, 0, -int(now.Weekday()+6)%7)
 		format = "%Y-%m-%d"

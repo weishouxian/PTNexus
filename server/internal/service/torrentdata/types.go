@@ -51,6 +51,8 @@ type torrentSummary struct {
 	Seeders       int64
 	DownloaderIDs []string
 	OfficialSite  string
+	// FirstSeen 是聚合行里最早的一条「首次收录时间」（同内容多个下载器/hash 时取最早）。
+	FirstSeen string
 }
 
 type TorrentDataService struct {

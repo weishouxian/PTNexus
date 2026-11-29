@@ -92,6 +92,13 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 		if item.OfficialSite == "" && strings.TrimSpace(row.OfficialSite) != "" {
 			item.OfficialSite = strings.TrimSpace(row.OfficialSite)
 		}
+		// 同一内容可能挂在多个下载器 / 多个 hash 上，取最早的那次首次收录时间：
+		// 「这个种子什么时候进的系统」按最早的算才符合直觉。
+		if seen := strings.TrimSpace(row.FirstSeen); seen != "" {
+			if item.FirstSeen == "" || torrentTimeValue(seen) < torrentTimeValue(item.FirstSeen) {
+				item.FirstSeen = seen
+			}
+		}
 		if row.Hash != "" && !containsString(item.Hashes, row.Hash) {
 			item.Hashes = append(item.Hashes, row.Hash)
 			if item.Hash == "" {
@@ -207,6 +214,7 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 			"source_data_fetched":      sourceStatus.HasFetchedSourceData,
 			"source_data_reviewed":     sourceStatus.IsReviewed,
 			"official_site":            value.OfficialSite,
+			"first_seen":               normalizeTorrentTime(value.FirstSeen),
 			"type":                     basics.Type,
 			"medium":                   basics.Medium,
 			"source":                   basics.Source,

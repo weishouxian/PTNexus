@@ -9,23 +9,6 @@
     </el-button>
     <div class="realtime-switch-container">
       <el-tooltip
-        content="开启后，图表页将每秒获取一次数据以显示“近1分钟”实时速率。关闭后将每分钟获取一次，以降低系统负载。"
-        placement="bottom"
-        :hide-after="0"
-      >
-        <el-form-item label="开启实时速率" class="switch-form-item">
-          <el-switch
-            v-model="settings.realtime_speed_enabled"
-            size="large"
-            inline-prompt
-            active-text="是"
-            inactive-text="否"
-          />
-        </el-form-item>
-      </el-tooltip>
-    </div>
-    <div class="realtime-switch-container">
-      <el-tooltip
         content="开启后按设定间隔自动调用“刷新种子信息”，从下载器同步最新种子状态；关闭后需手动刷新。"
         placement="bottom"
         :hide-after="0"
@@ -394,7 +377,6 @@ type DownloaderConfig = {
 
 type SettingsState = {
   downloaders: DownloaderConfig[]
-  realtime_speed_enabled: boolean
   torrent_refresh_enabled: boolean
   torrent_refresh_interval_minutes: number
   [key: string]: unknown
@@ -419,7 +401,6 @@ const parseCommonPaths = (raw: unknown): string[] => {
 
 const settings = ref<SettingsState>({
   downloaders: [],
-  realtime_speed_enabled: false,
   torrent_refresh_enabled: true,
   torrent_refresh_interval_minutes: 30,
 })
@@ -568,8 +549,6 @@ const fetchSettings = async () => {
     settings.value = {
       ...raw,
       downloaders,
-      realtime_speed_enabled:
-        typeof raw.realtime_speed_enabled === 'boolean' ? raw.realtime_speed_enabled : false,
       torrent_refresh_enabled:
         typeof raw.torrent_refresh_enabled === 'boolean' ? raw.torrent_refresh_enabled : true,
       torrent_refresh_interval_minutes:

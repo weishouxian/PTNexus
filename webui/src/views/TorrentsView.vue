@@ -440,6 +440,14 @@
             }}</el-tag>
           </div>
 
+          <span
+            v-else-if="col.prop === 'first_seen'"
+            class="first-seen-cell"
+            :title="scope.row.first_seen ? `首次收录：${scope.row.first_seen}` : '无记录'"
+          >
+            {{ formatFirstSeen(scope.row.first_seen) }}
+          </span>
+
           <template v-else-if="col.prop === 'publish_at'">
             <div v-if="editingPublishAtId === scope.row.unique_id" class="publish-at-edit" @click.stop>
               <el-input-number
@@ -1504,10 +1512,15 @@ const formatPublishAt = (dateString: string) => {
   }
 }
 
+/** 添加时间（首次收录）显示到分钟，空值给个占位符，完整值放 tooltip。 */
+const formatFirstSeen = (value?: string | null) => {
+  const trimmed = (value || '').trim().replace('T', ' ')
+  return trimmed ? trimmed.slice(0, 16) : '—'
+}
+
 const formatElapsedPublishTime = (dateString: string) => {
   const timestamp = new Date(dateString).getTime()
   if (Number.isNaN(timestamp)) return dateString
-
   const elapsedHours = Math.max(0, Math.floor((relativeTimeNow.value - timestamp) / 3_600_000))
   const days = Math.floor(elapsedHours / 24)
   const hours = elapsedHours % 24
@@ -1725,6 +1738,8 @@ const torrentsColumns: ColumnDef[] = [
   { prop: 'total_uploaded_formatted', label: '总上传量' },
   { prop: 'progress', label: '进度' },
   { prop: 'state', label: '状态' },
+  // 添加时间 = 种子首次被同步进 PTNexus 的时间（只在首次入库时写入，之后不随同步刷新）。
+  { prop: 'first_seen', label: '添加时间' },
   { prop: 'publish_at', label: '可发种时间' },
   { prop: 'last_publish_at', label: '最后发种时间' },
   { prop: 'publish_status', label: '发布' },
@@ -1734,7 +1749,8 @@ const torrentsColumns: ColumnDef[] = [
 const defaultTorrentsVisibleColumns = torrentsColumns.map((c) => c.prop)
 // 列结构版本：v2 起新增「类型 / 媒介 / 地区」列，老设置升级时补一次默认可见，之后完全由用户控制。
 // v3 起新增「发布」列（各目标站点发布成功/失败/已存在汇总）。
-const TORRENTS_COLUMNS_VERSION = 3
+// v4 起新增「添加时间」列（种子首次收录时间，可排序）。
+const TORRENTS_COLUMNS_VERSION = 4
 const visibleColumns = ref<string[]>([...defaultTorrentsVisibleColumns])
 
 // 可显隐/可排序的列按用户设定顺序返回（隐藏的列不渲染）。
@@ -1777,6 +1793,8 @@ const columnRenderMeta = (prop: string): ColumnRenderMeta => {
       return { width: 90, align: 'center', sortable: 'custom' }
     case 'state':
       return { width: 120, align: 'center', headerAlign: 'center' }
+    case 'first_seen':
+      return { width: 155, align: 'center', headerAlign: 'center', sortable: 'custom' }
     case 'publish_at':
       return { width: 170, align: 'center', headerAlign: 'center', sortable: 'custom' }
     case 'last_publish_at':
@@ -1881,7 +1899,7 @@ const loadUiSettings = async (forceRefresh = false) => {
       const savedColumns = [...settings.visible_columns]
       // 老设置（没有列结构版本号）补上新增的类型/媒介/地区列；保存过新版本的设置不再强制注入。
       if ((settings.columns_version ?? 1) < TORRENTS_COLUMNS_VERSION) {
-        for (const column of ['type', 'medium', 'source', 'publish_status']) {
+        for (const column of ['type', 'medium', 'source', 'publish_status', 'first_seen']) {
           if (!savedColumns.includes(column)) {
             savedColumns.push(column)
           }
@@ -3522,6 +3540,13 @@ watch(visibleColumns, () => {
 }
 
 /* 表格和分页器样式已移至 glass-morphism.scss */
+
+.first-seen-cell {
+  font-size: 12px;
+  line-height: 1.3;
+  white-space: nowrap;
+  color: var(--el-text-color-regular);
+}
 
 .publish-at-cell {
   cursor: pointer;

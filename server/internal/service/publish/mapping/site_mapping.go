@@ -33,6 +33,10 @@ type SitePublishConfig struct {
 	// TypeByTag 定义"标签决定分类"规则：命中标准标签时，分类字段固定用对应标准类型值。
 	// 用于站点硬性要求（如 AGSV 带"动画"标签的种子必须选"动漫"分类）。
 	TypeByTag map[string]string
+	// AnimationType 定义"带动画标签"时的分类细分：本站把动漫按形态拆成多档，
+	// 通用 type 映射只能表达一档（如冬樱 422=动漫电影 / 413=剧集分集 / 423=剧集合集）。
+	// 取值为站点原始取值，命中后直接覆盖分类字段，优先于 TypeByTag。
+	AnimationType SiteAnimationTypeConfig
 	// DupeCheck 定义 dupe 校验的站点参数：检索维度到搜索参数的命名规则。
 	// 为空表示该站点未实现 dupe 校验（即使站点开了开关也不会执行）。
 	DupeCheck SiteDupeCheckConfig
@@ -44,6 +48,25 @@ type SitePublishConfig struct {
 	// 是否走候选**不由 YAML 决定**：权限是按账号的，同一站点 code 可能挂多个账号，
 	// 因此开关存在数据库 sites.publish_mode，由「站点设置」页维护；YAML 只描述候选表单长什么样。
 	Offer SiteOfferConfig
+}
+
+// SiteAnimationTypeConfig 描述"带动画标签"种子的分类细分取值。
+//
+// 部分站点（冬樱）把动漫拆成电影/剧集合集/剧集分集三档，而标准化 type 只有一个
+// category.animation，无法表达形态差异；这里按"原类型是电影 / 带分集标签 / 其余"
+// 三档直接给出站点原始取值（不做标准值换算，避免与 mappings.type 的一档映射打架）。
+type SiteAnimationTypeConfig struct {
+	// Movie 原类型为电影时取的值（如冬樱 422 = Animation flims/动漫电影）。
+	Movie string
+	// Episode 种子带"分集"标签时取的值（如冬樱 413 = Animation series/动漫剧集(分集)）。
+	Episode string
+	// Pack 其余情况（剧集合集）取的值（如冬樱 423 = Animation series/动漫剧集(合集)）。
+	Pack string
+}
+
+// isEmpty 判断三档取值是否全为空，用于跳过未配置该规则的站点。
+func (c SiteAnimationTypeConfig) isEmpty() bool {
+	return c.Movie == "" && c.Episode == "" && c.Pack == ""
 }
 
 // SiteOfferConfig 描述站点「候选/申请上传」表单的提交参数。
@@ -169,6 +192,7 @@ func LoadSitePublishConfig(siteCode string) (*SitePublishConfig, error) {
 		CheckboxTags:       mapStringMap(raw["checkbox_tags"]),
 		CheckboxTagValue:   strings.TrimSpace(toStringAny(raw["checkbox_tag_value"])),
 		TypeByTag:          mapStringMap(raw["type_by_tag"]),
+		AnimationType:      mapAnimationTypeConfig(raw["animation_type"]),
 		DupeCheck:          mapDupeCheckConfig(raw["dupe_check"]),
 		InfoSourceTag:      strings.TrimSpace(toStringAny(raw["info_source_tag"])),
 		Offer:              mapOfferConfig(raw["offer"]),
@@ -206,6 +230,18 @@ func mapAnonymousConfig(value any) SiteAnonymousConfig {
 		EnabledValue:     strings.TrimSpace(toStringAny(item["enabled_value"])),
 		DisabledValue:    strings.TrimSpace(toStringAny(item["disabled_value"])),
 		OmitWhenDisabled: toBoolAny(item["omit_when_disabled"]),
+	}
+}
+
+// mapAnimationTypeConfig 解析站点"带动画标签"的分类细分配置。
+// 参数/返回：value 为 YAML 中的 animation_type 节点；返回三档取值（缺省为空）。
+// 副作用：无。
+func mapAnimationTypeConfig(value any) SiteAnimationTypeConfig {
+	fields := mapStringMap(value)
+	return SiteAnimationTypeConfig{
+		Movie:   strings.TrimSpace(fields["movie"]),
+		Episode: strings.TrimSpace(fields["episode"]),
+		Pack:    strings.TrimSpace(fields["pack"]),
 	}
 }
 

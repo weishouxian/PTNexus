@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -149,5 +150,26 @@ func (h *ReseedHandler) Records(c *gin.Context) {
 		"total":     total,
 		"page":      filter.Page,
 		"page_size": filter.PageSize,
+	})
+}
+
+// ClearRecords 清空全部辅种记录。
+// 参数/返回：无参数；返回删除条数。
+// 失败场景：任务运行中返回 409，数据库失败返回 500。
+// 副作用：清空 reseed_records 表（不影响下载器里的种子）。
+func (h *ReseedHandler) ClearRecords(c *gin.Context) {
+	deleted, err := h.service.ClearRecords()
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, reseed.ErrReseedRunning) {
+			status = http.StatusConflict
+		}
+		c.JSON(status, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"deleted": deleted,
+		"message": "已清空 " + strconv.FormatInt(deleted, 10) + " 条辅种记录（下载器中的种子未受影响）",
 	})
 }

@@ -324,6 +324,16 @@
             />
             <el-button @click="applyFilters">筛选</el-button>
             <el-button :loading="recordsLoading" @click="fetchRecords">刷新</el-button>
+            <el-button
+              type="danger"
+              plain
+              :loading="clearing"
+              :disabled="running || recordsLoading || total === 0"
+              :title="running ? '辅种任务运行中，结束后才能清空' : '删除全部辅种记录，不影响下载器里的种子'"
+              @click="clearRecords"
+            >
+              清空记录
+            </el-button>
           </div>
         </div>
       </template>
@@ -607,6 +617,7 @@ let pollTimer: ReturnType<typeof setInterval> | null = null
 
 const records = ref<ReseedRecord[]>([])
 const recordsLoading = ref(false)
+const clearing = ref(false)
 const total = ref(0)
 
 const form = reactive({
@@ -1075,6 +1086,53 @@ const fetchRecords = async () => {
 const applyFilters = () => {
   filters.page = 1
   void fetchRecords()
+}
+
+// 清空辅种记录：只删本页的台账流水，下载器里的种子、做种状态都不动。
+// 任务运行中不允许清（后面的记录会立刻补回来），按钮此时也是禁用的。
+const clearRecords = async () => {
+  if (running.value) {
+    ElMessage.warning('辅种任务正在运行，请先停止或等待结束后再清空记录')
+    return
+  }
+  try {
+    await ElMessageBox.confirm(
+      `将删除全部 ${total.value} 条辅种记录，删除后不可恢复。下载器中已添加的种子不会受任何影响，只是这里的历史流水会被清空。`,
+      '清空辅种记录',
+      {
+        type: 'warning',
+        confirmButtonText: '确认清空',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger',
+        distinguishCancelAndClose: true,
+      },
+    )
+  } catch {
+    return
+  }
+  clearing.value = true
+  try {
+    const response = await axios.delete('/api/reseed/records')
+    if (response.data?.success) {
+      ElMessage.success(response.data.message || '已清空辅种记录')
+      filters.target_site = ''
+      filters.status = ''
+      filters.keyword = ''
+      filters.page = 1
+      recordSiteOptions.value = []
+      await fetchRecords()
+    } else {
+      ElMessage.error(response.data?.message || '清空辅种记录失败')
+    }
+  } catch (error) {
+    const message = axios.isAxiosError(error)
+      ? (error.response?.data as { message?: string } | undefined)?.message
+      : undefined
+    console.error('清空辅种记录失败:', error)
+    ElMessage.error(message || '清空辅种记录失败')
+  } finally {
+    clearing.value = false
+  }
 }
 
 const pollProgress = async () => {

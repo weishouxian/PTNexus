@@ -203,9 +203,15 @@ func (s *Service) List() ([]SiteData, error) {
 		// 先记下自动识别结果，再应用手动覆盖（applyKeepAliveOverride 会就地改 levels 的标记）。
 		levels := parseLevelsJSON(profile.LevelsJSON)
 		autoName := keepAliveName(levels)
+		effectiveLevels := applyKeepAliveOverride(levels, profile.KeepAliveLevel)
+		// 升级前抓的历史数据没有 keep_alive_reached 列：先按同一口径现算给前端用，
+		// 下一次「刷新数据」会把结论正式写库（这里不写库，保证 List 只读）。
+		if profile.KeepAliveReached == nil {
+			profile.KeepAliveReached = computeKeepAliveReached(effectiveLevels, profile.UserClass)
+		}
 		result = append(result, SiteData{
 			SiteProfile:   profile,
-			Levels:        applyKeepAliveOverride(levels, profile.KeepAliveLevel),
+			Levels:        effectiveLevels,
 			KeepAliveAuto: autoName,
 			Tags:          siteTagList(site["tags"]),
 		})
@@ -294,7 +300,12 @@ func (s *Service) SetKeepAliveLevel(siteCode, levelName string) error {
 	if name != "" && !levelNameExists(levels, name) {
 		return ErrLevelUnknown
 	}
-	return s.profileRepo.UpdateKeepAliveLevel(code, name)
+	if err := s.profileRepo.UpdateKeepAliveLevel(code, name); err != nil {
+		return err
+	}
+	// 保号线改了，「是否已保号」必须立刻跟着重算落库，否则列表里还停在旧结论等下次刷新。
+	s.refreshKeepAliveState(code)
+	return nil
 }
 
 // Refresh 抓取指定站点（为空表示全部）的账号数据并落库。
@@ -592,6 +603,8 @@ func fetchSiteLevels(ctx context.Context, siteCode, base string, headers map[str
 	// 解不出等级（多数站没有这个页面，直接 404）再走原来的 FAQ 解析。
 	if classesHTML := fetchPageHTML(ctx, base+"/classes.php", headers); classesHTML != "" {
 		if levels := parseClassesPage(classesHTML); len(levels) >= 3 {
+			applyBuiltinLevelAliases(siteCode, levels)
+			applyBuiltinKeepAlive(siteCode, levels)
 			return levels
 		}
 	}
@@ -602,6 +615,10 @@ func fetchSiteLevels(ctx context.Context, siteCode, base string, headers map[str
 	levels := buildUserLevelsFromFAQ(faqHTML, rulesText)
 	// 等级表能抓、门槛抓不到的站点（PTFans 的门槛贴在置顶种子的截图里）用内置值补齐。
 	applyBuiltinRequirementOverrides(siteCode, levels)
+	// 别名必须在门槛覆盖之后：覆盖按英文原名查表，先改名就查不到了。
+	applyBuiltinLevelAliases(siteCode, levels)
+	// 站点 FAQ 没写保号规则、但站点/用户明确保号线的（躺平 = User）按内置值覆盖。
+	applyBuiltinKeepAlive(siteCode, levels)
 	return levels
 }
 
@@ -731,6 +748,9 @@ func (s *Service) save(target SiteTarget, profile Profile, status, message strin
 		logx.Warnf(logModule, "写入站点数据失败 site=%s err=%v", target.Nickname, err)
 		return
 	}
+	// 「是否已保号」随抓取结果一起落库：Upsert 之后再回读，拿到的是保留旧值后真正生效的
+	// user_class / levels_json，判定口径只此一份（无法判定时写 NULL）。
+	s.refreshKeepAliveState(target.SiteCode)
 	// 只有抓取成功才写当天快照：失败时各项都是空值，写进去会把增量算成负数。
 	if status == "ok" {
 		s.recordDailySample(target, profile)

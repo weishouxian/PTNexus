@@ -1057,6 +1057,36 @@ func (s *MigrateService) DeleteQueuedPublishTask(queueTaskID int64) (map[string]
 	return map[string]any{"success": true, "message": "队列任务已移除"}, 200
 }
 
+// ClearFinishedPublishTasks 清空已结束的发布队列记录，保留待发布与在途任务。
+// 参数/返回：返回标准响应与状态码。
+// 失败场景：队列仓储未初始化或删除失败返回 500。
+// 副作用：删除 publish_queue_tasks 中 success/failed/cancelled/exists 的行。
+//
+// 只删队列记录，不动下载器里的种子，也不动 publish_logs 的历史日志。
+// 保留口径 = queued（待发布）、dispatched（已派发待执行）、running（正在发布）：
+// 前两者是用户说的「待发布」，running 属于在途，删掉会让发布线程回写失败。
+func (s *MigrateService) ClearFinishedPublishTasks() (map[string]any, int) {
+	if s == nil || s.queueRepo == nil || s.queueRepo.DB() == nil {
+		return map[string]any{"success": false, "message": "队列服务未初始化"}, 500
+	}
+
+	deleted, err := s.queueRepo.ClearFinishedTasks()
+	if err != nil {
+		return map[string]any{"success": false, "message": "清空发布记录失败: " + err.Error()}, 500
+	}
+
+	logx.Infof(publishQueueLogModule, "已清空发布队列记录 deleted=%d（保留待发布/在途）", deleted)
+	message := fmt.Sprintf("已清空 %d 条发布记录（待发布的记录已保留，下载器中的种子未受影响）", deleted)
+	if deleted == 0 {
+		message = "没有可清空的发布记录"
+	}
+	return map[string]any{
+		"success": true,
+		"deleted": deleted,
+		"message": message,
+	}, 200
+}
+
 func (s *MigrateService) insertQueuedPublishLogs(tasks []repository.PublishQueueTask) {
 	if s == nil || s.publishLogRepo == nil || len(tasks) == 0 {
 		return

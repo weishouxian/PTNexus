@@ -54,6 +54,8 @@ export interface Torrent {
   target_sites_count?: number
   publish_at?: string | null
   last_publish_at?: string | null
+  /** 添加时间：种子首次被同步进 PTNexus 的时间（"YYYY-MM-DD HH:mm:ss"，可排序） */
+  first_seen?: string | null
   source_data_status?: 'missing' | 'unreviewed' | 'reviewed'
   source_data_fetched?: boolean
   source_data_reviewed?: boolean

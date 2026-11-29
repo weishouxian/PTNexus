@@ -4,9 +4,67 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pt-nexus/server/internal/repository"
 )
+
+// torrentTimeLayout 是「添加时间」等时间列对外的统一格式（与页面其它时间一致）。
+const torrentTimeLayout = "2006-01-02 15:04:05"
+
+// torrentLocation 返回展示用的时区：容器内 /etc/localtime 常是 UTC，
+// 不显式指定会把北京时间的 10:00 显示成 02:00。
+func torrentLocation() *time.Location {
+	if loc, err := time.LoadLocation("Asia/Shanghai"); err == nil && loc != nil {
+		return loc
+	}
+	return time.FixedZone("CST", 8*3600)
+}
+
+// torrentTimeValue 把库里的时间字符串解析成 unix 秒，解析失败返回 0。
+// 参数/返回：raw 为数据库读出的时间；返回秒级时间戳。
+// 失败场景：空串或无法识别的格式返回 0。
+// 副作用：无。
+//
+// 为什么不能直接比字符串：MySQL 在 parseTime=True 下 DATETIME 读出来是
+// RFC3339（"2026-11-29T10:00:00+08:00"），SQLite 是空格格式（"2026-11-29 10:00:00"），
+// 两种格式混在一起按字典序比较会把同一天的时间排乱（'T' > ' '）。
+func torrentTimeValue(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	layouts := []string{
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02T15:04:05",
+		"2006-01-02 15:04:05",
+		"2006-01-02 15:04",
+		"2006-01-02",
+	}
+	for _, layout := range layouts {
+		if parsed, err := time.ParseInLocation(layout, trimmed, torrentLocation()); err == nil {
+			return parsed.Unix()
+		}
+	}
+	return 0
+}
+
+// normalizeTorrentTime 把库里的时间统一成 "2006-01-02 15:04:05"，解析不了时原样返回。
+// 参数/返回：raw 为数据库读出的时间；返回格式化后的时间串。
+// 失败场景：无（解析失败原样返回，交给前端显示）。
+// 副作用：无。
+func normalizeTorrentTime(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	value := torrentTimeValue(trimmed)
+	if value == 0 {
+		return trimmed
+	}
+	return time.Unix(value, 0).In(torrentLocation()).Format(torrentTimeLayout)
+}
 
 func collectUniqueStrings(records []repository.TorrentRecord, selector func(repository.TorrentRecord) string) []string {
 	set := map[string]struct{}{}
