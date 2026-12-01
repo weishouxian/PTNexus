@@ -435,9 +435,12 @@
               <el-button size="small" @click="setDailyDate('today')">今天</el-button>
               <el-button size="small" @click="setDailyDate('yesterday')">昨天</el-button>
             </div>
-            <span class="toolbar-hint">
-              按服务器时区（Asia/Shanghai）判定「当天」；日期只影响本 Tab 的饼图与明细
-            </span>
+            <el-tooltip
+              content="取所选日期最后一次采样的时刻；各站采样时刻略有差异，明细表可逐站查看"
+              placement="top"
+            >
+              <span class="toolbar-hint">更新时间：{{ dailyUpdatedAt || '—' }}</span>
+            </el-tooltip>
           </div>
 
           <!-- 当日上传 / 下载按站点拆分，两个饼图并排 -->
@@ -592,11 +595,24 @@
                   </template>
                 </el-table-column>
 
-                <el-table-column label="采样" width="130" align="center">
+                <el-table-column
+                  prop="last_at"
+                  label="更新时间"
+                  width="170"
+                  align="center"
+                  sortable
+                >
                   <template #default="scope">
-                    <span class="time-text"
-                      >{{ scope.row.samples }} 次 · {{ shortTime(scope.row.last_at) }}</span
-                    >
+                    <span v-if="scope.row.last_at" class="time-text">
+                      {{ scope.row.last_at }}
+                    </span>
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="采样" width="90" align="center" sortable prop="samples">
+                  <template #default="scope">
+                    <span class="time-text">{{ scope.row.samples }} 次</span>
                   </template>
                 </el-table-column>
               </el-table>
@@ -622,7 +638,12 @@
                 <el-radio-button label="90">近 90 天</el-radio-button>
                 <el-radio-button label="custom">自定义</el-radio-button>
               </el-radio-group>
-              <el-radio-group v-else v-model="trendPreset" size="small" @change="onTrendPresetChange">
+              <el-radio-group
+                v-else
+                v-model="trendPreset"
+                size="small"
+                @change="onTrendPresetChange"
+              >
                 <el-radio-button label="6m">近 6 个月</el-radio-button>
                 <el-radio-button label="12m">近 1 年</el-radio-button>
                 <el-radio-button label="all">全部时间</el-radio-button>
@@ -642,7 +663,11 @@
                 class="trend-range"
                 @change="loadTrend()"
               />
-              <el-radio-group v-model="trendGranularity" size="small" @change="onTrendGranularityChange">
+              <el-radio-group
+                v-model="trendGranularity"
+                size="small"
+                @change="onTrendGranularityChange"
+              >
                 <el-radio-button label="day">按天</el-radio-button>
                 <el-radio-button label="month">按月</el-radio-button>
               </el-radio-group>
@@ -668,14 +693,21 @@
               </el-button>
             </div>
             <div class="trend-summary">
-              <span>区间总上传 <b class="is-up">{{ formatBytes(trendSummary.total) }}</b></span>
-              <span>{{ trendGranularity === 'month' ? '月均' : '日均' }} <b>{{ formatBytes(trendSummary.average) }}</b></span>
+              <span
+                >区间总上传 <b class="is-up">{{ formatBytes(trendSummary.total) }}</b></span
+              >
+              <span
+                >{{ trendGranularity === 'month' ? '月均' : '日均' }}
+                <b>{{ formatBytes(trendSummary.average) }}</b></span
+              >
               <span v-if="trendSummary.peakLabel"
                 >峰值 <b>{{ formatBytes(trendSummary.peak) }}</b>
                 <span class="muted">（{{ trendSummary.peakLabel }}）</span></span
               >
               <span class="muted"
-                >有采样 {{ trendSummary.covered }}/{{ trendSummary.buckets }} 个{{ trendSummary.unitLabel }}</span
+                >有采样 {{ trendSummary.covered }}/{{ trendSummary.buckets }} 个{{
+                  trendSummary.unitLabel
+                }}</span
               >
             </div>
           </div>
@@ -685,10 +717,13 @@
               <div class="card-head-left">
                 <span class="card-title">上传增量趋势</span>
                 <span class="card-hint">
-                  增量口径与「当日增量」一致（当天最后一次采样 − 日初基线）；折线断开表示那天没有采样
+                  增量口径与「当日增量」一致（当天最后一次采样 −
+                  日初基线）；折线断开表示那天没有采样
                 </span>
               </div>
-              <span v-if="trendData" class="card-range">{{ trendData.from }} ~ {{ trendData.to }}</span>
+              <span v-if="trendData" class="card-range"
+                >{{ trendData.from }} ~ {{ trendData.to }}</span
+              >
             </div>
             <div v-show="trendHasData" ref="trendChartRef" class="trend-chart"></div>
             <el-empty
@@ -815,7 +850,8 @@
       <el-collapse class="level-raw-collapse">
         <el-collapse-item title="完整等级表（含升级条件与权限原文）" name="raw">
           <div v-if="levelDialogHiddenGroups > 0" class="level-table-note">
-            已隐藏 {{ levelDialogHiddenGroups }} 个特殊用户组（贵宾 / 工作组 / 管理组 / Rainbow 等），它们不靠做种量升级
+            已隐藏 {{ levelDialogHiddenGroups }} 个特殊用户组（贵宾 / 工作组 / 管理组 / Rainbow
+            等），它们不靠做种量升级
           </div>
           <el-table
             :data="levelDialogLevels"
@@ -887,11 +923,7 @@
         </el-form-item>
         <el-form-item label="执行时间">
           <div class="schedule-times">
-            <div
-              v-for="(_, index) in scheduleForm.times"
-              :key="index"
-              class="schedule-time-row"
-            >
+            <div v-for="(_, index) in scheduleForm.times" :key="index" class="schedule-time-row">
               <el-time-select
                 v-model="scheduleForm.times[index]"
                 start="00:00"
@@ -1473,9 +1505,10 @@ const trendSiteOptions = computed(() => {
 })
 
 /** 所选区间内没有任何采样点时不画图（全 null） */
-const trendHasData = computed(() =>
-  Boolean(trendData.value?.buckets?.length) &&
-  (trendData.value?.total || []).some((value) => value !== null),
+const trendHasData = computed(
+  () =>
+    Boolean(trendData.value?.buckets?.length) &&
+    (trendData.value?.total || []).some((value) => value !== null),
 )
 
 /** 顶部汇总：区间合计 / 日均 / 峰值及日期 / 有采样的时间桶数 */
@@ -1509,7 +1542,7 @@ const trendSummary = computed(() => {
     total,
     average,
     peak: peakIndex >= 0 ? values[peakIndex] || 0 : 0,
-    peakLabel: peakIndex >= 0 ? (data.labels?.[peakIndex] || data.buckets?.[peakIndex] || '') : '',
+    peakLabel: peakIndex >= 0 ? data.labels?.[peakIndex] || data.buckets?.[peakIndex] || '' : '',
     covered: covered.length,
     buckets: buckets.length,
     unitLabel: data.granularity === 'month' ? '月' : '天',
@@ -1586,7 +1619,12 @@ const buildTrendOption = (data: TrendData) => {
       formatter: (params: unknown) => {
         const list = Array.isArray(params) ? params : [params]
         const rows = list.map((item) => {
-          const point = item as { marker?: string; seriesName?: string; value?: number | null; axisValue?: string }
+          const point = item as {
+            marker?: string
+            seriesName?: string
+            value?: number | null
+            axisValue?: string
+          }
           const value = point.value
           const text = value === null || value === undefined ? '无采样' : formatBytes(value)
           return `${point.marker ?? ''}${point.seriesName ?? ''}：${text}`
@@ -1616,7 +1654,11 @@ const buildTrendOption = (data: TrendData) => {
     },
     yAxis: {
       type: 'value',
-      axisLabel: { color: textColor, fontSize: 11, formatter: (value: number) => formatBytes(value, 1) },
+      axisLabel: {
+        color: textColor,
+        fontSize: 11,
+        formatter: (value: number) => formatBytes(value, 1),
+      },
       splitLine: { lineStyle: { color: lineColor, type: 'dashed' } },
     },
     series,
@@ -1882,12 +1924,15 @@ const baselineText = (row: DailyStatRow): string => {
   return row.base_date
 }
 
-/** 采样时间只留时分，表格里更紧凑 */
-const shortTime = (value: string): string => {
-  if (!value) return ''
-  const match = value.match(/\s(\d{2}:\d{2})/)
-  return match ? match[1] : value
-}
+/** 当日增量数据里最晚的一次采样时刻：工具栏「更新时间」用（格式 2006-01-02 15:04:05，可直接比较） */
+const dailyUpdatedAt = computed(() => {
+  let latest = ''
+  for (const row of dailyRows.value) {
+    const at = String(row.last_at || '').trim()
+    if (at && at > latest) latest = at
+  }
+  return latest
+})
 
 /** 日期选择器禁止选未来日期（未来没有数据） */
 const disableFutureDate = (date: Date): boolean => date.getTime() > Date.now() + 86400000
@@ -2425,11 +2470,12 @@ const scheduleLoaded = ref(false)
 /** 一天最多允许几个刷新点（与后端 maxSiteDataRefreshTimes 保持一致） */
 const maxScheduleTimes = 12
 /** times 里可以有多个 HH:mm：用户加几个点就每天刷几次 */
-const scheduleForm = ref<{ enabled: boolean; times: string[] }>({ enabled: false, times: ['06:00'] })
+const scheduleForm = ref<{ enabled: boolean; times: string[] }>({
+  enabled: false,
+  times: ['06:00'],
+})
 
-const scheduleTimesLabel = computed(() =>
-  scheduleForm.value.times.filter(Boolean).join('、'),
-)
+const scheduleTimesLabel = computed(() => scheduleForm.value.times.filter(Boolean).join('、'))
 
 const scheduleSummary = computed(() =>
   scheduleForm.value.enabled
@@ -2464,9 +2510,7 @@ const loadSchedule = async () => {
     if (data) {
       // 兼容老配置：只有 time 时当成单个刷新点
       const times =
-        Array.isArray(data.times) && data.times.length
-          ? [...data.times]
-          : [data.time || '06:00']
+        Array.isArray(data.times) && data.times.length ? [...data.times] : [data.time || '06:00']
       scheduleForm.value = { enabled: Boolean(data.enabled), times }
     }
     scheduleLoaded.value = true

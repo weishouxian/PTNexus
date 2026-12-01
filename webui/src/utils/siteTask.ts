@@ -3,8 +3,13 @@
 // 为什么单独抽：站点任务页要把同一批任务状态、间隔单位与排期时间口径用在
 // 列表、弹窗与计划预览多处，散在页面里复制会慢慢漂移。
 
-/** 站点侧任务状态。 */
-export type TaskStatus = 'claimable' | 'claimed' | 'running' | 'unknown'
+/**
+ * 站点侧任务状态。
+ *
+ * builtin 是本应用内置的站点动作（HDvideo 刮刮乐）：它不来自 task.php，
+ * 由后端调站点活动接口执行，所以状态文案单独给一个「可执行」。
+ */
+export type TaskStatus = 'claimable' | 'claimed' | 'running' | 'unknown' | 'builtin'
 
 /** 站点侧任务快照（解析 /task.php 得到）。 */
 export type SiteTaskItem = {
@@ -174,6 +179,8 @@ export const taskStatusText = (status: TaskStatus | ''): string => {
       return '已领取'
     case 'running':
       return '进行中'
+    case 'builtin':
+      return '可执行'
     default:
       return '未识别'
   }
@@ -201,6 +208,9 @@ export const taskStatusTagType = (
     case 'claimed':
       return 'success'
     case 'running':
+      return 'primary'
+    case 'builtin':
+      // 内置动作（刮刮乐）不是「可领取」，用主色区分，避免被当成可领任务。
       return 'primary'
     default:
       return 'info'

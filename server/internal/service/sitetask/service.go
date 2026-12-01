@@ -21,8 +21,11 @@ const (
 	// 单次请求超时：任务页是普通 HTML，最慢的站点也就几秒。
 	taskRequestTimeout = 30 * time.Second
 	// 单站单轮总超时：1 次抓取 + N 次领取 + 1 次复核。
-	taskRunTimeout   = 3 * time.Minute
-	maxResponseBytes = 4 << 20
+	taskRunTimeout = 3 * time.Minute
+	// 内置动作（刮刮乐 / 幸运大转盘）单轮总超时：几十到上百次请求 × 5 秒间隔，
+	// 再加每次请求耗时，合计十几分钟；沿用上面的 3 分钟会在中途被取消，只跑完一小半。
+	builtinRunTimeout = 20 * time.Minute
+	maxResponseBytes  = 4 << 20
 	// 单轮最多领取多少个任务：防止页面结构异常时一次点上几十个请求。
 	maxClaimsPerRun = 20
 	// 两次领取之间的间隔：NexusPHP 的 ajax 接口普遍有速率限制，
@@ -142,9 +145,10 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 			LastClaimed:    state.LastClaimed,
 			TaskPath:       state.TaskPath,
 			TasksFetchedAt: state.TasksFetchedAt,
-			Tasks:          decodeTasks(state.TasksJSON),
-			PlanCount:      planCounts[key],
-			Running:        s.isRunning(target.SiteCode),
+			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖。
+			Tasks:     mergeBuiltinTasks(target.SiteCode, decodeTasks(state.TasksJSON)),
+			PlanCount: planCounts[key],
+			Running:   s.isRunning(target.SiteCode),
 		}
 		row.TaskCount, row.ClaimableCount = countTasks(row.Tasks)
 		row.ClaimedCount = countClaimed(row.Tasks)
@@ -340,6 +344,8 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 	claimed := 0
 	skipped := 0
 	throttled := false
+	// busy 表示站点已经有进行中的任务（任务中心只允许一个）：本轮剩下的不用再请求了。
+	busy := false
 	failures := make([]string, 0, 2)
 	for index := range tasks {
 		task := &tasks[index]
@@ -352,6 +358,12 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 		if throttled {
 			// 已被站点限流：本轮剩下的不再硬撞，留给下次执行。
 			task.Message = "站点限流，本轮未提交"
+			continue
+		}
+		if busy {
+			// 站点已有进行中的任务：剩下的一律不会再被接受，标清楚原因不再发请求。
+			task.Message = "站点已有进行中的任务，本轮未提交"
+			skipped++
 			continue
 		}
 		if task.plan == nil {
@@ -370,6 +382,14 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 			time.Sleep(claimInterval)
 		}
 		if err := claimTask(ctx, target.Cookie, pageURL, task); err != nil {
+			var busyErr claimBusyError
+			if errors.As(err, &busyErr) {
+				// 站点已有进行中的任务：剩下的不再提交，本轮到此为止。
+				busy = true
+				skipped++
+				task.Message = "跳过：" + busyErr.Error()
+				continue
+			}
 			var skip claimSkippedError
 			if errors.As(err, &skip) {
 				// 站点状态限制（已有进行中的任务等）：不是失败，别刷失败记录。
@@ -497,6 +517,11 @@ func judgeClaimResponse(status int, body []byte) error {
 		return claimBackoffError{reason: fmt.Sprintf("HTTP %d", status)}
 	}
 	if status < 200 || status >= 300 {
+		// 新版 NexusPHP 的 CSRF 拦截页长得像正常 HTML（「出于安全原因，本次请求已被拦截」），
+		// 直接甩 160 字原文看不出原因，这里点明是 token 问题。
+		if status == http.StatusForbidden && (strings.Contains(text, "出于安全原因") || strings.Contains(text, "请求已被拦截")) {
+			return fmt.Errorf("站点安全策略拦截（HTTP 403）：领取请求缺少 csrf_token 或 token 已失效")
+		}
 		return fmt.Errorf("站点返回 HTTP %d：%s", status, snippet(text))
 	}
 	// 领取接口返回 JSON 的站点（星陨阁 ajax.php）先按 ret/msg 判。
@@ -584,30 +609,48 @@ func fetchTaskPage(ctx context.Context, base, cookie, preferPath string) (string
 		"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 	}
 	var lastErr error
+	// failures 累积每个候选路径的结论：只留最后一条会把真正的原因盖掉
+	//（例如 /task.php 是 Cookie 失效、/tasks.php 是 404，报出来只剩 404）。
+	failures := make([]string, 0, len(candidates))
 	for _, path := range candidates {
 		pageURL := base + path
 		body, status, err := doTaskRequest(ctx, http.MethodGet, pageURL, headers, "")
 		if err != nil {
 			lastErr = err
+			failures = append(failures, fmt.Sprintf("%s %v", path, err))
 			continue
 		}
 		text := string(body)
 		if status == http.StatusNotFound || status == http.StatusGone {
 			lastErr = fmt.Errorf("任务页不存在（%s 返回 HTTP %d）", path, status)
+			failures = append(failures, fmt.Sprintf("%s HTTP %d", path, status))
 			continue
 		}
 		if status >= 400 {
 			lastErr = fmt.Errorf("任务页请求失败（%s 返回 HTTP %d）", path, status)
+			failures = append(failures, fmt.Sprintf("%s HTTP %d", path, status))
 			continue
 		}
 		if isLoginPage(text) {
 			lastErr = fmt.Errorf("Cookie 已失效（%s 跳到登录页）", path)
+			failures = append(failures, fmt.Sprintf("%s 返回登录页", path))
 			continue
 		}
 		return pageURL, text, path, nil
 	}
 	if lastErr == nil {
 		lastErr = fmt.Errorf("未找到任务页")
+	}
+	if len(failures) > 1 {
+		// 多路径都失败时把每条结论都列出来（例如「/task.php 返回登录页；/tasks.php HTTP 404」），
+		// 只报最后一条容易把 Cookie 失效这种关键原因藏掉。
+		detail := strings.Join(failures, "；")
+		for _, item := range failures {
+			if strings.Contains(item, "登录页") {
+				return "", "", "", fmt.Errorf("Cookie 已失效（%s）", detail)
+			}
+		}
+		return "", "", "", fmt.Errorf("任务页不可用：%s", detail)
 	}
 	return "", "", "", lastErr
 }
@@ -618,6 +661,7 @@ func fetchTaskPage(ctx context.Context, base, cookie, preferPath string) (string
 // 失败场景：构造请求失败、网络错误、读取失败。
 // 副作用：发起网络请求。
 func doTaskRequest(ctx context.Context, method, rawURL string, headers map[string]string, body string) ([]byte, int, error) {
+	start := time.Now()
 	var reader io.Reader
 	if body != "" {
 		reader = strings.NewReader(body)
@@ -635,9 +679,14 @@ func doTaskRequest(ctx context.Context, method, rawURL string, headers map[strin
 	client := &http.Client{Timeout: taskRequestTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
+		logx.Warnf(logModule, "请求站点失败 method=%s url=%s cost=%s err=%v", method, rawURL, time.Since(start).Round(time.Millisecond), err)
 		return nil, 0, fmt.Errorf("请求站点失败: %w", err)
 	}
 	defer resp.Body.Close()
+	// 非 2xx 记一条：多候选路径时只有日志能看出每一条各自的结论。
+	if resp.StatusCode >= 400 {
+		logx.Warnf(logModule, "站点返回非 2xx method=%s url=%s status=%d cost=%s", method, rawURL, resp.StatusCode, time.Since(start).Round(time.Millisecond))
+	}
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("读取响应失败: %w", err)

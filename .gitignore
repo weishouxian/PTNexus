@@ -22,6 +22,8 @@
 /server/**/debug_*.log
 /server-go/**/debug_*.log
 /data/tmp/
+# 本地临时工作目录（临时脚本 / 抓包 / 发布产物草稿），不纳入版本控制
+/.tmp/
 /proxy/runtime/
 
 # Server local build outputs

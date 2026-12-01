@@ -71,6 +71,9 @@ type TaskPlanInput struct {
 	// RetryIntervalMinutes / RetryMax 是失败重试策略；RetryMax=0 表示不重试。
 	RetryIntervalMinutes int `json:"retry_interval_minutes"`
 	RetryMax             int `json:"retry_max"`
+	// RunNow 对应前端「此刻」开关：勾上时不需要开始时间，保存后立刻执行第 1 次。
+	// 即使没勾，只要提交的开始时间已经到点（或落在 10 秒内），也按立即执行处理。
+	RunNow bool `json:"run_now"`
 }
 
 // SiteCodeValue 返回前端可能写在两个字段里的站点代码。
@@ -191,7 +194,8 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 		// 从站点快照里补当前状态（找不到说明任务可能已下架）。
 		if state, ok := states[strings.ToLower(config.SiteCode)]; ok {
 			key := planKeyOf(config.TaskID, config.TaskName)
-			for _, task := range decodeTasks(state.TasksJSON) {
+			// 内置动作（刮刮乐）不在快照里，要靠 mergeBuiltinTasks 现拼才能匹配上。
+			for _, task := range mergeBuiltinTasks(config.SiteCode, decodeTasks(state.TasksJSON)) {
 				if planKey(task) != key {
 					continue
 				}
@@ -207,6 +211,31 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// shouldRunImmediately 判断本次保存是否应该「立即执行第 1 次」。
+// 参数/返回：enabled 是否启用，runNow 为前端「此刻」开关，firstRunAt 提交的开始时间，
+// existing 为库里已有的计划（没有则 ID=0），now 为当前时间；返回 true 表示立刻跑一轮。
+// 失败场景：无。
+// 副作用：无（纯判断）。
+//
+// 口径：
+//   - 「此刻」开关直接成立；
+//   - 否则只认「开始时间被改到已到点（含 10 秒内）」：行内开关启停也走同一个保存接口，
+//     若对未改动的旧基准时间（通常在几小时前）也判成立即执行，一开开关就会意外跑一轮。
+func shouldRunImmediately(enabled, runNow bool, firstRunAt string, existing repository.SiteTaskConfig, now time.Time) bool {
+	if !enabled {
+		return false
+	}
+	if runNow {
+		return true
+	}
+	parsed, ok := parseTaskTime(firstRunAt)
+	if !ok {
+		return false
+	}
+	changed := existing.ID == 0 || strings.TrimSpace(existing.FirstRunAt) != strings.TrimSpace(firstRunAt)
+	return changed && !parsed.After(now.Add(immediateRunWindow))
 }
 
 // SaveTaskPlan 保存单个任务的自动领取计划。
@@ -247,8 +276,8 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 		return TaskPlanRow{}, err
 	}
 	firstRunAt := strings.TrimSpace(input.FirstRunAt)
-	if input.Enabled && firstRunAt == "" {
-		return TaskPlanRow{}, fmt.Errorf("启用自动领取前请先设置开始时间")
+	if input.Enabled && firstRunAt == "" && !input.RunNow {
+		return TaskPlanRow{}, fmt.Errorf("启用自动领取前请先设置开始时间（或打开「此刻」立即执行）")
 	}
 	if firstRunAt != "" {
 		if _, ok := parseTaskTime(firstRunAt); !ok {
@@ -264,6 +293,16 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 	if err != nil {
 		return TaskPlanRow{}, err
 	}
+
+	// 「此刻」开关 / 开始时间被改到已到点（含 10 秒内）→ 立刻执行第 1 次。
+	// 开始时间只允许设成将来，落到过去不报错而是折成立即执行，避免用户白填一遍表单。
+	now := time.Now()
+	immediate := shouldRunImmediately(input.Enabled, input.RunNow, firstRunAt, config, now)
+	if immediate {
+		// 基准时间归一成「现在」：第 1 次就是这次立即执行，之后按间隔推进。
+		firstRunAt = formatTaskTime(now)
+	}
+
 	config.SiteCode = target.SiteCode
 	config.Nickname = firstNonEmptyText(target.Nickname, config.Nickname)
 	config.BaseURL = target.BaseURL
@@ -281,15 +320,27 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 	config.RetryCount = 0
 	config.NextRunAt = ""
 	if input.Enabled {
-		next, runs, err := resolveNextRun(firstRunAt, interval, unit, input.DelayMinutes, 0, time.Now())
-		if err != nil {
-			return TaskPlanRow{}, err
+		if immediate {
+			// 立即执行：下次时间就是现在，调度器下一轮巡检也能补上（本轮执行失败/被占用时兜底）。
+			config.NextRunAt = firstRunAt
+		} else {
+			next, runs, err := resolveNextRun(firstRunAt, interval, unit, input.DelayMinutes, 0, now)
+			if err != nil {
+				return TaskPlanRow{}, err
+			}
+			config.NextRunAt = next
+			config.RunsDone = runs
 		}
-		config.NextRunAt = next
-		config.RunsDone = runs
 	}
 	if err := s.configRepo.Save(config); err != nil {
 		return TaskPlanRow{}, err
+	}
+	if immediate {
+		// 按「定时轮次」执行，而不是 manual：manual 不改排期，会让 next_run_at 一直停在现在，
+		// 调度器每 30 秒就重跑一遍同一个任务。
+		if err := s.runPlanOnce(target.SiteCode, taskID, "schedule"); err != nil {
+			logx.Warnf(logModule, "计划已保存，但立即执行未启动 site=%s task=%s err=%v", target.SiteCode, taskID, err)
+		}
 	}
 
 	rows, err := s.ListTaskPlans()
@@ -324,6 +375,15 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 // 失败场景：计划不存在、站点无凭据（返回 error）。
 // 副作用：后台抓取任务页、领取并写库/写日志。
 func (s *Service) RunTaskNow(siteCode, taskID string) error {
+	// 手动执行不改排期：用户点几次「立即执行」不该把计划序列带偏。
+	return s.runPlanOnce(siteCode, taskID, "manual")
+}
+
+// runPlanOnce 以指定触发方式执行单个任务（异步）。
+// 参数/返回：trigger 为 schedule / manual —— schedule 会按本次结果推进排期。
+// 失败场景：计划不存在、站点无凭据、站点正在执行。
+// 副作用：后台抓取任务页、领取、写库与日志。
+func (s *Service) runPlanOnce(siteCode, taskID, trigger string) error {
 	if s == nil || s.configRepo == nil {
 		return fmt.Errorf("自动领取任务服务未初始化")
 	}
@@ -353,10 +413,41 @@ func (s *Service) RunTaskNow(siteCode, taskID string) error {
 			s.releaseSlot()
 			s.release(strings.ToLower(target.SiteCode))
 		}()
-		ctx, cancel := context.WithTimeout(context.Background(), taskRunTimeout)
+		ctx, cancel := context.WithTimeout(context.Background(), runTimeoutFor([]repository.SiteTaskConfig{config}))
 		defer cancel()
-		s.runTaskPlans(ctx, target, []repository.SiteTaskConfig{config}, "manual")
+		s.runTaskPlans(ctx, target, []repository.SiteTaskConfig{config}, trigger)
 	}()
+	return nil
+}
+
+// DeleteTaskPlan 删除单个任务的自动领取计划。
+// 参数/返回：siteCode 站点代码，taskID 任务标识；返回 error 表示删除失败。
+// 失败场景：计划不存在、站点正在执行（执行中删除会被本次结果回写成一条新计划）。
+// 副作用：删除 site_task_configs 一行；站点、任务本身与执行日志都不受影响。
+func (s *Service) DeleteTaskPlan(siteCode, taskID string) error {
+	if s == nil || s.configRepo == nil {
+		return fmt.Errorf("自动领取任务服务未初始化")
+	}
+	code := strings.TrimSpace(siteCode)
+	id := strings.TrimSpace(taskID)
+	if code == "" || id == "" {
+		return fmt.Errorf("请指定站点与任务（site / task_id）")
+	}
+	config, err := s.configRepo.Get(code, id)
+	if err != nil {
+		return err
+	}
+	if config.ID == 0 {
+		return fmt.Errorf("该任务还没有设置执行计划")
+	}
+	// 正在执行时不能删：finishPlan 会把结果写回同一行，删掉的计划会被重新创建。
+	if s.isRunning(config.SiteCode) {
+		return fmt.Errorf("该站点正在执行，请稍后再删除")
+	}
+	if err := s.configRepo.Delete(config.SiteCode, config.TaskID); err != nil {
+		return err
+	}
+	logx.Infof(logModule, "已删除任务计划 site=%s task=%s", config.SiteCode, config.TaskID)
 	return nil
 }
 
@@ -366,6 +457,23 @@ func (s *Service) ListLogs(query repository.SiteTaskLogQuery) (repository.SiteTa
 		return repository.SiteTaskLogPage{Items: []repository.SiteTaskLog{}}, nil
 	}
 	return s.configRepo.QueryLogs(query)
+}
+
+// ClearLogs 按条件清空执行日志，返回删除行数。
+// 参数/返回：query 的条件全为空时清空整表；返回删除行数。
+// 失败场景：仓储未就绪返回 0；删除失败返回错误。
+// 副作用：删除 site_task_logs 行（不可恢复）。
+func (s *Service) ClearLogs(query repository.SiteTaskLogQuery) (int64, error) {
+	if s == nil || s.configRepo == nil {
+		return 0, nil
+	}
+	removed, err := s.configRepo.ClearLogs(query)
+	if err != nil {
+		return removed, err
+	}
+	logx.Infof(logModule, "清空执行日志 site=%s task_id=%s status=%s removed=%d",
+		strings.TrimSpace(query.SiteCode), strings.TrimSpace(query.TaskID), strings.TrimSpace(query.Status), removed)
+	return removed, nil
 }
 
 // DueTaskPlans 返回已到点（next_run_at <= now）且启用的任务计划，供调度器使用。
@@ -439,6 +547,17 @@ func (s *Service) RunScheduledPlans(plans []repository.SiteTaskConfig) {
 			logx.Infof(logModule, "定时执行跳过 site=%s reason=正在执行", target.Nickname)
 			continue
 		}
+		if hasBuiltinPlan(batch) {
+			// 内置动作一轮十几分钟（100 次 × 5 秒间隔），同步跑会把后面到点的站点一起拖住。
+			// acquire 已经占住站点位，调度器下一轮再捞到同一批计划会因「正在执行」跳过，不会重复执行。
+			go func(key string, target siteTarget, batch []repository.SiteTaskConfig) {
+				defer s.release(key)
+				ctx, cancel := context.WithTimeout(context.Background(), runTimeoutFor(batch))
+				defer cancel()
+				s.runTaskPlans(ctx, target, batch, "schedule")
+			}(key, target, batch)
+			continue
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), taskRunTimeout)
 		s.runTaskPlans(ctx, target, batch, "schedule")
 		cancel()
@@ -464,6 +583,32 @@ func (s *Service) runTaskPlans(ctx context.Context, target siteTarget, plans []r
 		}
 		return
 	}
+
+	// 内置动作（站点的活动接口，例如 HDvideo 刮刮乐、音乐乌托邦幸运大转盘）不依赖任务页：
+	// 先按类型单独跑掉，剩下的计划再走「抓任务页 → 逐个领取」的原流程。
+	scratchPlans := make([]repository.SiteTaskConfig, 0, 1)
+	drawPlans := make([]repository.SiteTaskConfig, 0, 1)
+	rest := make([]repository.SiteTaskConfig, 0, len(plans))
+	for _, plan := range plans {
+		switch {
+		case isScratchPlan(plan.TaskID):
+			scratchPlans = append(scratchPlans, plan)
+		case isLuckyDrawPlan(plan.TaskID):
+			drawPlans = append(drawPlans, plan)
+		default:
+			rest = append(rest, plan)
+		}
+	}
+	if len(scratchPlans) > 0 {
+		s.runScratchPlans(ctx, target, base, scratchPlans, trigger)
+	}
+	if len(drawPlans) > 0 {
+		s.runLuckyDrawPlans(ctx, target, base, drawPlans, trigger)
+	}
+	if len(rest) == 0 {
+		return
+	}
+	plans = rest
 
 	preferPath := ""
 	state, stateErr := s.stateRepo.GetBySiteCode(target.SiteCode)
@@ -558,6 +703,12 @@ func (s *Service) claimOne(ctx context.Context, target siteTarget, base, pageURL
 		matched.plan = claimPlan
 	}
 	if err := claimTask(ctx, target.Cookie, pageURL, matched); err != nil {
+		var busy claimBusyError
+		if errors.As(err, &busy) {
+			// 站点已有进行中的任务：不是这个计划本身的问题，按「跳过」处理，下一轮再来。
+			matched.Message = "跳过：" + busy.Error()
+			return "skip", "站点已有进行中的任务" + statusSuffix(matched), 0
+		}
 		var skipped claimSkippedError
 		if errors.As(err, &skipped) {
 			matched.Message = "跳过：" + skipped.Error()

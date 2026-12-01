@@ -215,9 +215,7 @@
               <el-switch v-model="onlyEnabledPlans" size="small" active-text="只看已启用" />
             </div>
             <div class="toolbar-right">
-              <span class="toolbar-hint">
-                第 1 次 = 开始时间，之后每轮推一个「间隔 + 延后」
-              </span>
+              <span class="toolbar-hint"> 第 1 次 = 开始时间，之后每轮推一个「间隔 + 延后」 </span>
             </div>
           </div>
 
@@ -344,7 +342,7 @@
                   </template>
                 </el-table-column>
 
-                <el-table-column label="操作" width="170" align="center" fixed="right">
+                <el-table-column label="操作" width="215" align="center" fixed="right">
                   <template #default="scope">
                     <el-button
                       link
@@ -359,6 +357,14 @@
                     >
                     <el-button link type="primary" size="small" @click="openPlanConfig(scope.row)"
                       >设置</el-button
+                    >
+                    <el-button
+                      link
+                      type="danger"
+                      size="small"
+                      :disabled="scope.row.running"
+                      @click="deletePlan(scope.row)"
+                      >删除</el-button
                     >
                   </template>
                 </el-table-column>
@@ -398,8 +404,7 @@
                     >
                     <span>{{ row.enabled ? '已启用' : '已暂停' }}</span>
                     <span
-                      >每 {{ row.interval_value }}
-                      {{ intervalUnitText(row.interval_unit) }}</span
+                      >每 {{ row.interval_value }} {{ intervalUnitText(row.interval_unit) }}</span
                     >
                     <span v-if="row.delay_minutes > 0">延后 {{ row.delay_minutes }} 分</span>
                     <span v-if="row.retry_max > 0"
@@ -431,6 +436,14 @@
                     >
                     <el-button size="small" @click="openLogs(row)">执行日志</el-button>
                     <el-button size="small" @click="openPlanConfig(row)">设置</el-button>
+                    <el-button
+                      size="small"
+                      type="danger"
+                      plain
+                      :disabled="row.running"
+                      @click="deletePlan(row)"
+                      >删除</el-button
+                    >
                   </div>
                   <div class="mobile-actions is-inline">
                     <span class="mobile-meta">自动执行</span>
@@ -505,6 +518,15 @@
                 >清除任务筛选</el-button
               >
               <el-button size="small" :icon="Search" @click="reloadLogs">查询</el-button>
+              <el-button
+                size="small"
+                type="danger"
+                plain
+                :icon="Delete"
+                :loading="clearingLogs"
+                @click="clearLogs"
+                >清空日志</el-button
+              >
             </div>
           </div>
 
@@ -845,15 +867,33 @@
           <span class="form-hint inline">关闭后不再按计划执行，仍可手动「立即执行」</span>
         </el-form-item>
         <el-form-item label="开始时间">
-          <el-date-picker
-            v-model="configForm.first_run_at"
-            type="datetime"
-            placeholder="选择开始时间"
-            value-format="YYYY-MM-DD HH:mm:ss"
-            :clearable="false"
-            class="config-datetime"
-          />
-          <span class="form-hint inline">第 1 次就在这个时间执行，延后从第 2 次起算</span>
+          <div class="start-time-row">
+            <el-switch
+              v-model="configForm.run_now"
+              size="small"
+              active-text="此刻"
+              @change="onRunNowChange"
+            />
+            <el-date-picker
+              v-if="!configForm.run_now"
+              v-model="configForm.first_run_at"
+              type="datetime"
+              placeholder="选择开始时间（只能选将来）"
+              value-format="YYYY-MM-DD HH:mm:ss"
+              :clearable="false"
+              :disabled-date="disablePastDate"
+              class="config-datetime"
+            />
+            <span v-else class="form-hint inline">保存后立即执行第 1 次</span>
+          </div>
+          <span class="form-hint inline">
+            <template v-if="configForm.run_now">
+              立即执行一次，之后按「间隔 + 延后」排下一次
+            </template>
+            <template v-else>
+              第 1 次就在这个时间执行；只能选当前时间之后，已到点或 10 秒内保存会立即执行
+            </template>
+          </span>
         </el-form-item>
         <el-form-item label="间隔">
           <el-input-number
@@ -903,7 +943,13 @@
 
       <div class="preview-box">
         <span class="preview-title">接下来 3 次执行时间</span>
-        <div v-if="previewRuns.length" class="preview-list">
+        <div v-if="configForm.run_now" class="preview-list">
+          <span class="preview-item is-immediate">保存后立即执行第 1 次</span>
+          <span v-for="(item, index) in previewRuns.slice(1)" :key="index" class="preview-item">{{
+            item
+          }}</span>
+        </div>
+        <div v-else-if="previewRuns.length" class="preview-list">
           <span v-for="(item, index) in previewRuns" :key="index" class="preview-item">{{
             item
           }}</span>
@@ -915,7 +961,7 @@
         type="info"
         :closable="false"
         show-icon
-        title="第 1 次 = 开始时间（这一轮不加延后），第 N 次 = 开始时间 + (N-1) × 间隔 + (N-1) × 延后；按「月」时按自然月推进（月末自动取当月最后一天）；时间按服务器时区（Asia/Shanghai）解释。"
+        title="第 1 次 = 开始时间（这一轮不加延后），第 N 次 = 开始时间 + (N-1) × 间隔 + (N-1) × 延后；按「月」时按自然月推进（月末自动取当月最后一天）；时间按服务器时区（Asia/Shanghai）解释。打开「此刻」或开始时间已到点，保存后会立即执行第 1 次。"
       />
       <el-alert
         class="retry-alert"
@@ -935,7 +981,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import axios from 'axios'
-import { Loading, Refresh, Search } from '@element-plus/icons-vue'
+import { Delete, Loading, Refresh, Search } from '@element-plus/icons-vue'
+import { ElMessageBox } from 'element-plus'
 import { ElMessage } from '@/utils/uiNotify'
 import type { SiteTaskItem, SiteTaskRow, TaskLogRow, TaskPlanRow } from '@/utils/siteTask'
 import {
@@ -1215,9 +1262,10 @@ const dialogTasks = computed<DialogTaskRow[]>(() => {
         ? `${plan.interval_value || 1} ${intervalUnitText(plan.interval_unit)}`
         : '',
       planDelay: plan?.delay_minutes ?? 0,
-      planRetry: plan && (plan.retry_max ?? 0) > 0
-        ? `失败重试 ${plan.retry_interval_minutes || 5} 分 ×${plan.retry_max}`
-        : '',
+      planRetry:
+        plan && (plan.retry_max ?? 0) > 0
+          ? `失败重试 ${plan.retry_interval_minutes || 5} 分 ×${plan.retry_max}`
+          : '',
       planNext: plan?.next_run_at || '',
       planLastRun: plan?.last_run_at || '',
       planLastStatus: plan?.last_status || '',
@@ -1265,6 +1313,8 @@ const configTaskKey = ref('')
 const configTaskName = ref('')
 const configForm = ref({
   enabled: true,
+  /** 「此刻」：勾上就不需要选时间，保存后立即执行第 1 次 */
+  run_now: false,
   first_run_at: '',
   interval_value: 1,
   interval_unit: 'day',
@@ -1282,7 +1332,8 @@ const openTaskConfig = (row: DialogTaskRow) => {
   configTaskName.value = row.name
   configForm.value = {
     enabled: plan?.enabled ?? true,
-    first_run_at: plan?.first_run_at || nowText(),
+    run_now: false,
+    first_run_at: plan?.first_run_at || nextRunText(),
     interval_value: plan?.interval_value || 1,
     interval_unit: plan?.interval_unit || 'day',
     delay_minutes: plan?.delay_minutes || 0,
@@ -1300,7 +1351,8 @@ const openPlanConfig = (row: TaskPlanRow) => {
   configTaskName.value = row.task_name || row.task_id
   configForm.value = {
     enabled: row.enabled,
-    first_run_at: row.first_run_at || nowText(),
+    run_now: false,
+    first_run_at: row.first_run_at || nextRunText(),
     interval_value: row.interval_value || 1,
     interval_unit: row.interval_unit || 'day',
     delay_minutes: row.delay_minutes || 0,
@@ -1310,16 +1362,35 @@ const openPlanConfig = (row: TaskPlanRow) => {
   configVisible.value = true
 }
 
+/** 打开设置时的默认开始时间：给一个「将来」的时刻，避免一打开就是过去时间被折成立即执行。 */
+const nextRunText = (): string => formatDateTime(new Date(Date.now() + 5 * 60_000))
+
+/** 开始时间只能选将来：日期选择器禁掉今天之前的日期（今天的更早时刻由后端折成立即执行）。 */
+const disablePastDate = (date: Date): boolean => {
+  const startOfToday = new Date()
+  startOfToday.setHours(0, 0, 0, 0)
+  return date.getTime() < startOfToday.getTime()
+}
+
+/** 「此刻」开关：关掉时把开始时间补成一个将来的时刻，避免残留过去时间。 */
+const onRunNowChange = (value: string | number | boolean) => {
+  if (value === true) return
+  const parsed = parseTime(configForm.value.first_run_at)
+  if (!parsed || parsed.getTime() <= Date.now() + 10_000) {
+    configForm.value.first_run_at = nextRunText()
+  }
+}
+
 /** 预览接下来 3 次执行时间（与后端一致：第 1 次 = 开始时间，第 N 次 = 开始时间 + (N-1)×（间隔 + 延后））。 */
 const previewRuns = computed(() => {
-  const first = parseTime(configForm.value.first_run_at)
+  // 「此刻」时基准就是现在：第 1 次立即执行，后面两次按间隔排。
+  const first = parseTime(configForm.value.run_now ? nowText() : configForm.value.first_run_at)
   if (!first) return []
   const value = Math.max(1, Number(configForm.value.interval_value) || 1)
   const unit = configForm.value.interval_unit
   const delayMs = Math.max(0, Number(configForm.value.delay_minutes) || 0) * 60_000
   const monthMode = unit === 'month'
-  const unitMs =
-    unit === 'hour' ? 3600_000 : unit === 'week' ? 7 * 86_400_000 : 86_400_000
+  const unitMs = unit === 'hour' ? 3600_000 : unit === 'week' ? 7 * 86_400_000 : 86_400_000
 
   // 第 k 次执行时间（k 从 1 开始）：第 1 次就是开始时间本身，之后每轮各推一个「间隔 + 延后」。
   // 月按自然月推进 + 月末夹取，天/小时/周按固定步长。
@@ -1356,10 +1427,14 @@ const previewRuns = computed(() => {
 
 const saveConfig = async () => {
   if (!configSiteCode.value || !configTaskKey.value) return
-  if (configForm.value.enabled && !configForm.value.first_run_at) {
-    ElMessage.warning('启用自动领取前请先设置开始时间')
+  const runNow = configForm.value.run_now
+  if (configForm.value.enabled && !runNow && !configForm.value.first_run_at) {
+    ElMessage.warning('启用自动领取前请先设置开始时间，或打开「此刻」立即执行')
     return
   }
+  // 开始时间只能设成将来：已到点或落在 10 秒内，保存后直接执行第 1 次（与后端同口径）。
+  const parsed = runNow ? null : parseTime(configForm.value.first_run_at)
+  const immediate = runNow || (!!parsed && parsed.getTime() <= Date.now() + 10_000)
   configSaving.value = true
   try {
     const response = await axios.post('/api/sites/tasks/items/config', {
@@ -1367,7 +1442,8 @@ const saveConfig = async () => {
       task_id: configTaskKey.value,
       task_name: configTaskName.value,
       enabled: configForm.value.enabled,
-      first_run_at: configForm.value.first_run_at,
+      run_now: runNow,
+      first_run_at: runNow ? '' : configForm.value.first_run_at,
       interval_value: configForm.value.interval_value,
       interval_unit: configForm.value.interval_unit,
       delay_minutes: configForm.value.delay_minutes,
@@ -1375,17 +1451,54 @@ const saveConfig = async () => {
       retry_max: configForm.value.retry_max,
     })
     const data = response.data?.data as TaskPlanRow | undefined
-    ElMessage.success(
-      configForm.value.enabled
-        ? `已保存：${data?.next_run_at || previewRuns.value[0] || ''} 开始按计划执行`
-        : '已保存（未启用自动执行）',
-    )
+    if (!configForm.value.enabled) {
+      ElMessage.success('已保存（未启用自动执行）')
+    } else if (immediate) {
+      ElMessage.success('已保存，正在立即执行第 1 次')
+    } else {
+      ElMessage.success(`已保存：${data?.next_run_at || previewRuns.value[0] || ''} 开始按计划执行`)
+    }
     configVisible.value = false
     await Promise.all([loadPlans(true), loadSites(true)])
+    if (immediate) {
+      // 立即执行是异步的：稍等再刷一次，让「正在执行 / 最近一次」及时反映出来。
+      setTimeout(() => {
+        void loadPlans(true)
+      }, 1500)
+    }
   } catch (error) {
     ElMessage.error(`保存失败：${errorReason(error)}`)
   } finally {
     configSaving.value = false
+  }
+}
+
+/** 删除任务计划：只删计划本身，站点上的任务与已领取记录都不受影响。 */
+const deletePlan = async (row: TaskPlanRow) => {
+  const label = `${row.nickname || row.site_code} · ${row.task_name || row.task_id}`
+  try {
+    await ElMessageBox.confirm(
+      `将删除「${label}」的自动领取计划，删除后不再按计划执行。\n站点上的任务本身、已领取记录与下载器中的种子都不受影响。`,
+      '删除任务计划',
+      {
+        type: 'warning',
+        confirmButtonText: '删除',
+        cancelButtonText: '取消',
+        confirmButtonClass: 'el-button--danger',
+        distinguishCancelAndClose: true,
+      },
+    )
+  } catch {
+    return
+  }
+  try {
+    await axios.delete('/api/sites/tasks/items/config', {
+      params: { site: row.site_code, task_id: row.task_id },
+    })
+    ElMessage.success('已删除任务计划')
+    await Promise.all([loadPlans(true), loadSites(true)])
+  } catch (error) {
+    ElMessage.error(`删除失败：${errorReason(error)}`)
   }
 }
 
@@ -1477,6 +1590,64 @@ const loadLogs = async (silent = false) => {
 const reloadLogs = () => {
   logPage.value = 1
   void loadLogs()
+}
+
+/** 当前日志筛选条件（清空接口与查询接口共用这套口径）。 */
+const logFilterPayload = () => {
+  const range = logQuery.value.range || []
+  return {
+    site: logQuery.value.site || '',
+    task_id: logQuery.value.task_id || '',
+    status: logQuery.value.status || '',
+    keyword: logQuery.value.keyword || '',
+    from: range[0] || '',
+    to: range[1] || '',
+  }
+}
+
+/** 当前是否带筛选（决定清空按钮的提示文案）。 */
+const hasLogFilter = computed(() => {
+  const payload = logFilterPayload()
+  return Boolean(
+    payload.site ||
+      payload.task_id ||
+      payload.status ||
+      payload.keyword ||
+      payload.from ||
+      payload.to,
+  )
+})
+
+const clearingLogs = ref(false)
+
+/** 清空执行日志：有筛选就只删筛选内的，没筛选则删全部（都需二次确认）。 */
+const clearLogs = async () => {
+  if (clearingLogs.value) return
+  const scope = hasLogFilter.value
+    ? `当前筛选条件下的 ${logTotal.value} 条执行日志`
+    : '全部执行日志'
+  try {
+    await ElMessageBox.confirm(`确定清空${scope}吗？此操作不可恢复。`, '清空执行日志', {
+      type: 'warning',
+      confirmButtonText: '清空',
+      cancelButtonText: '取消',
+      confirmButtonClass: 'el-button--danger',
+    })
+  } catch {
+    return // 用户取消
+  }
+  clearingLogs.value = true
+  try {
+    const response = await axios.post('/api/sites/tasks/logs/clear', logFilterPayload())
+    const removed = response.data?.data?.removed ?? 0
+    ElMessage.success(`已清空 ${removed} 条执行日志`)
+    logPage.value = 1
+    await loadLogs()
+  } catch (error) {
+    ElMessage.error(`清空执行日志失败：${errorReason(error)}`)
+  } finally {
+    clearingLogs.value = false
+  }
 }
 
 /** 从「已设置任务」跳到日志 Tab 并按该任务过滤。 */
@@ -1901,6 +2072,20 @@ onBeforeUnmount(() => {
   color: var(--el-text-color-regular);
 }
 
+/* 「立即执行」占位：与后面三个时间区分开，避免被当成某一轮的具体时刻 */
+.preview-item.is-immediate {
+  color: var(--el-color-primary);
+  font-weight: 600;
+}
+
+/* 开始时间一行：此刻开关 + 时间选择器 */
+.start-time-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+}
+
 /* ───────────── 移动端卡片 ─────────────
    桌面是满屏表格（height:100%），手机上一列都看不全；
    ≤768px 改为自然文档流 + 卡片列表：字段竖排、长文本换行、操作按钮整行可点。 */
@@ -2127,6 +2312,12 @@ onBeforeUnmount(() => {
     width: 100%;
     flex: 1 1 auto;
     margin-left: 0;
+  }
+
+  /* 「此刻」开关 + 时间选择器在窄屏改竖排 */
+  :global(.task-config-dialog .start-time-row) {
+    flex-wrap: wrap;
+    width: 100%;
   }
 
   /* 移动端表单标签窄一点，给输入框留宽度 */

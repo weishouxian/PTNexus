@@ -94,19 +94,21 @@ func TestJudgeAjaxClaimResponse(t *testing.T) {
 		t.Errorf("non-json should pass, got %v", err)
 	}
 
+	// 「有其他进行中的任务」单独一类（busy）：站点级批量领取遇到它就该收手。
 	err := judgeAjaxClaimResponse([]byte(`{"ret":-1,"msg":"\u6709\u5176\u4ed6\u8fdb\u884c\u4e2d\u7684\u4efb\u52a1"}`))
-	var skip claimSkippedError
-	if !errors.As(err, &skip) {
-		t.Fatalf("expect skipped error, got %v", err)
+	var busy claimBusyError
+	if !errors.As(err, &busy) {
+		t.Fatalf("expect busy error, got %v", err)
 	}
-	if !strings.Contains(skip.Error(), "进行中") {
-		t.Errorf("skip reason lost: %s", skip.Error())
+	if !strings.Contains(busy.Error(), "进行中") {
+		t.Errorf("busy reason lost: %s", busy.Error())
 	}
 
 	err = judgeAjaxClaimResponse([]byte(`{"ret":-1,"msg":"权限不足"}`))
 	if err == nil {
 		t.Fatal("want failure for 权限不足")
 	}
+	var skip claimSkippedError
 	if errors.As(err, &skip) {
 		t.Fatalf("权限不足 must not be treated as skip: %v", err)
 	}
@@ -126,7 +128,7 @@ const claimTaskScript = `<script>jQuery('.claim').on('click', function (e) {
 
 // TestDetectClaimProtocolFromScript 校验从页面脚本识别「按钮型领取」接口。
 func TestDetectClaimProtocolFromScript(t *testing.T) {
-	protocol := detectClaimProtocol(xingyungeTaskHTML+claimTaskScript, "https://pt.xingyungept.org/task.php")
+	protocol := detectClaimProtocol(xingyungeTaskHTML+claimTaskScript, "https://pt.xingyungept.org/task.php", "")
 	if protocol == nil {
 		t.Fatal("protocol not detected")
 	}
@@ -162,7 +164,7 @@ func TestDetectClaimProtocolFromScript(t *testing.T) {
 
 // TestDetectClaimProtocolAbsent 校验没有该脚本的页面不会被误判。
 func TestDetectClaimProtocolAbsent(t *testing.T) {
-	if protocol := detectClaimProtocol("<html><body>no script</body></html>", "https://example.org/task.php"); protocol != nil {
+	if protocol := detectClaimProtocol("<html><body>no script</body></html>", "https://example.org/task.php", ""); protocol != nil {
 		t.Fatalf("unexpected protocol: %+v", protocol)
 	}
 }

@@ -192,3 +192,68 @@ func TestSiteTaskLogQueryAndPrune(t *testing.T) {
 		t.Fatalf("清理后总数不符 total=%d", page.Total)
 	}
 }
+
+// TestSiteTaskLogClear 验证清空日志：带条件只删命中行，无条件下清空整表。
+func TestSiteTaskLogClear(t *testing.T) {
+	repo := newSiteTaskConfigTestRepo(t)
+	rows := []SiteTaskLog{
+		{SiteCode: "xingyunge", Nickname: "星陨阁", TaskID: "5", TaskName: "发种发种", Status: "success", Message: "已领取", Claimed: 1, CreatedAt: "2026-11-28 10:20:10"},
+		{SiteCode: "xingyunge", Nickname: "星陨阁", TaskID: "6", TaskName: "刷刷刷", Status: "skip", Message: "任务进行中", CreatedAt: "2026-11-28 11:20:10"},
+		{SiteCode: "hdsky", Nickname: "天空", TaskID: "9", TaskName: "签到", Status: "fail", Message: "Cookie 已失效", CreatedAt: "2026-11-28 12:20:10"},
+		{SiteCode: "hdsky", Nickname: "天空", TaskID: "9", TaskName: "签到", Status: "success", Message: "已领取", Claimed: 1, CreatedAt: "2026-11-28 13:20:10"},
+	}
+	for _, row := range rows {
+		if err := repo.InsertLog(row); err != nil {
+			t.Fatalf("写日志失败: %v", err)
+		}
+	}
+
+	// 带站点条件：只删该站点的两条。
+	removed, err := repo.ClearLogs(SiteTaskLogQuery{SiteCode: "hdsky"})
+	if err != nil {
+		t.Fatalf("按站点清空失败: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("应删除 2 条 实际=%d", removed)
+	}
+	page, _ := repo.QueryLogs(SiteTaskLogQuery{Page: 1, PageSize: 20})
+	if page.Total != 2 {
+		t.Fatalf("剩余应为 2 条 实际=%d", page.Total)
+	}
+	for _, item := range page.Items {
+		if item.SiteCode != "xingyunge" {
+			t.Fatalf("不该删掉其他站点 实际=%+v", page.Items)
+		}
+	}
+
+	// 无条件：清空整表（要能越过 GORM 的全局删除保护）。
+	removed, err = repo.ClearLogs(SiteTaskLogQuery{})
+	if err != nil {
+		t.Fatalf("清空全部失败: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("应删除剩余 2 条 实际=%d", removed)
+	}
+	page, _ = repo.QueryLogs(SiteTaskLogQuery{Page: 1, PageSize: 20})
+	if page.Total != 0 || len(page.Items) != 0 {
+		t.Fatalf("清空后应为空 实际 total=%d", page.Total)
+	}
+
+	// 空表再清一次：删除 0 条且不报错。
+	removed, err = repo.ClearLogs(SiteTaskLogQuery{})
+	if err != nil || removed != 0 {
+		t.Fatalf("空表清空应无害 实际 removed=%d err=%v", removed, err)
+	}
+
+	// 带状态条件：只删命中的。
+	if err := repo.InsertLog(SiteTaskLog{SiteCode: "hdsky", TaskID: "9", TaskName: "签到", Status: "fail", Message: "x", CreatedAt: "2026-11-28 12:20:10"}); err != nil {
+		t.Fatalf("写日志失败: %v", err)
+	}
+	if err := repo.InsertLog(SiteTaskLog{SiteCode: "hdsky", TaskID: "9", TaskName: "签到", Status: "success", Message: "y", CreatedAt: "2026-11-28 13:20:10"}); err != nil {
+		t.Fatalf("写日志失败: %v", err)
+	}
+	removed, err = repo.ClearLogs(SiteTaskLogQuery{Status: "fail"})
+	if err != nil || removed != 1 {
+		t.Fatalf("按状态清空应删 1 条 实际 removed=%d err=%v", removed, err)
+	}
+}

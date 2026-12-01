@@ -50,6 +50,10 @@ const (
 	// 没有宽限就会把这一次当成错过的轮次直接跳过 —— 表现为「刚设好，下次执行时间就跳到了下一个周期」。
 	// 宽限内的轮次仍算「下一次执行」，调度器下一轮巡检（30 秒）就会补跑。
 	scheduleGrace = 10 * time.Minute
+	// immediateRunWindow 是「保存即执行」的判定窗口。
+	// 开始时间只能设成未来，但前端选到「现在」、或填完表单点保存时已经过了这个时刻，
+	// 都按「立即执行」处理（第 1 次就是现在），而不是报错或跳过一个周期。
+	immediateRunWindow = 10 * time.Second
 )
 
 // taskLocation 返回调度使用的时区：优先 Asia/Shanghai，缺 tzdata 时退回固定 UTC+8。

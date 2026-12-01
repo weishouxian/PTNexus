@@ -101,7 +101,8 @@ func (h *SiteTaskHandler) ListPlans(c *gin.Context) {
 
 // SavePlan 保存单个任务（站点 + 任务）的自动领取计划。
 // 参数/返回：body {"site":"xingyunge","task_id":"5","task_name":"发种发种","enabled":true,
-// "first_run_at":"2026-11-28 10:10:10","interval_value":1,"interval_unit":"day","delay_minutes":10}。
+// "first_run_at":"2026-11-28 10:10:10","interval_value":1,"interval_unit":"day","delay_minutes":10,
+// "run_now":false}；run_now=true 或 first_run_at 已到点（含 10 秒内）时保存后立即执行第 1 次。
 // 失败场景：参数非法/站点无凭据返回 400，写库失败返回 500。
 // 副作用：写入 site_task_configs 并重置执行轮次。
 func (h *SiteTaskHandler) SavePlan(c *gin.Context) {
@@ -120,6 +121,28 @@ func (h *SiteTaskHandler) SavePlan(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "任务计划已保存", "data": row})
+}
+
+// DeletePlan 删除单个任务的自动领取计划。
+// 参数/返回：query site / task_id；返回 {"success":true,"message":"已删除任务计划"}。
+// 失败场景：缺少参数/计划不存在/站点正在执行返回 400。
+// 副作用：删除 site_task_configs 一行（站点、任务与执行日志不受影响）。
+func (h *SiteTaskHandler) DeletePlan(c *gin.Context) {
+	if h == nil || h.service == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "自动领取任务服务未初始化"})
+		return
+	}
+	site := strings.TrimSpace(firstNonEmptyString(c.Query("site_code"), c.Query("site")))
+	taskID := strings.TrimSpace(c.Query("task_id"))
+	if site == "" || taskID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请指定站点与任务（site / task_id）"})
+		return
+	}
+	if err := h.service.DeleteTaskPlan(site, taskID); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "已删除任务计划"})
 }
 
 // RunPlan 立即执行单个任务（异步，不等结果）。
@@ -179,6 +202,41 @@ func (h *SiteTaskHandler) Logs(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": result})
+}
+
+// ClearLogs 清空执行日志（按筛选条件；条件全空时清空整表）。
+// 参数/返回：body site / task_id / status / keyword / from / to；
+// 返回 {"success":true,"data":{"removed":N}}。
+// 失败场景：删除失败返回 500。
+// 副作用：删除 site_task_logs 行（不可恢复）。
+func (h *SiteTaskHandler) ClearLogs(c *gin.Context) {
+	var payload struct {
+		SiteCode string `json:"site"`
+		TaskID   string `json:"task_id"`
+		Status   string `json:"status"`
+		Keyword  string `json:"keyword"`
+		From     string `json:"from"`
+		To       string `json:"to"`
+	}
+	// 允许空 body（等价于「清空全部」）。
+	_ = c.ShouldBindJSON(&payload)
+	if h == nil || h.service == nil {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"removed": 0}})
+		return
+	}
+	removed, err := h.service.ClearLogs(repository.SiteTaskLogQuery{
+		SiteCode: strings.TrimSpace(payload.SiteCode),
+		TaskID:   strings.TrimSpace(payload.TaskID),
+		Status:   strings.TrimSpace(payload.Status),
+		Keyword:  strings.TrimSpace(payload.Keyword),
+		From:     normalizeQueryTime(payload.From),
+		To:       normalizeQueryTime(payload.To),
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "清空执行日志失败: " + err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": gin.H{"removed": removed}})
 }
 
 // normalizeQueryTime 把前端传来的时间（可能是 ISO 串或只到分钟）补齐成库里的定长格式。

@@ -271,28 +271,7 @@ func (r *SiteTaskConfigRepository) QueryLogs(query SiteTaskLogQuery) (SiteTaskLo
 	}
 
 	build := func() *gorm.DB {
-		tx := r.store.DB.Model(&SiteTaskLog{})
-		if code := strings.TrimSpace(query.SiteCode); code != "" {
-			tx = tx.Where("site_code = ?", code)
-		}
-		if taskID := strings.TrimSpace(query.TaskID); taskID != "" {
-			tx = tx.Where("task_id = ?", taskID)
-		}
-		if status := strings.TrimSpace(query.Status); status != "" {
-			tx = tx.Where("status = ?", status)
-		}
-		if keyword := strings.TrimSpace(query.Keyword); keyword != "" {
-			like := "%" + keyword + "%"
-			tx = tx.Where("(task_name LIKE ? OR nickname LIKE ? OR message LIKE ?)", like, like, like)
-		}
-		// 时间是 "YYYY-MM-DD HH:mm:ss" 定长字符串，字典序即时间序，可以直接比较。
-		if from := strings.TrimSpace(query.From); from != "" {
-			tx = tx.Where("created_at >= ?", from)
-		}
-		if to := strings.TrimSpace(query.To); to != "" {
-			tx = tx.Where("created_at <= ?", to)
-		}
-		return tx
+		return r.applyLogFilter(r.store.DB.Model(&SiteTaskLog{}), query)
 	}
 
 	if err := build().Count(&page.Total).Error; err != nil {
@@ -308,6 +287,62 @@ func (r *SiteTaskConfigRepository) QueryLogs(query SiteTaskLogQuery) (SiteTaskLo
 		page.Items = []SiteTaskLog{}
 	}
 	return page, err
+}
+
+// applyLogFilter 把查询条件套到日志表上（分页查询与清空共用同一套条件）。
+// 参数/返回：tx 为起始查询，query 为条件；返回套好条件的查询。
+// 失败场景：无。
+// 副作用：无。
+func (r *SiteTaskConfigRepository) applyLogFilter(tx *gorm.DB, query SiteTaskLogQuery) *gorm.DB {
+	if code := strings.TrimSpace(query.SiteCode); code != "" {
+		tx = tx.Where("site_code = ?", code)
+	}
+	if taskID := strings.TrimSpace(query.TaskID); taskID != "" {
+		tx = tx.Where("task_id = ?", taskID)
+	}
+	if status := strings.TrimSpace(query.Status); status != "" {
+		tx = tx.Where("status = ?", status)
+	}
+	if keyword := strings.TrimSpace(query.Keyword); keyword != "" {
+		like := "%" + keyword + "%"
+		tx = tx.Where("(task_name LIKE ? OR nickname LIKE ? OR message LIKE ?)", like, like, like)
+	}
+	// 时间是 "YYYY-MM-DD HH:mm:ss" 定长字符串，字典序即时间序，可以直接比较。
+	if from := strings.TrimSpace(query.From); from != "" {
+		tx = tx.Where("created_at >= ?", from)
+	}
+	if to := strings.TrimSpace(query.To); to != "" {
+		tx = tx.Where("created_at <= ?", to)
+	}
+	return tx
+}
+
+// ClearLogs 按条件删除执行日志，返回删除行数。
+// 参数/返回：query 的条件全部为空时删除整表（前端「清空日志」的默认行为）。
+// 失败场景：数据库未初始化返回 0；删除失败返回错误。
+// 副作用：删除 site_task_logs 行（不可恢复）。
+func (r *SiteTaskConfigRepository) ClearLogs(query SiteTaskLogQuery) (int64, error) {
+	if !r.ready() {
+		return 0, nil
+	}
+	// 先把条件套在 Model 上再 Delete：GORM 的全局删除保护要求带条件，
+	// 无筛选条件时这里补一个恒真条件，明确表示「就是要清空」。
+	tx := r.applyLogFilter(r.store.DB.Model(&SiteTaskLog{}), query)
+	if !logQueryHasFilter(query) {
+		tx = tx.Where("1 = 1")
+	}
+	result := tx.Delete(&SiteTaskLog{})
+	return result.RowsAffected, result.Error
+}
+
+// logQueryHasFilter 判断查询里是否带了任何筛选条件。
+func logQueryHasFilter(query SiteTaskLogQuery) bool {
+	for _, value := range []string{query.SiteCode, query.TaskID, query.Status, query.Keyword, query.From, query.To} {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // PruneLogs 只保留最近 keep 天内的日志，返回删除的行数。

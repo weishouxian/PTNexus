@@ -402,3 +402,67 @@ func TestTaskRequirement(t *testing.T) {
 		t.Fatalf("无指标列应返回空串 实际=%q", got)
 	}
 }
+
+// TestShouldRunImmediately 校验「此刻 / 开始时间已到点」的立即执行判定。
+func TestShouldRunImmediately(t *testing.T) {
+	now := time.Date(2026, 11, 29, 22, 0, 0, 0, time.Local)
+	past := formatTaskTime(now.Add(-time.Hour))
+	future := formatTaskTime(now.Add(time.Hour))
+	almost := formatTaskTime(now.Add(5 * time.Second))
+	soon := formatTaskTime(now.Add(30 * time.Second))
+	existingPast := repository.SiteTaskConfig{ID: 1, FirstRunAt: past}
+
+	cases := []struct {
+		name      string
+		enabled   bool
+		runNow    bool
+		firstRun  string
+		existing  repository.SiteTaskConfig
+		wantValue bool
+	}{
+		{"此刻开关直接立即执行", true, true, "", repository.SiteTaskConfig{}, true},
+		{"将来的时间按计划执行", true, false, future, repository.SiteTaskConfig{}, false},
+		{"新建计划但开始时间在过去", true, false, past, repository.SiteTaskConfig{}, true},
+		{"开始时间落在 10 秒内", true, false, almost, repository.SiteTaskConfig{}, true},
+		{"开始时间在 10 秒之外", true, false, soon, repository.SiteTaskConfig{}, false},
+		{"未改动旧基准时间不重复执行", true, false, past, existingPast, false},
+		{"未启用时不执行", false, true, "", repository.SiteTaskConfig{}, false},
+	}
+	for _, tc := range cases {
+		if got := shouldRunImmediately(tc.enabled, tc.runNow, tc.firstRun, tc.existing, now); got != tc.wantValue {
+			t.Errorf("%s: 期望=%v 实际=%v", tc.name, tc.wantValue, got)
+		}
+	}
+}
+
+// TestDeleteTaskPlan 校验删除单条计划：删掉后查不到，重复删除报错。
+func TestDeleteTaskPlan(t *testing.T) {
+	service, repo := newPlanTestService(t)
+	if err := repo.Save(repository.SiteTaskConfig{
+		SiteCode:      "xingyunge",
+		TaskID:        "5",
+		TaskName:      "发种发种",
+		Enabled:       true,
+		FirstRunAt:    formatTaskTime(time.Now().Add(time.Hour)),
+		IntervalValue: 1,
+		IntervalUnit:  intervalUnitDay,
+		NextRunAt:     formatTaskTime(time.Now().Add(time.Hour)),
+	}); err != nil {
+		t.Fatalf("准备计划失败: %v", err)
+	}
+
+	if err := service.DeleteTaskPlan("xingyunge", "5"); err != nil {
+		t.Fatalf("删除计划失败: %v", err)
+	}
+	after, err := repo.Get("xingyunge", "5")
+	if err != nil {
+		t.Fatalf("删除后查询失败: %v", err)
+	}
+	if after.ID != 0 {
+		t.Fatalf("计划应已删除，实际 ID=%d", after.ID)
+	}
+	// 再删一次：应提示「还没有设置执行计划」，而不是静默成功。
+	if err := service.DeleteTaskPlan("xingyunge", "5"); err == nil {
+		t.Fatal("重复删除应返回错误")
+	}
+}

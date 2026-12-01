@@ -503,11 +503,15 @@ func registerRoutes(
 		// 自动领取任务：GET 读计划与任务快照，POST /config 保存计划，POST /run 立即执行（异步）。
 		sitesAPI.GET("/tasks", siteTaskHandler.List)
 		sitesAPI.POST("/tasks/run", siteTaskHandler.Run)
-		// 任务级计划：GET 列表，POST /items/config 保存，POST /items/run 立即执行单任务，GET /logs 查日志。
+		// 任务级计划：GET 列表，POST /items/config 保存，DELETE /items/config 删除，
+		// POST /items/run 立即执行单任务，GET /logs 查日志。
 		sitesAPI.GET("/tasks/items", siteTaskHandler.ListPlans)
 		sitesAPI.POST("/tasks/items/config", siteTaskHandler.SavePlan)
+		sitesAPI.DELETE("/tasks/items/config", siteTaskHandler.DeletePlan)
 		sitesAPI.POST("/tasks/items/run", siteTaskHandler.RunPlan)
 		sitesAPI.GET("/tasks/logs", siteTaskHandler.Logs)
+		// 清空执行日志：POST /tasks/logs/clear（body 带筛选条件，全空则清空整表）。
+		sitesAPI.POST("/tasks/logs/clear", siteTaskHandler.ClearLogs)
 	}
 
 	configAPI := engine.Group("/api/config")

@@ -83,9 +83,23 @@ type claimBackoffError struct {
 
 func (e claimBackoffError) Error() string { return e.reason }
 
+// claimBusyError 表示「站点已有进行中的任务」。
+//
+// NexusPHP 任务中心同一时刻只允许一个进行中的任务，所以站点级批量领取时：
+// 第 1 个领到之后，后面每一条都会返回这个拒绝。这不是失败，继续请求也没意义，
+// 上层应当立刻结束本轮剩余领取（否则白打十几次请求，还容易被站点风控）。
+type claimBusyError struct {
+	reason string
+}
+
+func (e claimBusyError) Error() string { return e.reason }
+
 // judgeAjaxClaimResponse 解析「领取接口返回 JSON」的站点响应。
 //
 // 约定（星陨阁 ajax.php）：{"ret":0} 成功；{"ret":-1,"msg":"..."} 失败，msg 是原因。
+// 梓喵这类新版站点则把 msg 固定成 "ERROR"，真正原因放在 data 里
+// （例如 {"ret":-1,"msg":"ERROR","data":"在任务周期内你已经领取过这个任务了，请在…后再来"}），
+// 所以 msg 无信息量时用 data 顶上。
 // 非 JSON 响应直接返回 nil，交给通用判定继续走 HTML 关键字检查。
 func judgeAjaxClaimResponse(body []byte) error {
 	trimmed := bytes.TrimSpace(body)
@@ -93,26 +107,51 @@ func judgeAjaxClaimResponse(body []byte) error {
 		return nil
 	}
 	var payload struct {
-		Ret *int   `json:"ret"`
-		Msg string `json:"msg"`
+		Ret  *int            `json:"ret"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.Unmarshal(trimmed, &payload); err != nil || payload.Ret == nil {
 		// 不是「ret/msg」形状的 JSON（例如站点接口返回别的结构）就别乱判。
 		return nil
 	}
 	message := normalizeText(stripHTMLTags(payload.Msg))
+	// msg 是占位词（ERROR / error / 空）时，用 data 里的具体原因。
+	if detail := jsonMessageText(payload.Data); detail != "" && (message == "" || strings.EqualFold(message, "error")) {
+		message = detail
+	}
 	if *payload.Ret == 0 {
 		return nil
 	}
 	if message == "" {
 		message = fmt.Sprintf("站点返回 ret=%d", *payload.Ret)
 	}
-	// 「有其他进行中的任务」「已经认领过」不是本次请求出错，而是站点状态限制：
+	// 「有其他进行中的任务」不是本次请求出错，而是站点状态限制：任务中心同一时刻只允许
+	// 一个进行中的任务，遇到就该结束本轮剩余领取 —— 单独一类，让上层别继续打请求。
+	if strings.Contains(message, "进行中") {
+		return claimBusyError{reason: message}
+	}
+	// 「已经认领过 / 目标用户不符」是站点侧就领不了（重复领取、等级不够），
 	// 记成跳过，别把整站结果标成失败（否则每轮都会刷一条红色失败）。
-	for _, keyword := range []string{"进行中", "已认领", "已领取", "已完成", "已结束"} {
+	// 「认领人数已达上限」同属站点名额限制（不是请求出错），也记跳过。
+	for _, keyword := range []string{"已认领", "已领取", "领取过", "已完成", "已结束", "目标用户", "已达上限", "名额已满"} {
 		if strings.Contains(message, keyword) {
 			return claimSkippedError{reason: message}
 		}
 	}
 	return fmt.Errorf("站点提示：%s", truncateRunes(message, 80))
+}
+
+// jsonMessageText 把接口返回的 data 字段摊平成一句可读文本（取不到返回空串）。
+// 站点给 data 的形态不一：字符串（最常见）、数组/对象（原样转文本）、null。
+func jsonMessageText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || string(trimmed) == "null" {
+		return ""
+	}
+	var text string
+	if err := json.Unmarshal(trimmed, &text); err == nil {
+		return normalizeText(stripHTMLTags(text))
+	}
+	return normalizeText(stripHTMLTags(string(trimmed)))
 }

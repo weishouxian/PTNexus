@@ -79,16 +79,21 @@ type claimProtocol struct {
 	action string
 	// idField 是任务 id 在 params 里的字段名（task center 插件固定 exam_id）。
 	idField string
+	// csrfToken 是任务页里的 CSRF token（新版 NexusPHP 的 ajax.php 会校验，见 extractCSRFToken）。
+	csrfToken string
 }
 
 var (
 	protocolClaimActionRe = regexp.MustCompile(`action\s*:\s*["']claimTask["']`)
 	protocolParamIDRe     = regexp.MustCompile(`params\s*:\s*\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*:\s*id`)
 	protocolEndpointRe    = regexp.MustCompile(`(?:\$|jQuery)\.post\(\s*["']([^"']+\.php)["']`)
+	// csrfAssignRe 是脚本里的 token 赋值（`params.csrf_token = 'xxx'` / `csrf_token: 'xxx'`），
+	// 要求值≥8 位并带引号 —— 页面 URL 里那种 `csrf_token=xxx&csrf_token=yyy` 不会被误取。
+	csrfAssignRe = regexp.MustCompile(`csrf_token["']?\s*[=:]\s*["']([A-Za-z0-9_\-]{8,})["']`)
 )
 
 // detectClaimProtocol 从任务页脚本里识别按钮型领取接口（识别不到返回 nil）。
-func detectClaimProtocol(page, pageURL string) *claimProtocol {
+func detectClaimProtocol(page, pageURL, csrfToken string) *claimProtocol {
 	if !protocolClaimActionRe.MatchString(page) {
 		return nil
 	}
@@ -105,7 +110,42 @@ func detectClaimProtocol(page, pageURL string) *claimProtocol {
 	if endpoint == "" {
 		return nil
 	}
-	return &claimProtocol{endpoint: endpoint, action: "claimTask", idField: paramMatch[1]}
+	return &claimProtocol{endpoint: endpoint, action: "claimTask", idField: paramMatch[1], csrfToken: csrfToken}
+}
+
+// extractCSRFToken 从任务页里取 CSRF token（取不到返回空串）。
+//
+// 为什么需要：新版 NexusPHP 给 ajax.php 加了 CSRF 校验，POST 不带 csrf_token 会被
+// 安全层直接拦下（HTTP 403「出于安全原因，本次请求已被拦截」，梓喵即如此）。
+// 页面上同一份 token 有三种写法，按可靠性依次取：
+// <meta name="csrf-token" content="…"> → <input name="csrf_token" value="…"> → 脚本赋值。
+func extractCSRFToken(root *xhtml.Node, page string) string {
+	var metaToken, inputToken string
+	walkHTML(root, func(node *xhtml.Node) {
+		if node.Type != xhtml.ElementNode {
+			return
+		}
+		switch node.Data {
+		case "meta":
+			if metaToken == "" && strings.EqualFold(strings.TrimSpace(attrValue(node, "name")), "csrf-token") {
+				metaToken = strings.TrimSpace(attrValue(node, "content"))
+			}
+		case "input":
+			if inputToken == "" && strings.EqualFold(strings.TrimSpace(attrValue(node, "name")), "csrf_token") {
+				inputToken = strings.TrimSpace(attrValue(node, "value"))
+			}
+		}
+	})
+	if metaToken != "" {
+		return metaToken
+	}
+	if inputToken != "" {
+		return inputToken
+	}
+	if matched := csrfAssignRe.FindStringSubmatch(page); len(matched) == 2 {
+		return matched[1]
+	}
+	return ""
 }
 
 // buildPlan 用识别到的协议为某个任务拼出领取请求（协议或 id 缺失时返回 nil）。
@@ -117,6 +157,11 @@ func (p *claimProtocol) buildPlan(id string) *claimPlan {
 	form.Set("action", p.action)
 	// url.Values.Encode 会把方括号转义成 params%5Bexam_id%5D，与浏览器/jQuery 提交一致。
 	form.Set("params["+p.idField+"]", id)
+	// 新版 NexusPHP（梓喵等）的 ajax.php 会校验 CSRF：不带 token 直接 403 拦在安全层，
+	// 页面脚本里就是把 csrf_token 和 action 一起提交的。
+	if p.csrfToken != "" {
+		form.Set("csrf_token", p.csrfToken)
+	}
 	return &claimPlan{
 		method: "POST",
 		url:    p.endpoint,
@@ -144,7 +189,7 @@ var (
 		"领取奖励", "领取任务", "可领取奖励", "已完成可领取",
 	}
 	runningKeywords = []string{
-		"进行中", "未完成", "待完成", "任务进行", "进行中任务",
+		"进行中", "正在进行", "未完成", "待完成", "任务进行", "进行中任务",
 	}
 )
 
@@ -172,8 +217,11 @@ func parseTaskPage(page, pageURL string) ([]Task, error) {
 	if err != nil {
 		return nil, fmt.Errorf("任务页解析失败: %w", err)
 	}
+	// 新版 NexusPHP 的 ajax 接口会校验 CSRF，先把任务页里的 token 取出来，
+	// 之后每种领取方式（脚本协议 / 表单）都带上它，缺了会被站点安全层 403 挡掉。
+	csrfToken := extractCSRFToken(root, page)
 	// 按钮型领取的站点会在页面脚本里写清接口，先认出来，后面每个任务直接带上请求。
-	protocol := detectClaimProtocol(page, pageURL)
+	protocol := detectClaimProtocol(page, pageURL, csrfToken)
 
 	var containers []*xhtml.Node
 	walkHTML(root, func(node *xhtml.Node) {
@@ -194,7 +242,7 @@ func parseTaskPage(page, pageURL string) ([]Task, error) {
 	tasks := make([]Task, 0, 8)
 	seen := make(map[string]struct{}, 8)
 	for _, node := range containers {
-		task, ok := analyzeTaskNode(node, pageURL, protocol)
+		task, ok := analyzeTaskNode(node, pageURL, protocol, csrfToken)
 		if !ok {
 			continue
 		}
@@ -215,7 +263,7 @@ func parseTaskPage(page, pageURL string) ([]Task, error) {
 // 参数/返回：node 为候选容器，pageURL 为页面地址；返回任务与是否命中。
 // 失败场景：无（不命中返回 false）。
 // 副作用：无。
-func analyzeTaskNode(node *xhtml.Node, pageURL string, protocol *claimProtocol) (Task, bool) {
+func analyzeTaskNode(node *xhtml.Node, pageURL string, protocol *claimProtocol, csrfToken string) (Task, bool) {
 	// 表头行（全是 th、或文案本身就是列名）直接跳过。
 	if node.Data == "tr" {
 		allHeader := true
@@ -263,7 +311,7 @@ func analyzeTaskNode(node *xhtml.Node, pageURL string, protocol *claimProtocol) 
 	if node.Data != "tr" && containsDescendantRow(node) {
 		return Task{}, false
 	}
-	plan := buildClaimPlan(forms, links, pageURL)
+	plan := buildClaimPlan(forms, links, pageURL, csrfToken)
 	button := pickClaimButton(buttons)
 
 	taskID := ""
@@ -274,6 +322,11 @@ func analyzeTaskNode(node *xhtml.Node, pageURL string, protocol *claimProtocol) 
 	if taskID == "" && button != nil {
 		// 按钮型领取（无 form、无链接）的任务标识只存在于 data-id 上。
 		taskID = button.id
+	}
+	if taskID == "" {
+		// 已领取/进行中的任务，领取按钮变成了「正在进行」「放弃任务」，pickClaimButton 认不出来，
+		// 但 data-id 还在 —— 带上它才能让任务级计划按 id 对上号。
+		taskID = firstDataID(node)
 	}
 	if taskID == "" {
 		for _, link := range links {
@@ -303,14 +356,21 @@ func analyzeTaskNode(node *xhtml.Node, pageURL string, protocol *claimProtocol) 
 	if name == "" {
 		return Task{}, false
 	}
-	// 没有领取动作的行如果名字本身就是一段说明（以「名称：」开头），一定不是任务。
-	if plan == nil && button == nil && looksLikeTaskDescriptionName(name) {
+	// 没有领取动作的行如果名字/整行文本本身就是一段说明（以「名称：」开头），一定不是任务。
+	// 典型是站点在有进行中任务时，页面顶部渲染的那块「名称：… 时间：… 指标1：…」进度框：
+	// 它是当前任务的镜像，混进列表就会多出一条同名、无 id 的「未识别」任务。
+	if plan == nil && button == nil && (looksLikeTaskDescriptionName(name) || looksLikeTaskDescriptionName(rowText)) {
 		return Task{}, false
 	}
 
 	status, statusText := detectButtonStatus(button)
 	if status == "" {
 		status, statusText = detectStatus(rowText)
+	}
+	if status == "" {
+		// 已认领/进行中的任务，按钮文案（「正在进行」「已领取」）在 value 属性上，
+		// textOf 取不到，只能从控件再捞一次。
+		status, statusText = detectControlsStatus(buttons)
 	}
 	if plan != nil && status == "" {
 		status = "claimable"
@@ -354,6 +414,18 @@ func analyzeTaskNode(node *xhtml.Node, pageURL string, protocol *claimProtocol) 
 		task.ButtonID = button.id
 	}
 	return task, true
+}
+
+// firstDataID 取行内任意元素上的 data-id（任务中心插件用它标识任务）。
+func firstDataID(node *xhtml.Node) string {
+	id := ""
+	walkHTML(node, func(child *xhtml.Node) {
+		if id != "" || child.Type != xhtml.ElementNode {
+			return
+		}
+		id = strings.TrimSpace(attrValue(child, "data-id"))
+	})
+	return id
 }
 
 // containsDescendantRow 判断容器里是否套着表格行（即它是一张表的壳，而不是一条任务）。
@@ -451,11 +523,30 @@ func detectButtonStatus(button *buttonControl) (string, string) {
 	return "", ""
 }
 
+// detectControlsStatus 用行内按钮文案兜底判状态（见 analyzeTaskNode 里的调用说明）。
+func detectControlsStatus(buttons []buttonControl) (string, string) {
+	for _, want := range []struct {
+		status   string
+		keywords []string
+	}{
+		{"claimed", claimedKeywords},
+		{"running", runningKeywords},
+	} {
+		for _, button := range buttons {
+			if hit := firstKeyword(button.text, want.keywords); hit != "" {
+				return want.status, button.text
+			}
+		}
+	}
+	return "", ""
+}
+
 // buildClaimPlan 从行内的表单/链接里挑出一个「领取」动作。
-// 参数/返回：forms/links 为行内控件，pageURL 用于补全相对地址；返回动作或 nil。
+// 参数/返回：forms/links 为行内控件，pageURL 用于补全相对地址，
+// csrfToken 为任务页的 CSRF token（表单自身没带时补上）；返回动作或 nil。
 // 失败场景：无。
 // 副作用：无。
-func buildClaimPlan(forms []formControl, links []linkControl, pageURL string) *claimPlan {
+func buildClaimPlan(forms []formControl, links []linkControl, pageURL, csrfToken string) *claimPlan {
 	base, _ := url.Parse(pageURL)
 
 	for _, form := range forms {
@@ -471,6 +562,10 @@ func buildClaimPlan(forms []formControl, links []linkControl, pageURL string) *c
 				continue
 			}
 			values.Add(field.name, field.value)
+		}
+		// 表单自己没带 token 时用页面级的补上（有些皮肤把 token 放在 <head> 的 meta 里）。
+		if csrfToken != "" && values.Get("csrf_token") == "" {
+			values.Set("csrf_token", csrfToken)
 		}
 		if form.button != nil {
 			if strings.TrimSpace(form.button.name) != "" {
