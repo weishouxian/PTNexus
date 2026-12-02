@@ -127,3 +127,59 @@ func TestBuildUploadDescriptionDropsOldScreenshotsKeepsNew(t *testing.T) {
 		t.Error("MediaInfo 被截断误删")
 	}
 }
+
+// audiences 等站点只回文本「该种子已存在！752873」，没有 <a href> 可抓；必须按 ID 兜底拼详情页，
+// 否则上层拿到空 url，自动加下载器会退化成「缺少必要参数 (url, downloaderId)」。
+func TestExtractExistingDetailURL(t *testing.T) {
+	cases := []struct {
+		name    string
+		baseURL string
+		text    string
+		want    string
+	}{
+		{
+			name:    "人人：错误页 h1+p 形态",
+			baseURL: "https://audiences.me",
+			text:    `<h1>上传失败！</h1><p>该种子已存在！752873</p>`,
+			want:    "https://audiences.me/details.php?id=752873",
+		},
+		{
+			name:    "ID 被标签包裹",
+			baseURL: "https://audiences.me/",
+			text:    `<td id='stdmsg'>该种子已存在！<b>123456</b></td>`,
+			want:    "https://audiences.me/details.php?id=123456",
+		},
+		{
+			name:    "英文提示",
+			baseURL: "https://example.org",
+			text:    `<div>Torrent already exists! 98765</div>`,
+			want:    "https://example.org/details.php?id=98765",
+		},
+		{
+			name:    "已存在但无 ID",
+			baseURL: "https://audiences.me",
+			text:    `<h1>上传失败！</h1><p>该种子已存在，请返回检查。</p>`,
+			want:    "",
+		},
+		{
+			name:    "普通校验失败页不误判",
+			baseURL: "https://audiences.me",
+			text:    `<h1>上传失败！</h1><p>非完结剧集需在主标题内标明集数 SxxExx 。</p>`,
+			want:    "",
+		},
+		{
+			name:    "空 baseURL",
+			baseURL: "",
+			text:    `<p>该种子已存在！752873</p>`,
+			want:    "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ExtractExistingDetailURL(tc.baseURL, tc.text); got != tc.want {
+				t.Fatalf("ExtractExistingDetailURL() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

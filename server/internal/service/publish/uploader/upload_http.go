@@ -195,6 +195,14 @@ func TryUploadTorrent(uploadURL, baseURL, cookie, fileField string, torrentFile 
 		detailLines = append(detailLines, fmt.Sprintf("解析详情页: %s", publishURL))
 		return publishURL, isExisting, buildDetail(), nil
 	}
+	if isExisting {
+		// 少数站点（audiences）只回提示文本里的种子 ID，没有任何可抓的链接；
+		// 这里按 ID 拼出详情页，避免上层拿到空 url 后把「已存在」误报成失败。
+		if publishURL := ExtractExistingDetailURL(baseURL, bodyText); publishURL != "" && isValidPublishedDetailURL(publishURL) {
+			detailLines = append(detailLines, fmt.Sprintf("按提示里的种子 ID 拼接详情页: %s", publishURL))
+			return publishURL, true, buildDetail(), nil
+		}
+	}
 
 	if resp.StatusCode >= 200 && resp.StatusCode < 400 {
 		if looksLikeUploadLoginResult(location, respBody) {

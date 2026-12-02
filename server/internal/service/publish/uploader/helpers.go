@@ -16,6 +16,9 @@ var (
 	rePublishURLRelative = regexp.MustCompile(`(?is)/(?:details\.php\?id=\d+|offers\.php\?id=\d+|torrent/[0-9a-fA-F\-]{36})`)
 	// pterclub 等站点在“该种子已存在”页面会在表格中给出详情页链接，页面可能包含多个 details 链接，优先取该表格内的。
 	rePublishURLExistingTable = regexp.MustCompile(`(?is)<table[^>]*class=["'][^"']*torrent-exists-tbl[^"']*["'][^>]*>.*?<a[^>]*href=["']([^"']*(?:details\.php\?[^"']*id=\d+|offers\.php\?[^"']*id=\d+|torrent/[0-9a-fA-F\-]{36})[^"']*)["']`)
+	// audiences（人人）等站点只把种子 ID 写在提示文本里（「上传失败！该种子已存在！752873」），页面没有任何 <a href>，
+	// 需要按 ID 兜底拼详情页，否则上层拿不到 url，自动加下载器会退化成「缺少必要参数」。
+	reExistingTorrentID = regexp.MustCompile(`(?i)(?:该?种子已存在|已经上传|already\s*exists)[^0-9]{0,32}(\d{1,9})`)
 )
 
 // yemapt 声明转换相关正则：将 BBCode 声明（[quote][b][color][size]...[/quote]）转为 Markdown 块引用+加粗。
@@ -271,6 +274,28 @@ func ExtractPublishURLFromText(baseURL, text string) string {
 		return strings.TrimRight(baseURL, "/") + match
 	}
 	return ""
+}
+
+// ExtractExistingDetailURL 从「已存在」提示里按种子 ID 兜底拼出详情页地址。
+// 参数/返回：baseURL 为站点根地址；text 为上传响应正文；命中提示里的种子 ID 时返回绝对详情页地址，否则返回空串。
+// 背景：audiences（人人）等站点只在提示文本里给出种子 ID（「上传失败！该种子已存在！752873」），
+// 页面没有 <a href> 链接，ExtractPublishURLFromText 抓不到，上层就拿不到 url，自动加下载器会退化成「缺少必要参数」。
+// 失败场景：正文没有「已存在」类提示、或提示后没有数字 ID 时返回空串，由调用方维持「按已存在处理」。
+// 副作用：无。
+func ExtractExistingDetailURL(baseURL, text string) string {
+	root := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if root == "" || strings.TrimSpace(text) == "" {
+		return ""
+	}
+	match := reExistingTorrentID.FindStringSubmatch(stripHTMLTags(text))
+	if len(match) < 2 {
+		return ""
+	}
+	id := strings.TrimSpace(match[1])
+	if id == "" {
+		return ""
+	}
+	return root + "/details.php?id=" + id
 }
 
 // NormalizePublishURL 标准化发布 URL 到绝对链接。

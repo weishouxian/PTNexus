@@ -425,6 +425,14 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 	} else if autoAdd {
 		if isExistingTorrent && !autoAddExistingToDownloader {
 			autoAddResult = map[string]any{"success": false, "message": "检测到目标站点种子已存在，按设置跳过自动添加"}
+		} else if isExistingTorrent && strings.TrimSpace(publishURL) == "" && strings.TrimSpace(directDownloadURL) == "" {
+			// 已存在但站点没给详情链接时没有 url 可用，调用 AddToDownloader 只会得到「缺少必要参数」，
+			// 把一次正常的「已存在」标成失败；这里直接跳过，结果仍按成功上报（与候选模式同一口径）。
+			autoAddResult = map[string]any{
+				"success": true,
+				"skipped": true,
+				"message": "种子已存在，但站点未返回详情链接，已跳过自动添加下载器",
+			}
 		} else if resolvedDownloaderID == "" && !useDefaultDownloader {
 			autoAddResult = map[string]any{"success": false, "message": "自动添加已跳过：缺少 downloaderId"}
 		} else if deps.AddToDownloader == nil {
