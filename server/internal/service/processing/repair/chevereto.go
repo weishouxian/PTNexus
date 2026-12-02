@@ -330,6 +330,8 @@ func TransferRemoteImageToChevereto(imageURL string, cfg CheveretoUploadConfig, 
 	logx.Infof(lskyUploadLogModule, "开始海报转存到末日图床 source=%s candidates=%d", CompactLogText(trimmed, 160), len(candidates))
 
 	errMsgs := make([]string, 0, len(candidates)*posterTransferDownloadRetry)
+	// 与 Pixhost 分支一致：把「原图下载失败」这类根因放在错误文案最前，前端直接展示在海报链接下方。
+	var downloadFailure, uploadFailure error
 
 	for _, candidate := range candidates {
 		candidate = strings.TrimSpace(candidate)
@@ -339,6 +341,7 @@ func TransferRemoteImageToChevereto(imageURL string, cfg CheveretoUploadConfig, 
 		for attempt := 1; attempt <= posterTransferDownloadRetry; attempt++ {
 			data, contentType, downloadErr := downloadPosterImage(candidate)
 			if downloadErr != nil {
+				downloadFailure = downloadErr
 				errMsgs = append(errMsgs, fmt.Sprintf("下载失败 candidate=%s attempt=%d err=%v", CompactLogText(candidate, 120), attempt, downloadErr))
 				logx.Warnf(lskyUploadLogModule, "下载海报失败 candidate=%s attempt=%d/%d err=%v", CompactLogText(candidate, 160), attempt, posterTransferDownloadRetry, downloadErr)
 				if attempt < posterTransferDownloadRetry {
@@ -363,6 +366,7 @@ func TransferRemoteImageToChevereto(imageURL string, cfg CheveretoUploadConfig, 
 			directURL, uploadErr := UploadImageToChevereto(tmpPath, cfg, accessToken)
 			_ = os.Remove(tmpPath)
 			if uploadErr != nil {
+				uploadFailure = uploadErr
 				errMsgs = append(errMsgs, fmt.Sprintf("上传失败 candidate=%s attempt=%d err=%v", CompactLogText(candidate, 120), attempt, uploadErr))
 				logx.Warnf(lskyUploadLogModule, "上传海报到末日图床失败 candidate=%s attempt=%d/%d err=%v", CompactLogText(candidate, 160), attempt, posterTransferDownloadRetry, uploadErr)
 				if attempt < posterTransferDownloadRetry {
@@ -376,10 +380,16 @@ func TransferRemoteImageToChevereto(imageURL string, cfg CheveretoUploadConfig, 
 		}
 	}
 
-	if len(errMsgs) == 0 {
-		return "", fmt.Errorf("poster transfer to lsky failed without details")
+	switch {
+	case downloadFailure != nil && uploadFailure == nil:
+		return "", fmt.Errorf("原图下载失败：%v", downloadFailure)
+	case uploadFailure != nil:
+		return "", fmt.Errorf("上传图床失败：%v", uploadFailure)
 	}
-	return "", fmt.Errorf(strings.Join(errMsgs, " | "))
+	if len(errMsgs) == 0 {
+		return "", fmt.Errorf("海报转存失败：未知原因")
+	}
+	return "", fmt.Errorf("%s", strings.Join(errMsgs, " | "))
 }
 
 // ScreenshotUploadContext 封装截图上传所需的上下文。

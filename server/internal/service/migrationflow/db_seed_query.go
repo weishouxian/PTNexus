@@ -51,6 +51,8 @@ func (s *MigrateService) GetDBSeedInfo(torrentID, siteName, taskID string) (map[
 				)
 			},
 			ReverseMappings: s.reverseMappings(),
+			// 命中缓存后按字段完整性补齐（海报/正文、媒体信息、截图），补齐后入口会重新读取。
+			RefreshCachedSeed: s.refreshCachedSeedIfIncomplete,
 		},
 	)
 

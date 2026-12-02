@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"html"
+	"io"
 	"net/http"
 	neturl "net/url"
 	"regexp"
@@ -37,6 +38,11 @@ var (
 	reMultiNewLine = regexp.MustCompile(`\n{3,}`)
 	reDoubanID     = regexp.MustCompile(`/subject/(\d+)`)
 	reIMDbID       = regexp.MustCompile(`(tt\d+)`)
+
+	// 豆瓣搜索兜底用：年份 token 与季集 token。
+	reSearchYearToken   = regexp.MustCompile(`^(?:19|20)\d{2}$`)
+	reSearchSeasonToken = regexp.MustCompile(`(?i)^(?:S\d{1,2}(?:E\d{1,3})?|E\d{1,3}|Season\d{1,2}|Complete|SP\d{1,3}|第.{1,3}季)$`)
+	reSearchNameCleaner = regexp.MustCompile(`[^\p{L}\p{N}]+`)
 )
 
 // FetchMovieInfo 按 mediaType 获取海报或简介，并尽量补全 IMDb/豆瓣/TMDb 链接。
@@ -44,72 +50,121 @@ var (
 // 失败场景：所有来源都无法返回有效数据时返回错误文案。
 // 副作用：会访问 PTGen、豆瓣、TMDb 等外部网络接口。
 func FetchMovieInfo(mediaType, contentName, subtitle string, sourceInfo map[string]any, tokens map[string]string, ptgenNodes []PTGenNodeSetting) (MovieInfoResult, string) {
+	result := resolveMovieInfo(contentName, subtitle, sourceInfo, tokens, ptgenNodes)
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "poster":
+		if strings.TrimSpace(result.Poster) == "" {
+			logFetchMovieInfoResult("poster", "none", result, "未能获取有效海报")
+			return result, "未能获取有效海报，请检查豆瓣/IMDb/TMDb链接或网络连通性。"
+		}
+		return result, ""
+	case "intro":
+		if strings.TrimSpace(result.Intro) == "" {
+			logFetchMovieInfoResult("intro", "none", result, "未能获取有效简介")
+			return result, "未能获取有效简介，请检查豆瓣/IMDb/TMDb链接或网络连通性。"
+		}
+		return result, ""
+	default:
+		return result, ""
+	}
+}
+
+// FetchMovieInfoBundle 一次调用同时取回海报与简介（含外链补全），供抓取流程使用。
+// 参数/返回：contentName 为种子标题，subtitle 为副标题（无外链时用于按名称搜索），sourceInfo 为源站外链，tokens/ptgenNodes 为 PTGen 节点配置；返回同时包含 Poster/Intro 与三个外链的结果。
+// 失败场景：海报与简介都取不到时返回提示文案；只缺其中一项时仍返回成功，由调用方决定是否保留源站内容。
+// 副作用：会访问 PTGen、豆瓣、TMDb、IMDb 等外部网络接口。
+//
+// 与分别调用 poster/intro 的差别：PTGen 只请求一次，海报与正文同源，外链口径一致。
+// 抓取流程统一走本函数，避免两次独立请求返回不同外链、后到的覆盖先到的。
+func FetchMovieInfoBundle(contentName, subtitle string, sourceInfo map[string]any, tokens map[string]string, ptgenNodes []PTGenNodeSetting) (MovieInfoResult, string) {
+	result := resolveMovieInfo(contentName, subtitle, sourceInfo, tokens, ptgenNodes)
+	if strings.TrimSpace(result.Poster) == "" && strings.TrimSpace(result.Intro) == "" {
+		return result, "未能获取有效海报与简介，请检查豆瓣/IMDb/TMDb链接或网络连通性。"
+	}
+	return result, ""
+}
+
+// resolveMovieInfo 执行「PTGen → 豆瓣页 → TMDb → IMDb」全链路，同时填充海报与简介。
+// 参数/返回：见 FetchMovieInfoBundle；返回结果中 Poster/Intro 可能只命中其一。
+// 失败场景：不返回错误，由调用方按字段判空。
+// 副作用：会发起外部网络请求。
+//
+// 外链口径：不再请求 imdb2douban 桥接（*.sqing33.dpdns.org / *.1395251710.workers.dev）。
+// 该桥接在家宽/生产网络长期不可达，每个地址固定 12s 超时，一次点击会白等 24~48s；
+// 现在直接请求 PTGen，PTGen 返回的豆瓣/IMDb/TMDb 链接有值即覆盖源站外链，为空才保留源站值。
+func resolveMovieInfo(contentName, subtitle string, sourceInfo map[string]any, tokens map[string]string, ptgenNodes []PTGenNodeSetting) MovieInfoResult {
 	result := MovieInfoResult{
 		IMDb:   NormalizeExternalLink(toStringAny(sourceInfo["imdb_link"], ""), reIMDbLink),
 		Douban: NormalizeExternalLink(toStringAny(sourceInfo["douban_link"], ""), reDoubanLink),
 		TMDb:   NormalizeExternalLink(toStringAny(sourceInfo["tmdb_link"], ""), reTMDbLink),
 	}
 	tmdbBackfillAttempted := false
+	doubanFallbackTried := false
 
-	if result.Douban == "" && result.IMDb != "" {
-		if douban, imdb := queryByIMDb(result.IMDb); douban != "" || imdb != "" {
-			if result.Douban == "" {
-				result.Douban = douban
-			}
-			if result.IMDb == "" {
-				result.IMDb = imdb
-			}
+	// 豆瓣链接兜底：豆影默认只做「豆瓣 → 其它」单向映射，必须显式带 douban=1 才启用「IMDb → 豆瓣」反查
+	// （节点 URL 已带上该参数）。反查仍拿不到时，再用「片名 + 年份 + 影视类型」去豆瓣官方搜索取唯一命中项。
+	// 两条路径都只补空值、不覆盖已有链接。
+	ensureDoubanLink := func() {
+		if doubanFallbackTried || strings.TrimSpace(result.Douban) != "" {
+			return
 		}
-	}
-
-	if result.IMDb == "" && result.Douban != "" {
-		if douban, imdb := queryByDouban(result.Douban); douban != "" || imdb != "" {
-			if result.Douban == "" {
-				result.Douban = douban
-			}
-			if result.IMDb == "" {
-				result.IMDb = imdb
-			}
+		doubanFallbackTried = true
+		// 优先用豆影的 IMDb → 豆瓣反查（站点自有映射，权威、单次 1~2s）；
+		// 未配置 Key / 节点停用 / 无映射时，再走豆瓣官方搜索按片名严格匹配。
+		if link, ok := lookupDoubanByIMDb(result.IMDb, tokens, ptgenNodes); ok {
+			result.Douban = link
+			logx.Infof(movieInfoLogModule, "豆瓣链接按PTGen反查填充 imdb=%s link=%s", CompactLogText(result.IMDb, 120), CompactLogText(link, 160))
+			return
 		}
-	}
-
-	if result.Douban == "" && subtitle != "" {
-		if imdb, douban := searchByName(subtitle); imdb != "" || douban != "" {
-			if result.IMDb == "" {
-				result.IMDb = imdb
-			}
-			if result.Douban == "" {
-				result.Douban = douban
-			}
+		link, ok := findDoubanLinkBySearch(contentName, subtitle, result.TMDb)
+		if !ok {
+			return
 		}
+		result.Douban = link
+		logx.Infof(movieInfoLogModule, "豆瓣链接按严格校验兜底填充 link=%s", CompactLogText(link, 160))
 	}
-	result.TMDb = firstNonEmpty(
-		result.TMDb,
-		backfillTMDbByIMDbIfNeeded(result.TMDb, result.IMDb, &tmdbBackfillAttempted, movieInfoLogModule, "初始外链互补后"),
-	)
 
 	format, formatIMDb, formatDouban, formatTMDb, errMsg := fetchPTGenFormat(result, tokens, ptgenNodes)
 	if errMsg == "" && strings.TrimSpace(format) != "" {
 		poster, intro, imdb, douban, tmdb := parseFormatContent(format, formatIMDb, formatDouban, formatTMDb)
-		result.IMDb = firstNonEmpty(imdb, result.IMDb)
-		result.Douban = firstNonEmpty(douban, result.Douban)
-		result.TMDb = firstNonEmpty(tmdb, result.TMDb)
+		imdb = firstNonEmpty(imdb, result.IMDb)
+		douban = firstNonEmpty(douban, result.Douban)
+		tmdb = firstNonEmpty(tmdb, result.TMDb)
+		if imdb != result.IMDb || douban != result.Douban || tmdb != result.TMDb {
+			logx.Infof(
+				movieInfoLogModule,
+				"外链按PTGen覆盖 before_imdb=%s before_douban=%s before_tmdb=%s after_imdb=%s after_douban=%s after_tmdb=%s",
+				CompactLogText(result.IMDb, 120),
+				CompactLogText(result.Douban, 120),
+				CompactLogText(result.TMDb, 120),
+				CompactLogText(imdb, 120),
+				CompactLogText(douban, 120),
+				CompactLogText(tmdb, 120),
+			)
+		}
+		result.IMDb = imdb
+		result.Douban = douban
+		result.TMDb = tmdb
 		result.TMDb = firstNonEmpty(
 			result.TMDb,
 			backfillTMDbByIMDbIfNeeded(result.TMDb, result.IMDb, &tmdbBackfillAttempted, movieInfoLogModule, "PTGen解析后"),
 		)
-		if mediaType == "poster" && strings.TrimSpace(poster) != "" {
+		if strings.TrimSpace(poster) != "" {
 			result.Poster = poster
-			logFetchMovieInfoResult(mediaType, "ptgen", result, "PTGen格式返回海报")
-			return result, ""
 		}
-		if mediaType == "intro" && strings.TrimSpace(intro) != "" {
+		if strings.TrimSpace(intro) != "" {
 			result.Intro = ensureTMDbLinkLineForPTGenIntro(intro, result.TMDb)
-			logFetchMovieInfoResult(mediaType, "ptgen", result, "PTGen格式返回简介")
-			return result, ""
 		}
-		logx.Infof(movieInfoLogModule, "PTGen命中但未返回目标内容 media_type=%s poster_non_empty=%t intro_non_empty=%t", mediaType, strings.TrimSpace(poster) != "", strings.TrimSpace(intro) != "")
+		if strings.TrimSpace(result.Poster) != "" && strings.TrimSpace(result.Intro) != "" {
+			ensureDoubanLink()
+			logFetchMovieInfoResult("bundle", "ptgen", result, "PTGen格式返回海报与简介")
+			return result
+		}
+		logx.Infof(movieInfoLogModule, "PTGen命中但未返回完整内容 poster_non_empty=%t intro_non_empty=%t", strings.TrimSpace(result.Poster) != "", strings.TrimSpace(result.Intro) != "")
 	}
+
+	// PTGen 已给出链接但内容不全时，仍有机会补到豆瓣链接，进而用豆瓣页面补齐海报/简介。
+	ensureDoubanLink()
 
 	if result.Douban != "" {
 		doubanHTML, err := FetchPageWithTimeout(result.Douban)
@@ -124,24 +179,27 @@ func FetchMovieInfo(mediaType, contentName, subtitle string, sourceInfo map[stri
 				result.TMDb,
 				backfillTMDbByIMDbIfNeeded(result.TMDb, result.IMDb, &tmdbBackfillAttempted, movieInfoLogModule, "豆瓣页面解析后"),
 			)
-			posterURLs := extractPosterURLs(doubanHTML, result.Douban)
-			summary := extractDoubanSummary(doubanHTML)
-			if mediaType == "poster" && len(posterURLs) > 0 {
-				result.Poster = ToBBCodeImages(posterURLs)
-				logFetchMovieInfoResult(mediaType, "douban", result, "豆瓣页面提取海报")
-				return result, ""
-			}
-			if mediaType == "intro" {
-				result.Intro = BuildIntroText(contentName, subtitle, summary, BuildSourceLinks(result.IMDb, result.Douban, result.TMDb))
-				if strings.TrimSpace(result.Intro) != "" {
-					logFetchMovieInfoResult(mediaType, "douban", result, "豆瓣页面提取简介")
-					return result, ""
+			if strings.TrimSpace(result.Poster) == "" {
+				if posterURLs := extractPosterURLs(doubanHTML, result.Douban); len(posterURLs) > 0 {
+					result.Poster = ToBBCodeImages(posterURLs)
+					logFetchMovieInfoResult("poster", "douban", result, "豆瓣页面提取海报")
 				}
+			}
+			// 只有真正解析出剧情概要才组装简介，避免 BuildIntroText 的「暂无可用简介」占位文本
+			// 覆盖掉源站已抓到的正文。
+			if strings.TrimSpace(result.Intro) == "" {
+				if summary := strings.TrimSpace(extractDoubanSummary(doubanHTML)); summary != "" {
+					result.Intro = BuildIntroText(contentName, subtitle, summary, BuildSourceLinks(result.IMDb, result.Douban, result.TMDb))
+					logFetchMovieInfoResult("intro", "douban", result, "豆瓣页面提取简介")
+				}
+			}
+			if strings.TrimSpace(result.Poster) != "" && strings.TrimSpace(result.Intro) != "" {
+				return result
 			}
 		}
 	}
 
-	if needsTMDbFallback(mediaType, result) {
+	if strings.TrimSpace(result.Poster) == "" || strings.TrimSpace(result.Intro) == "" {
 		result.TMDb = firstNonEmpty(
 			result.TMDb,
 			backfillTMDbByIMDbIfNeeded(result.TMDb, result.IMDb, &tmdbBackfillAttempted, movieInfoLogModule, "TMDb内容兜底前"),
@@ -151,69 +209,47 @@ func FetchMovieInfo(mediaType, contentName, subtitle string, sourceInfo map[stri
 			if result.IMDb == "" && tmdbIMDb != "" {
 				result.IMDb = tmdbIMDb
 			}
-			if mediaType == "poster" && tmdbPoster != "" {
+			if strings.TrimSpace(result.Poster) == "" && tmdbPoster != "" {
 				result.Poster = "[img]" + tmdbPoster + "[/img]"
-				logFetchMovieInfoResult(mediaType, "tmdb_fallback", result, "TMDb兜底返回海报")
-				return result, ""
+				logFetchMovieInfoResult("poster", "tmdb_fallback", result, "TMDb兜底返回海报")
 			}
-			if mediaType == "intro" && strings.TrimSpace(tmdbOverview) != "" {
+			if strings.TrimSpace(result.Intro) == "" && strings.TrimSpace(tmdbOverview) != "" {
 				result.Intro = BuildIntroText(contentName, subtitle, tmdbOverview, BuildSourceLinks(result.IMDb, result.Douban, result.TMDb))
-				logFetchMovieInfoResult(mediaType, "tmdb_fallback", result, "TMDb兜底返回简介")
-				return result, ""
+				logFetchMovieInfoResult("intro", "tmdb_fallback", result, "TMDb兜底返回简介")
+			}
+			if strings.TrimSpace(result.Poster) != "" && strings.TrimSpace(result.Intro) != "" {
+				return result
 			}
 		}
 	}
 
 	// 纯 IMDb 兜底：当豆瓣/PTGen/TMDb 均未命中时，直接抓取 IMDb 标题页提取海报与剧情简介。
 	// 用于种子仅有 IMDb 链接（无豆瓣/无 TMDb）且上游桥接不可达的场景。
-	if result.IMDb != "" {
+	if (strings.TrimSpace(result.Poster) == "" || strings.TrimSpace(result.Intro) == "") && result.IMDb != "" {
 		imdbPoster, imdbIntro := fetchIMDbMedia(result.IMDb)
-		if mediaType == "poster" && strings.TrimSpace(result.Poster) == "" && imdbPoster != "" {
+		if strings.TrimSpace(result.Poster) == "" && imdbPoster != "" {
 			result.Poster = "[img]" + imdbPoster + "[/img]"
-			logFetchMovieInfoResult(mediaType, "imdb_page", result, "IMDb页面提取海报")
-			return result, ""
+			logFetchMovieInfoResult("poster", "imdb_page", result, "IMDb页面提取海报")
 		}
-		if mediaType == "intro" && strings.TrimSpace(result.Intro) == "" && strings.TrimSpace(imdbIntro) != "" {
+		if strings.TrimSpace(result.Intro) == "" && strings.TrimSpace(imdbIntro) != "" {
 			result.Intro = BuildIntroText(contentName, subtitle, imdbIntro, BuildSourceLinks(result.IMDb, result.Douban, result.TMDb))
-			logFetchMovieInfoResult(mediaType, "imdb_page", result, "IMDb页面提取简介")
-			return result, ""
+			logFetchMovieInfoResult("intro", "imdb_page", result, "IMDb页面提取简介")
 		}
 	}
 
-	if strings.TrimSpace(errMsg) != "" {
+	if strings.TrimSpace(result.Poster) == "" || strings.TrimSpace(result.Intro) == "" {
 		logx.Warnf(
 			movieInfoLogModule,
-			"获取媒体信息失败 media_type=%s reason=%s imdb=%s douban=%s tmdb=%s",
-			mediaType,
+			"获取媒体信息未完全命中 poster=%t intro=%t imdb=%s douban=%s tmdb=%s ptgen_err=%s",
+			strings.TrimSpace(result.Poster) != "",
+			strings.TrimSpace(result.Intro) != "",
+			CompactLogText(result.IMDb, 120),
+			CompactLogText(result.Douban, 120),
+			CompactLogText(result.TMDb, 120),
 			CompactLogText(errMsg, 180),
-			CompactLogText(result.IMDb, 120),
-			CompactLogText(result.Douban, 120),
-			CompactLogText(result.TMDb, 120),
 		)
-		return result, errMsg
 	}
-	if mediaType == "poster" {
-		logx.Warnf(
-			movieInfoLogModule,
-			"获取媒体信息失败 media_type=%s reason=%s imdb=%s douban=%s tmdb=%s",
-			mediaType,
-			"未能获取有效海报",
-			CompactLogText(result.IMDb, 120),
-			CompactLogText(result.Douban, 120),
-			CompactLogText(result.TMDb, 120),
-		)
-		return result, "未能获取有效海报，请检查豆瓣/IMDb/TMDb链接或网络连通性。"
-	}
-	logx.Warnf(
-		movieInfoLogModule,
-		"获取媒体信息失败 media_type=%s reason=%s imdb=%s douban=%s tmdb=%s",
-		mediaType,
-		"未能获取有效简介",
-		CompactLogText(result.IMDb, 120),
-		CompactLogText(result.Douban, 120),
-		CompactLogText(result.TMDb, 120),
-	)
-	return result, "未能获取有效简介，请检查豆瓣/IMDb/TMDb链接或网络连通性。"
+	return result
 }
 
 func logFetchMovieInfoResult(mediaType, source string, result MovieInfoResult, note string) {
@@ -240,8 +276,20 @@ func logFetchMovieInfoResult(mediaType, source string, result MovieInfoResult, n
 	)
 }
 
+// ptgenResourceLink 决定用哪个外链去请求 PTGen：豆瓣 > IMDb > TMDb。
+// 参数/返回：links 为当前已知外链集合；全空时返回空串。
+// 判定依据：豆影 douban=1 只支持 IMDb → 豆瓣反查，TMDb 入参永远拿不到豆瓣链接，
+// 因此 IMDb 必须优先于 TMDb，否则「删掉豆瓣链接再重新获取」会一直补不回来。
+// 副作用：无。
+func ptgenResourceLink(links MovieInfoResult) string {
+	return firstNonEmpty(links.Douban, links.IMDb, links.TMDb)
+}
+
 func fetchPTGenFormat(links MovieInfoResult, tokens map[string]string, ptgenNodes []PTGenNodeSetting) (string, string, string, string, string) {
-	resource := firstNonEmpty(links.Douban, links.TMDb, links.IMDb)
+	// 资源链接优先级：豆瓣 > IMDb > TMDb。
+	// IMDb 排在 TMDb 之前，是因为豆影的 douban=1 反查只认 IMDb（TMDb 入参永远不给豆瓣链接）；
+	// 用户删掉豆瓣链接后剩下的通常是 IMDb+TMDb，取 IMDb 才能一次请求同时拿回豆瓣与 IMDb。
+	resource := ptgenResourceLink(links)
 	traceID := fmt.Sprintf("ptgen-%d", time.Now().UnixNano())
 	if resource == "" {
 		logx.Debugf(
@@ -442,6 +490,25 @@ func parseFormatContent(formatData, providedIMDb, providedDouban, providedTMDb s
 	return poster, intro, imdb, douban, tmdb
 }
 
+// reTMDbKindID 匹配 TMDb 链接里的类型段与数字 ID，用于覆盖外链时保留原链接的 movie/tv 类型。
+var reTMDbKindID = regexp.MustCompile(`(?i)/(movie|tv)/(\d+)`)
+
+// normalizeTMDbLinkKind 保留原链接的 movie/tv 类型，只替换 ID。
+// 参数/返回：previous 为源站已有链接，next 为 PTGen 返回链接；任一方缺少类型段时原样返回 next。
+// 失败场景：无。
+// 副作用：无。
+//
+// 背景：PTGen 返回的 TMDb 链接可能把剧集标成 movie（或反之），整条覆盖会让发种外链指错类型；
+// 类型以源站/标题判定为准，PTGen 只提供更准确的 ID。
+func normalizeTMDbLinkKind(previous, next string) string {
+	prev := reTMDbKindID.FindStringSubmatch(strings.TrimSpace(previous))
+	nxt := reTMDbKindID.FindStringSubmatch(strings.TrimSpace(next))
+	if len(prev) < 3 || len(nxt) < 3 || strings.EqualFold(prev[1], nxt[1]) {
+		return next
+	}
+	return "https://www.themoviedb.org/" + strings.ToLower(prev[1]) + "/" + nxt[2]
+}
+
 func extractDoubanID(doubanLink string) string {
 	match := reDoubanID.FindStringSubmatch(strings.TrimSpace(doubanLink))
 	if len(match) >= 2 {
@@ -456,87 +523,6 @@ func extractIMDbID(imdbLink string) string {
 		return match[1]
 	}
 	return ""
-}
-
-func queryByIMDb(imdbLink string) (string, string) {
-	imdbID := extractIMDbID(imdbLink)
-	if imdbID == "" {
-		return "", NormalizeExternalLink(imdbLink, reIMDbLink)
-	}
-	return queryIDBridge(fmt.Sprintf("imdbid=%s", neturl.QueryEscape(imdbID)))
-}
-
-func queryByDouban(doubanLink string) (string, string) {
-	doubanID := extractDoubanID(doubanLink)
-	if doubanID == "" {
-		return NormalizeExternalLink(doubanLink, reDoubanLink), ""
-	}
-	return queryIDBridge(fmt.Sprintf("doubanid=%s", neturl.QueryEscape(doubanID)))
-}
-
-func searchByName(name string) (string, string) {
-	trimmed := strings.TrimSpace(name)
-	if trimmed == "" {
-		return "", ""
-	}
-	query := fmt.Sprintf("name=%s", neturl.QueryEscape(trimmed))
-	douban, imdb := queryIDBridge(query)
-	return imdb, douban
-}
-
-func queryIDBridge(query string) (string, string) {
-	if strings.TrimSpace(query) == "" {
-		return "", ""
-	}
-	baseURLs := []string{
-		"https://pt-nexus-imdb2douban.sqing33.dpdns.org/?" + query,
-		"https://pt-nexus-imdb2douban.1395251710.workers.dev/?" + query,
-	}
-	for _, target := range baseURLs {
-		body, err := FetchPageWithTimeout(target)
-		if err != nil || strings.TrimSpace(body) == "" {
-			continue
-		}
-		parsed := map[string]any{}
-		if err := json.Unmarshal([]byte(body), &parsed); err != nil {
-			continue
-		}
-		list := []any{}
-		if rawData, exists := parsed["data"]; exists {
-			if arr, ok := rawData.([]any); ok {
-				list = arr
-			}
-		}
-		if len(list) == 0 {
-			continue
-		}
-		first, _ := list[0].(map[string]any)
-		if first == nil {
-			continue
-		}
-		imdbID := strings.TrimSpace(toStringAny(first["imdbid"], ""))
-		doubanID := strings.TrimSpace(toStringAny(first["doubanid"], ""))
-		imdb := ""
-		douban := ""
-		if imdbID != "" {
-			imdb = "https://www.imdb.com/title/" + imdbID + "/"
-		}
-		if doubanID != "" {
-			douban = "https://movie.douban.com/subject/" + doubanID + "/"
-		}
-		return NormalizeExternalLink(douban, reDoubanLink), NormalizeExternalLink(imdb, reIMDbLink)
-	}
-	return "", ""
-}
-
-func needsTMDbFallback(mediaType string, result MovieInfoResult) bool {
-	if mediaType == "poster" {
-		return strings.TrimSpace(result.Poster) == ""
-	}
-	if mediaType == "intro" {
-		return strings.TrimSpace(result.Intro) == ""
-	}
-	return false
 }
 
 func backfillTMDbByIMDbIfNeeded(currentTMDb, imdb string, attempted *bool, logModule, stage string) string {
@@ -970,4 +956,320 @@ func firstNonEmpty(values ...string) string {
 		}
 	}
 	return ""
+}
+
+// doubanSuggestItem 描述豆瓣官方搜索建议接口返回的单条候选。
+// 注意：接口的 Type 字段实测恒为 "movie"（剧集也返回 movie），不能用来判定影视类型；
+// 剧集只能靠 Episode（集数）或标题里的「… 第N季」来识别。
+type doubanSuggestItem struct {
+	Title    string `json:"title"`
+	SubTitle string `json:"sub_title"`
+	Year     string `json:"year"`
+	Type     string `json:"type"`
+	Episode  string `json:"episode"`
+	ID       string `json:"id"`
+}
+
+// searchStopTokens 是片名切片时的截断词：命中即视为「片名到此结束」。
+// 覆盖分辨率/来源/编码/音轨/HDR/压制标记与常见语言标记，避免把 1080p、WEB-DL 之类带进搜索词。
+var searchStopTokens = map[string]struct{}{
+	// 分辨率
+	"2160p": {}, "1080p": {}, "1080i": {}, "720p": {}, "480p": {}, "4k": {}, "8k": {}, "2k": {}, "uhd": {},
+	// 来源/媒介
+	"bluray": {}, "blu-ray": {}, "bdrip": {}, "brrip": {}, "bdmv": {}, "webrip": {}, "web-dl": {}, "webdl": {},
+	"web": {}, "hdtv": {}, "hdrip": {}, "dvd": {}, "dvdrip": {}, "remux": {}, "encode": {}, "iso": {},
+	// 视频编码
+	"x264": {}, "x265": {}, "h264": {}, "h265": {}, "hevc": {}, "avc": {}, "av1": {}, "vc-1": {},
+	"vc1": {}, "mpeg2": {}, "mpeg4": {}, "10bit": {}, "8bit": {}, "hi10p": {},
+	// 音频
+	"aac": {}, "ac3": {}, "eac3": {}, "e-ac-3": {}, "dd": {}, "ddp": {}, "dd+": {}, "dts": {},
+	"dts-hd": {}, "dtshd": {}, "dts-x": {}, "truehd": {}, "atmos": {}, "flac": {}, "lpcm": {}, "pcm": {},
+	"opus": {}, "mp3": {},
+	// HDR
+	"hdr": {}, "hdr10": {}, "hdr10+": {}, "dovi": {}, "dv": {}, "sdr": {},
+	// 压制/版本标记
+	"repack": {}, "proper": {}, "complete": {}, "internal": {}, "limited": {}, "extended": {},
+	"uncut": {}, "remaster": {}, "remastered": {}, "multi": {}, "dual": {}, "subs": {}, "sub": {},
+	// 语言/字幕
+	"chs": {}, "cht": {}, "eng": {}, "chinese": {}, "国语": {}, "粤语": {}, "中字": {}, "简繁": {}, "双语": {},
+}
+
+// splitContentNameForSearch 从种子标题里切出「片名 / 年份 / 是否剧集」，供豆瓣搜索使用。
+// 参数/返回：contentName 为原始标题（可含扩展名、点分隔、方括号）；返回片名（空格分隔）、四位年份、是否含季集标记。
+// 失败场景：标题为空或片名被年份/技术词吃光时返回空片名，由调用方决定是否改用副标题。
+// 副作用：无。
+func splitContentNameForSearch(contentName string) (base string, year string, isTV bool) {
+	text := strings.TrimSpace(contentName)
+	if text == "" {
+		return "", "", false
+	}
+	lower := strings.ToLower(text)
+	for _, ext := range []string{".mkv", ".mp4", ".ts", ".m2ts", ".iso", ".avi", ".rmvb", ".wmv"} {
+		if strings.HasSuffix(lower, ext) {
+			text = text[:len(text)-len(ext)]
+			break
+		}
+	}
+	replaced := strings.NewReplacer(
+		".", " ", "_", " ", "[", " ", "]", " ", "(", " ", ")", " ", "{", " ", "}", " ", "/", " ",
+	).Replace(text)
+	tokens := strings.Fields(replaced)
+
+	baseEnd := -1
+	for idx, token := range tokens {
+		trimmed := strings.Trim(token, "-&+,;")
+		if trimmed == "" {
+			continue
+		}
+		if reSearchYearToken.MatchString(trimmed) {
+			if year == "" {
+				year = trimmed
+			}
+			if baseEnd < 0 {
+				baseEnd = idx
+			}
+			continue
+		}
+		if reSearchSeasonToken.MatchString(trimmed) {
+			isTV = true
+			if baseEnd < 0 {
+				baseEnd = idx
+			}
+			continue
+		}
+		if _, stop := searchStopTokens[strings.ToLower(trimmed)]; stop {
+			if baseEnd < 0 {
+				baseEnd = idx
+			}
+		}
+	}
+	if baseEnd < 0 {
+		baseEnd = len(tokens)
+	}
+	base = strings.TrimSpace(strings.Join(tokens[:baseEnd], " "))
+	return base, year, isTV
+}
+
+// normalizeNameForMatch 把片名压成只含字母/数字/汉字的形式，用于严格相等比较。
+// 参数/返回：大小写、空格、标点、全半角差异都会被抹平。
+// 失败场景：输入为空时返回空串。
+// 副作用：无。
+func normalizeNameForMatch(value string) string {
+	return strings.ToLower(reSearchNameCleaner.ReplaceAllString(strings.TrimSpace(value), ""))
+}
+
+// doubanSuggestLooksTV 判断一条豆瓣候选是否是剧集：接口 Type 不可信，只能看集数或标题里的「第N季」。
+// 参数/返回：item 为候选；是剧集返回 true。
+// 失败场景：无。
+// 副作用：无。
+func doubanSuggestLooksTV(item doubanSuggestItem) bool {
+	if strings.TrimSpace(item.Episode) != "" {
+		return true
+	}
+	title := strings.TrimSpace(item.Title)
+	return strings.Contains(title, "季") || strings.Contains(title, "电视剧")
+}
+
+// pickDoubanSuggest 在豆瓣搜索候选里挑出唯一严格匹配项。
+// 参数/返回：items 为候选；base 为标题切出的片名，subtitle 为副标题，year 为四位年份，wantType 为 movie/tv（空表示不限）。
+// 匹配口径（全部满足才算命中）：
+//   - 年份相等（year 非空时）；
+//   - 片名与候选的中文名或原名完全一致（base 与 subtitle 任一命中即可，不做模糊包含）；
+//   - 影视类型与 wantType 一致（用集数/「第N季」判定，不用接口的 Type 字段）。
+//
+// 失败场景：没有命中或命中多条（存在歧义）时返回 false，交由调用方保持豆瓣为空。
+// 副作用：无。
+func pickDoubanSuggest(items []doubanSuggestItem, base, subtitle, year, wantType string) (string, bool) {
+	baseKey := normalizeNameForMatch(base)
+	subtitleKey := normalizeNameForMatch(subtitle)
+	if baseKey == "" && subtitleKey == "" {
+		return "", false
+	}
+	matched := make([]doubanSuggestItem, 0, 2)
+	seenIDs := map[string]struct{}{}
+	for _, item := range items {
+		if year != "" && strings.TrimSpace(item.Year) != year {
+			continue
+		}
+		titleKey := normalizeNameForMatch(item.Title)
+		itemSubKey := normalizeNameForMatch(item.SubTitle)
+		nameOK := (baseKey != "" && (titleKey == baseKey || itemSubKey == baseKey)) ||
+			(subtitleKey != "" && (titleKey == subtitleKey || itemSubKey == subtitleKey))
+		if !nameOK {
+			continue
+		}
+		if wantType == "tv" && !doubanSuggestLooksTV(item) {
+			continue
+		}
+		if wantType == "movie" && doubanSuggestLooksTV(item) {
+			continue
+		}
+		if item.ID == "" {
+			continue
+		}
+		if _, dup := seenIDs[item.ID]; dup {
+			continue
+		}
+		seenIDs[item.ID] = struct{}{}
+		matched = append(matched, item)
+	}
+	if len(matched) != 1 {
+		if len(matched) > 1 {
+			logx.Infof(movieInfoLogModule, "豆瓣搜索命中多条，放弃填充 count=%d base=%s year=%s type=%s", len(matched), CompactLogText(base, 80), year, wantType)
+		}
+		return "", false
+	}
+	return "https://movie.douban.com/subject/" + matched[0].ID + "/", true
+}
+
+// fetchDoubanSuggest 调用豆瓣官方搜索建议接口，返回候选列表。
+// 参数/返回：query 为搜索词；返回解析后的候选，接口异常时为错误。
+// 失败场景：状态码非 200、响应非 JSON、超时（6s）时返回错误。
+// 副作用：发起外部 HTTP 请求。
+func fetchDoubanSuggest(query string) ([]doubanSuggestItem, error) {
+	trimmed := strings.TrimSpace(query)
+	if trimmed == "" {
+		return nil, fmt.Errorf("empty douban query")
+	}
+	endpoint := "https://movie.douban.com/j/subject_suggest?q=" + neturl.QueryEscape(trimmed)
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	// 豆瓣搜索接口对无 UA 的请求会拒绝，这里固定一个常见浏览器 UA。
+	req.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0 Safari/537.36")
+	req.Header.Set("Referer", "https://movie.douban.com/")
+	req.Header.Set("Accept", "application/json, text/plain, */*")
+
+	client := &http.Client{Timeout: 6 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("douban suggest http %d", resp.StatusCode)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return nil, err
+	}
+	items := make([]doubanSuggestItem, 0, 8)
+	if err := json.Unmarshal(body, &items); err != nil {
+		return nil, fmt.Errorf("douban suggest decode: %w", err)
+	}
+	return items, nil
+}
+
+// findDoubanLinkBySearch 按「片名/副标题 + 年份 + 影视类型」到豆瓣搜索里补一个豆瓣链接。
+// 参数/返回：contentName 为种子标题，subtitle 为副标题，tmdbLink 用于判定电影/剧集；命中时返回豆瓣链接。
+// 失败场景：网络失败、无候选、候选不唯一或年份/类型/片名对不上时返回 false（宁可不填也不错填）。
+// 副作用：最多发起两次豆瓣搜索请求。
+func findDoubanLinkBySearch(contentName, subtitle, tmdbLink string) (string, bool) {
+	base, year, isTV := splitContentNameForSearch(contentName)
+	wantType := ""
+	switch {
+	case strings.Contains(tmdbLink, "/tv/"):
+		wantType = "tv"
+	case strings.Contains(tmdbLink, "/movie/"):
+		wantType = "movie"
+	case isTV:
+		wantType = "tv"
+	}
+	trimmedSubtitle := strings.TrimSpace(subtitle)
+	if strings.TrimSpace(base) == "" {
+		base = trimmedSubtitle
+	}
+	if strings.TrimSpace(base) == "" && trimmedSubtitle == "" {
+		return "", false
+	}
+
+	queries := make([]string, 0, 2)
+	seenQueries := map[string]struct{}{}
+	for _, candidate := range []string{base, trimmedSubtitle} {
+		q := strings.TrimSpace(candidate)
+		if q == "" {
+			continue
+		}
+		key := strings.ToLower(q)
+		if _, dup := seenQueries[key]; dup {
+			continue
+		}
+		seenQueries[key] = struct{}{}
+		queries = append(queries, q)
+	}
+
+	for _, query := range queries {
+		items, err := fetchDoubanSuggest(query)
+		if err != nil {
+			logx.Warnf(movieInfoLogModule, "豆瓣搜索失败 query=%s err=%v", CompactLogText(query, 80), err)
+			continue
+		}
+		if link, ok := pickDoubanSuggest(items, base, trimmedSubtitle, year, wantType); ok {
+			logx.Infof(
+				movieInfoLogModule,
+				"豆瓣搜索命中 query=%s base=%s year=%s type=%s candidates=%d link=%s",
+				CompactLogText(query, 80),
+				CompactLogText(base, 80),
+				year,
+				wantType,
+				len(items),
+				link,
+			)
+			return link, true
+		}
+		logx.Infof(
+			movieInfoLogModule,
+			"豆瓣搜索无严格命中 query=%s base=%s year=%s type=%s candidates=%d",
+			CompactLogText(query, 80),
+			CompactLogText(base, 80),
+			year,
+			wantType,
+			len(items),
+		)
+	}
+	return "", false
+}
+
+// lookupDoubanByIMDb 用豆影 PTGen 的 douban=1 反查能力，把 IMDb ID 换成豆瓣链接。
+// 参数/返回：imdb 为 IMDb 链接或裸 tt ID；tokens 用于取豆影 API Key；ptgenNodes 用于判断该节点是否启用。
+// 失败场景：Key 未配置、节点停用、IMDb 无效、请求失败或返回里没有豆瓣链接时返回 false。
+// 副作用：发起一次外部 HTTP 请求（约 1~2s，消耗一次豆影额度）。
+func lookupDoubanByIMDb(imdb string, tokens map[string]string, ptgenNodes []PTGenNodeSetting) (string, bool) {
+	id := reIMDbID.FindString(strings.TrimSpace(imdb))
+	if id == "" {
+		return "", false
+	}
+	key := strings.TrimSpace(tokens["doubaninfo_appkey"])
+	if key == "" {
+		return "", false
+	}
+	enabled := false
+	for _, node := range ptgenNodes {
+		if node.ID == "doubaninfo" {
+			enabled = node.Enabled
+			break
+		}
+	}
+	if !enabled {
+		return "", false
+	}
+
+	requestURL := fmt.Sprintf(
+		"https://doubaninfo.com/api/v1_douban.php?key=%s&url=%s&format&douban=1",
+		neturl.QueryEscape(key),
+		neturl.QueryEscape(id),
+	)
+	outcome := fetchPTGenOutcome(requestURL)
+	if strings.TrimSpace(outcome.Error) != "" {
+		logx.Warnf(movieInfoLogModule, "豆瓣反查失败 imdb=%s 耗时=%dms 错误=%s", id, outcome.ElapsedMS, CompactLogText(outcome.Error, 200))
+		return "", false
+	}
+	link := NormalizeExternalLink(firstNonEmpty(outcome.Douban, reDoubanInText.FindString(outcome.Format)), reDoubanLink)
+	if link == "" {
+		logx.Infof(movieInfoLogModule, "豆瓣反查无映射 imdb=%s 耗时=%dms", id, outcome.ElapsedMS)
+		return "", false
+	}
+	logx.Infof(movieInfoLogModule, "豆瓣反查命中 imdb=%s 耗时=%dms link=%s", id, outcome.ElapsedMS, CompactLogText(link, 160))
+	return link, true
 }

@@ -63,6 +63,8 @@ type SiteTaskRow struct {
 	ClaimedCount   int    `json:"claimed_count"`
 	// PlanCount 是本站已设置自动领取计划的任务数。
 	PlanCount int `json:"plan_count"`
+	// Signin 是该站的签到能力快照（是否支持签到、今天签没签、上次签到时间）。
+	Signin SigninSnapshot `json:"signin"`
 	// Running 表示该站点正在执行（手动或到点触发），前端据此显示转圈并轮询。
 	Running bool   `json:"running"`
 	Tasks   []Task `json:"tasks"`
@@ -73,6 +75,8 @@ type Service struct {
 	siteRepo   *repository.SiteRepository
 	stateRepo  *repository.SiteTaskRepository
 	configRepo *repository.SiteTaskConfigRepository
+	// capRepo 是独立的「签到能力」表：能力是站点级资产，不跟任务快照同生共死（见 repository 注释）。
+	capRepo *repository.SiteSigninCapRepository
 
 	mu      sync.Mutex
 	running map[string]struct{}
@@ -81,11 +85,13 @@ type Service struct {
 }
 
 // NewService 创建自动领取任务服务。
-func NewService(siteRepo *repository.SiteRepository, stateRepo *repository.SiteTaskRepository, configRepo *repository.SiteTaskConfigRepository) *Service {
+// 参数/返回：capRepo 可为 nil（旧调用方/测试），此时签到能力退回 site_task_states 的列。
+func NewService(siteRepo *repository.SiteRepository, stateRepo *repository.SiteTaskRepository, configRepo *repository.SiteTaskConfigRepository, capRepo *repository.SiteSigninCapRepository) *Service {
 	return &Service{
 		siteRepo:   siteRepo,
 		stateRepo:  stateRepo,
 		configRepo: configRepo,
+		capRepo:    capRepo,
 		running:    map[string]struct{}{},
 		siteSem:    make(chan struct{}, maxConcurrentSites),
 	}
@@ -132,10 +138,26 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 		}
 	}
 
+	// 签到状态优先读能力表（最近一次执行结果），能力本身由静态签到清单决定，
+	// 历史行里残留的旧探测结论不会再把「已配置签到页」的站点误标成无签到。
+	caps := map[string]repository.SiteSigninCap{}
+	if s.capRepo != nil {
+		if items, err := s.capRepo.List(); err == nil {
+			for _, item := range items {
+				caps[strings.ToLower(strings.TrimSpace(item.SiteCode))] = item
+			}
+		} else {
+			logx.Warnf(logModule, "读取签到能力表失败 err=%v", err)
+		}
+	}
+
 	rows := make([]SiteTaskRow, 0, len(targets))
 	for _, target := range targets {
 		key := strings.ToLower(strings.TrimSpace(target.SiteCode))
 		state := states[key]
+		// 签到快照算一次、两处复用：任务行与行内签到列必须同源，否则会出现
+		// 「签到列显示可签到、任务列表里却没有签到行」的矛盾。
+		signin := signinSnapshotFor(caps[key], state)
 		row := SiteTaskRow{
 			SiteCode:       target.SiteCode,
 			Nickname:       firstNonEmptyText(target.Nickname, target.SiteCode),
@@ -145,8 +167,10 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 			LastClaimed:    state.LastClaimed,
 			TaskPath:       state.TaskPath,
 			TasksFetchedAt: state.TasksFetchedAt,
-			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖。
-			Tasks:     mergeBuiltinTasks(target.SiteCode, decodeTasks(state.TasksJSON)),
+			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖；
+			// 每日签到同理，它的「有没有」取决于签到清单（signin_targets.go）。
+			Tasks:     mergeSiteTasks(signin, state, decodeTasks(state.TasksJSON)),
+			Signin:    signin,
 			PlanCount: planCounts[key],
 			Running:   s.isRunning(target.SiteCode),
 		}

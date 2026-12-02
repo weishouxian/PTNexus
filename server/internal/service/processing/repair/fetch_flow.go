@@ -15,9 +15,8 @@ import (
 const (
 	fetchRepairLogModule           = "迁移-抓取修复"
 	fetchRepairMediaLogModule      = "迁移-媒体修复"
-	fetchRepairPosterLogModule     = "迁移-海报修复"
+	fetchRepairContentLogModule    = "迁移-内容获取"
 	fetchRepairScreenshotLogModule = "迁移-截图修复"
-	fetchRepairIntroLogModule      = "迁移-简介修复"
 
 	fetchScreenshotValidateWorker = 4
 )
@@ -68,14 +67,8 @@ type ParallelFetchRepairResult struct {
 	ScreenshotPreviewRequired bool
 }
 
-type posterRepairResult struct {
+type contentRepairResult struct {
 	Poster     string
-	IMDbLink   string
-	DoubanLink string
-	TMDbLink   string
-}
-
-type introRepairResult struct {
 	Body       string
 	IMDbLink   string
 	DoubanLink string
@@ -130,71 +123,53 @@ func ValidateFetchedMediainfoFormat(text string) (bool, string) {
 	return true, ""
 }
 
-// RunParallelFetchRepairs 并发执行海报/简介/截图修复。
+// RunParallelFetchRepairs 执行抓取后的数据补全：PTGen 海报/正文、MediaInfo 就绪、截图重建。
+// 参数/返回：输入为抓取上下文与源站解析结果；返回合并后的海报/正文/外链/截图/媒体文本。
+// 执行顺序：步骤 2（PTGen）与步骤 3（MediaInfo 就绪）并行；步骤 4（截图）依赖步骤 3 的媒体文本。
+// 副作用：会发起外部网络请求、执行本地/代理截帧、上传图床，并可能触发媒体信息刷新。
 func RunParallelFetchRepairs(input ParallelFetchRepairInput, deps FetchRepairDeps) ParallelFetchRepairResult {
 	startedAt := time.Now()
 	logx.Infof(fetchRepairLogModule, "并发修复启动 task_id=%s torrent_name=%s", input.TaskID, CompactLogText(input.TorrentName, 200))
 
-	posterResultCh := make(chan posterRepairResult, 1)
-	introResultCh := make(chan introRepairResult, 1)
-	screenshotResultCh := make(chan screenshotsRepairResult, 1)
+	contentResultCh := make(chan contentRepairResult, 1)
+	mediaResultCh := make(chan string, 1)
 
-	var wg sync.WaitGroup
-	wg.Add(3)
-
+	// 步骤 2（PTGen 海报+正文）与步骤 3（MediaInfo 就绪）互不依赖，并行执行；
+	// 步骤 4（截图）需要步骤 3 的媒体文本判定中文字幕/HDR，因此等媒体文本就绪后再跑。
 	go func() {
-		defer wg.Done()
 		taskStartedAt := time.Now()
-		result := posterRepairResult{}
+		result := contentRepairResult{}
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logx.Errorf(fetchRepairPosterLogModule, "并发任务异常 task_id=%s err=%v", input.TaskID, recovered)
+				logx.Errorf(fetchRepairContentLogModule, "并发任务异常 task_id=%s err=%v", input.TaskID, recovered)
 			}
-			logx.Infof(fetchRepairPosterLogModule, "并发任务结束 task_id=%s elapsed_ms=%d", input.TaskID, time.Since(taskStartedAt).Milliseconds())
-			posterResultCh <- result
+			logx.Infof(fetchRepairContentLogModule, "并发任务结束 task_id=%s elapsed_ms=%d", input.TaskID, time.Since(taskStartedAt).Milliseconds())
+			contentResultCh <- result
 		}()
 
-		logx.Infof(fetchRepairPosterLogModule, "并发任务开始 task_id=%s", input.TaskID)
-		result = runPosterRepairTask(input, deps)
+		logx.Infof(fetchRepairContentLogModule, "并发任务开始 task_id=%s", input.TaskID)
+		result = runContentRepairTask(input, deps)
 	}()
 
 	go func() {
-		defer wg.Done()
-		taskStartedAt := time.Now()
-		result := introRepairResult{}
 		defer func() {
 			if recovered := recover(); recovered != nil {
-				logx.Errorf(fetchRepairIntroLogModule, "并发任务异常 task_id=%s err=%v", input.TaskID, recovered)
+				logx.Errorf(fetchRepairMediaLogModule, "媒体就绪任务异常 task_id=%s err=%v", input.TaskID, recovered)
+				mediaResultCh <- strings.TrimSpace(input.ReviewData.Mediainfo)
 			}
-			logx.Infof(fetchRepairIntroLogModule, "并发任务结束 task_id=%s elapsed_ms=%d", input.TaskID, time.Since(taskStartedAt).Milliseconds())
-			introResultCh <- result
 		}()
-
-		logx.Infof(fetchRepairIntroLogModule, "并发任务开始 task_id=%s", input.TaskID)
-		result = runIntroRepairTask(input, deps)
+		mediaResultCh <- resolveFetchMediaText(input, deps)
 	}()
 
-	go func() {
-		defer wg.Done()
-		taskStartedAt := time.Now()
-		result := screenshotsRepairResult{}
-		defer func() {
-			if recovered := recover(); recovered != nil {
-				logx.Errorf(fetchRepairScreenshotLogModule, "并发任务异常 task_id=%s err=%v", input.TaskID, recovered)
-			}
-			logx.Infof(fetchRepairScreenshotLogModule, "并发任务结束 task_id=%s elapsed_ms=%d", input.TaskID, time.Since(taskStartedAt).Milliseconds())
-			screenshotResultCh <- result
-		}()
+	resolvedMedia := <-mediaResultCh
 
-		logx.Infof(fetchRepairScreenshotLogModule, "并发任务开始 task_id=%s", input.TaskID)
-		result = runScreenshotsRepairTask(input, deps)
-	}()
+	screenshotInput := input
+	if strings.TrimSpace(resolvedMedia) != "" {
+		screenshotInput.ReviewData.Mediainfo = resolvedMedia
+	}
+	screenshotResult := runScreenshotsRepairTask(screenshotInput, deps)
 
-	wg.Wait()
-
-	posterResult := <-posterResultCh
-	introResult := <-introResultCh
-	screenshotResult := <-screenshotResultCh
+	contentResult := <-contentResultCh
 
 	merged := ParallelFetchRepairResult{
 		ReviewData:                input.ReviewData,
@@ -205,21 +180,28 @@ func RunParallelFetchRepairs(input ParallelFetchRepairInput, deps FetchRepairDep
 		ScreenshotPreviewRequired: false,
 	}
 
-	if strings.TrimSpace(posterResult.Poster) != "" {
-		merged.ReviewData.Poster = posterResult.Poster
+	if strings.TrimSpace(contentResult.Poster) != "" {
+		merged.ReviewData.Poster = contentResult.Poster
 	}
-	if strings.TrimSpace(introResult.Body) != "" {
-		merged.ReviewData.Body = introResult.Body
+	if strings.TrimSpace(contentResult.Body) != "" {
+		merged.ReviewData.Body = contentResult.Body
 	}
 	if strings.TrimSpace(screenshotResult.Screens) != "" {
 		merged.ReviewData.Screens = screenshotResult.Screens
 	}
+	// 媒体文本：把步骤 3 就绪的文本带回结果，供草稿落库时直接使用。
+	// 否则草稿仍沿用源站抓取值（可能为空），落库后又会触发一次 MediaInfo 提取。
+	if strings.TrimSpace(resolvedMedia) != "" {
+		merged.ReviewData.Mediainfo = resolvedMedia
+	}
 	merged.ScreenshotReviewStatus = processingshared.NormalizeScreenshotReviewStatus(screenshotResult.ScreenshotReviewStatus)
 	merged.ScreenshotPreviewRequired = screenshotResult.ScreenshotPreviewRequired
 
-	merged.IMDbLink = firstNonEmpty(merged.IMDbLink, strings.TrimSpace(posterResult.IMDbLink), strings.TrimSpace(introResult.IMDbLink))
-	merged.DoubanLink = firstNonEmpty(merged.DoubanLink, strings.TrimSpace(posterResult.DoubanLink), strings.TrimSpace(introResult.DoubanLink))
-	merged.TMDbLink = firstNonEmpty(merged.TMDbLink, strings.TrimSpace(posterResult.TMDbLink), strings.TrimSpace(introResult.TMDbLink))
+	// 外链：内容任务内部已按「PTGen 覆盖源站」写回三个指针，这里直接采用结果，
+	// 不再做「源站优先」的合并，避免同一份 PTGen 结果在两处出现相反口径。
+	merged.IMDbLink = firstNonEmpty(strings.TrimSpace(contentResult.IMDbLink), merged.IMDbLink)
+	merged.DoubanLink = firstNonEmpty(strings.TrimSpace(contentResult.DoubanLink), merged.DoubanLink)
+	merged.TMDbLink = firstNonEmpty(strings.TrimSpace(contentResult.TMDbLink), merged.TMDbLink)
 	tmdbBackfillAttempted := false
 	merged.TMDbLink = firstNonEmpty(
 		merged.TMDbLink,
@@ -304,42 +286,26 @@ func TriggerMediainfoRepairDuringFetch(input TriggerMediainfoRepairInput, deps F
 	emitLog(deps, input.TaskID, "修复媒体信息", "媒体信息修复未产出有效内容", "warning")
 }
 
-func runPosterRepairTask(input ParallelFetchRepairInput, deps FetchRepairDeps) posterRepairResult {
+func runContentRepairTask(input ParallelFetchRepairInput, deps FetchRepairDeps) contentRepairResult {
 	localReview := input.ReviewData
 	localIMDb := strings.TrimSpace(input.IMDbLink)
 	localDouban := strings.TrimSpace(input.DoubanLink)
 	localTMDb := strings.TrimSpace(input.TMDbLink)
 
-	repairPosterDuringFetch(input.TaskID, input.TorrentName, input.Subtitle, &localReview, &localIMDb, &localDouban, &localTMDb, deps)
+	repairContentDuringFetch(
+		input.TaskID,
+		input.SourceSite,
+		input.TorrentName,
+		input.Subtitle,
+		&localReview,
+		&localIMDb,
+		&localDouban,
+		&localTMDb,
+		deps,
+	)
 
-	return posterRepairResult{
+	return contentRepairResult{
 		Poster:     localReview.Poster,
-		IMDbLink:   localIMDb,
-		DoubanLink: localDouban,
-		TMDbLink:   localTMDb,
-	}
-}
-
-func runIntroRepairTask(input ParallelFetchRepairInput, deps FetchRepairDeps) introRepairResult {
-	localReview := input.ReviewData
-	localIMDb := strings.TrimSpace(input.IMDbLink)
-	localDouban := strings.TrimSpace(input.DoubanLink)
-	localTMDb := strings.TrimSpace(input.TMDbLink)
-
-	if isNovaHDSourceSite(input.SourceSite) {
-		logx.Infof(fetchRepairIntroLogModule, "NovaHD 简介沿用源站提取结果 task_id=%s title=%s body=%t", input.TaskID, input.TorrentName, strings.TrimSpace(localReview.Body) != "")
-		emitLog(deps, input.TaskID, "修复简介", "NovaHD 简介直接使用源站内容，已跳过二次补全", "info")
-		return introRepairResult{
-			Body:       localReview.Body,
-			IMDbLink:   localIMDb,
-			DoubanLink: localDouban,
-			TMDbLink:   localTMDb,
-		}
-	}
-
-	repairIntroBodyDuringFetch(input.TaskID, input.TorrentName, input.Subtitle, &localReview, &localIMDb, &localDouban, &localTMDb, deps)
-
-	return introRepairResult{
 		Body:       localReview.Body,
 		IMDbLink:   localIMDb,
 		DoubanLink: localDouban,
@@ -378,8 +344,19 @@ func runScreenshotsRepairTask(input ParallelFetchRepairInput, deps FetchRepairDe
 	}
 }
 
-func repairPosterDuringFetch(
+// repairContentDuringFetch 用 PTGen 统一获取海报与正文，并按「PTGen 覆盖源站」口径回写外链。
+// 参数/返回：reviewData 原地更新海报/正文；imdbLink/doubanLink/tmdbLink 原地更新；无返回值。
+// 失败场景：PTGen 与全部兜底都取不到时保留源站内容，仅写 warning 日志，不中断抓取。
+// 副作用：会发起 PTGen/豆瓣/TMDb/IMDb 网络请求；可能重写正文里的旧外链文本。
+//
+// 口径：
+//   - PTGen 返回海报 → 覆盖源站海报（仍做图床规范化与可达性兜底）。
+//   - PTGen 返回正文 → 覆盖源站正文；NovaHD 例外，保留源站正文（其详情页正文已是完整豆瓣格式）。
+//   - PTGen 返回任一外链 → 覆盖源站外链，并同步替换正文里的旧链接文本，避免字段与正文不一致。
+//   - 取不到的一律保留源站内容，不降级为空。
+func repairContentDuringFetch(
 	taskID string,
+	sourceSite string,
 	torrentName string,
 	subtitle string,
 	reviewData *parser.ReviewExtractedData,
@@ -393,196 +370,132 @@ func repairPosterDuringFetch(
 	}
 
 	reviewData.Poster = NormalizePosterBBCodeWithConfig(reviewData.Poster, deps.RootConfig)
-	posterURL := ""
+	sitePosterURL := ""
 	if urls := ExtractImageURLsFromText(reviewData.Poster); len(urls) > 0 {
-		posterURL = strings.TrimSpace(urls[0])
+		sitePosterURL = strings.TrimSpace(urls[0])
 	}
-	posterReachable := false
-	if posterURL != "" {
-		posterReachable = IsImageURLReachable(posterURL)
-	}
+	sitePosterReachable := sitePosterURL != "" && IsImageURLReachable(sitePosterURL)
+	siteBody := strings.TrimSpace(reviewData.Body)
+	siteBodyComplete := siteBody != "" && checkIntroBodyCompleteness(siteBody).IsComplete
+
 	logx.Infof(
-		fetchRepairPosterLogModule,
-		"海报初始校验 title=%s has_url=%t reachable=%t url=%s",
+		fetchRepairContentLogModule,
+		"内容获取开始 task_id=%s title=%s site_poster=%t site_poster_reachable=%t site_body_complete=%t imdb=%s douban=%s tmdb=%s",
+		taskID,
 		CompactLogText(torrentName, 120),
-		posterURL != "",
-		posterReachable,
-		CompactLogText(posterURL, 200),
-	)
-
-	if posterURL != "" && posterReachable {
-		logx.Infof(fetchRepairPosterLogModule, "海报校验通过 url=%s", posterURL)
-		emitLog(deps, taskID, "修复海报", "海报校验通过", "success")
-		return
-	}
-
-	logx.Warnf(fetchRepairPosterLogModule, "海报无效或缺失，开始自动修复 title=%s", torrentName)
-	emitLog(deps, taskID, "修复海报", "海报无效或缺失，正在自动修复...", "processing")
-
-	posterSource := map[string]any{
-		"imdb_link":   strings.TrimSpace(stringValue(imdbLink)),
-		"douban_link": strings.TrimSpace(stringValue(doubanLink)),
-		"tmdb_link":   strings.TrimSpace(stringValue(tmdbLink)),
-	}
-	logx.Infof(
-		fetchRepairPosterLogModule,
-		"开始调用媒体信息兜底获取海报 title=%s imdb=%s douban=%s tmdb=%s",
-		CompactLogText(torrentName, 120),
+		sitePosterURL != "",
+		sitePosterReachable,
+		siteBodyComplete,
 		CompactLogText(strings.TrimSpace(stringValue(imdbLink)), 120),
 		CompactLogText(strings.TrimSpace(stringValue(doubanLink)), 120),
 		CompactLogText(strings.TrimSpace(stringValue(tmdbLink)), 120),
 	)
-	posterResult, posterErr := FetchMovieInfo("poster", torrentName, subtitle, posterSource, deps.PTGenTokens, PTGenNodeSettingsFromRootConfig(deps.RootConfig))
-	if posterErr != "" {
-		logx.Warnf(fetchRepairPosterLogModule, "海报自动修复失败 title=%s err=%s", torrentName, posterErr)
-		emitLog(deps, taskID, "修复海报", "海报自动修复失败："+posterErr, "warning")
-		return
-	}
-	logx.Infof(
-		fetchRepairPosterLogModule,
-		"海报兜底获取返回 title=%s poster_non_empty=%t imdb=%s douban=%s tmdb=%s",
-		CompactLogText(torrentName, 120),
-		strings.TrimSpace(posterResult.Poster) != "",
-		CompactLogText(posterResult.IMDb, 120),
-		CompactLogText(posterResult.Douban, 120),
-		CompactLogText(posterResult.TMDb, 120),
-	)
+	emitLog(deps, taskID, "获取内容", "正在通过 PTGen 获取海报与正文...", "processing")
 
-	if strings.TrimSpace(posterResult.Poster) != "" {
-		reviewData.Poster = NormalizePosterBBCodeWithConfig(posterResult.Poster, deps.RootConfig)
-		normalizedPosterURLs := ExtractImageURLsFromText(reviewData.Poster)
-		firstURL := ""
-		if len(normalizedPosterURLs) > 0 {
-			firstURL = strings.TrimSpace(normalizedPosterURLs[0])
-		}
-		logx.Infof(
-			fetchRepairPosterLogModule,
-			"海报兜底规范化完成 title=%s extracted_count=%d first_url=%s",
-			CompactLogText(torrentName, 120),
-			len(normalizedPosterURLs),
-			CompactLogText(firstURL, 200),
-		)
-	}
-	*imdbLink = firstNonEmpty(strings.TrimSpace(stringValue(imdbLink)), strings.TrimSpace(posterResult.IMDb))
-	*doubanLink = firstNonEmpty(strings.TrimSpace(stringValue(doubanLink)), strings.TrimSpace(posterResult.Douban))
-	*tmdbLink = firstNonEmpty(strings.TrimSpace(stringValue(tmdbLink)), strings.TrimSpace(posterResult.TMDb))
-
-	if urls := ExtractImageURLsFromText(reviewData.Poster); len(urls) > 0 {
-		logx.Infof(fetchRepairPosterLogModule, "海报自动修复成功 url=%s", urls[0])
-		emitLog(deps, taskID, "修复海报", "海报自动修复成功", "success")
-		return
-	}
-	logx.Warnf(
-		fetchRepairPosterLogModule,
-		"海报自动修复未产出可用图片 title=%s reason=poster_empty_after_fetch raw_poster=%s",
-		CompactLogText(torrentName, 120),
-		CompactLogText(strings.TrimSpace(posterResult.Poster), 240),
-	)
-	emitLog(deps, taskID, "修复海报", "海报修复未产出可用图片", "warning")
-}
-
-func repairIntroBodyDuringFetch(
-	taskID string,
-	torrentName string,
-	subtitle string,
-	reviewData *parser.ReviewExtractedData,
-	imdbLink *string,
-	doubanLink *string,
-	tmdbLink *string,
-	deps FetchRepairDeps,
-) {
-	if reviewData == nil {
-		return
-	}
-	trimmedBody := strings.TrimSpace(reviewData.Body)
-	introCompleteness := checkIntroBodyCompleteness(trimmedBody)
-	if trimmedBody != "" && introCompleteness.IsComplete {
-		logx.Infof(fetchRepairIntroLogModule, "简介正文校验通过 title=%s", torrentName)
-		return
-	}
-
-	if trimmedBody == "" {
-		logx.Warnf(fetchRepairIntroLogModule, "简介正文为空，开始自动补全 title=%s", torrentName)
-		emitLog(deps, taskID, "修复简介", "简介正文为空，正在自动补全...", "processing")
-	} else {
-		missingCriticalFields := make([]string, 0, len(introCriticalFields))
-		for _, field := range introCriticalFields {
-			for _, missing := range introCompleteness.MissingFields {
-				if field == missing {
-					missingCriticalFields = append(missingCriticalFields, field)
-					break
-				}
-			}
-		}
-		logx.Warnf(
-			fetchRepairIntroLogModule,
-			"简介正文缺少关键字段，开始自动补全 title=%s missing=%s",
-			torrentName,
-			strings.Join(missingCriticalFields, ","),
-		)
-		emitLog(
-			deps,
-			taskID,
-			"修复简介",
-			"简介正文缺少必填字段："+strings.Join(missingCriticalFields, "、")+"，正在自动补全...",
-			"processing",
-		)
-	}
-
-	introSource := map[string]any{
+	sourceInfo := map[string]any{
 		"imdb_link":   strings.TrimSpace(stringValue(imdbLink)),
 		"douban_link": strings.TrimSpace(stringValue(doubanLink)),
 		"tmdb_link":   strings.TrimSpace(stringValue(tmdbLink)),
 	}
-	introResult, introErr := FetchMovieInfo("intro", torrentName, subtitle, introSource, deps.PTGenTokens, PTGenNodeSettingsFromRootConfig(deps.RootConfig))
-	if introErr != "" {
-		logx.Warnf(fetchRepairIntroLogModule, "简介自动补全失败 title=%s err=%s", torrentName, introErr)
-		emitLog(deps, taskID, "修复简介", "简介自动补全失败："+introErr, "warning")
-		return
+	result, fetchErr := FetchMovieInfoBundle(torrentName, subtitle, sourceInfo, deps.PTGenTokens, PTGenNodeSettingsFromRootConfig(deps.RootConfig))
+
+	changes := applyPTGenExternalLinks(reviewData, imdbLink, doubanLink, tmdbLink, result)
+	if len(changes) > 0 {
+		names := make([]string, 0, len(changes))
+		for _, change := range changes {
+			names = append(names, change.Name)
+			logx.Infof(
+				fetchRepairContentLogModule,
+				"外链覆盖 task_id=%s type=%s before=%s after=%s",
+				taskID,
+				change.Name,
+				CompactLogText(change.Before, 160),
+				CompactLogText(change.After, 160),
+			)
+		}
+		emitLog(deps, taskID, "覆盖外链", "已按 PTGen 结果覆盖外链："+strings.Join(names, "、"), "success")
 	}
 
-	if strings.TrimSpace(introResult.Intro) != "" {
-		reviewData.Body = strings.TrimSpace(introResult.Intro)
+	if poster := strings.TrimSpace(result.Poster); poster != "" {
+		reviewData.Poster = NormalizePosterBBCodeWithConfig(poster, deps.RootConfig)
+		logx.Infof(fetchRepairContentLogModule, "海报按 PTGen 覆盖 task_id=%s", taskID)
+		emitLog(deps, taskID, "获取海报", "已使用 PTGen 海报覆盖源站海报", "success")
+	} else if sitePosterReachable {
+		logx.Infof(fetchRepairContentLogModule, "PTGen 未返回海报，保留源站海报 task_id=%s url=%s", taskID, CompactLogText(sitePosterURL, 200))
+		emitLog(deps, taskID, "获取海报", "PTGen 未返回海报，沿用源站海报", "info")
+	} else {
+		logx.Warnf(fetchRepairContentLogModule, "海报缺失且 PTGen 未返回 task_id=%s site_poster=%t", taskID, sitePosterURL != "")
+		emitLog(deps, taskID, "获取海报", "未获取到可用海报，保留源站结果", "warning")
 	}
-	*imdbLink = firstNonEmpty(strings.TrimSpace(stringValue(imdbLink)), strings.TrimSpace(introResult.IMDb))
-	*doubanLink = firstNonEmpty(strings.TrimSpace(stringValue(doubanLink)), strings.TrimSpace(introResult.Douban))
-	*tmdbLink = firstNonEmpty(strings.TrimSpace(stringValue(tmdbLink)), strings.TrimSpace(introResult.TMDb))
 
-	updatedBody := strings.TrimSpace(reviewData.Body)
-	if updatedBody != "" {
-		updatedCompleteness := checkIntroBodyCompleteness(updatedBody)
-		if updatedCompleteness.IsComplete {
-			logx.Infof(fetchRepairIntroLogModule, "简介自动补全成功 title=%s", torrentName)
-			emitLog(deps, taskID, "修复简介", "简介自动补全成功", "success")
+	body := strings.TrimSpace(result.Intro)
+	keepSiteBody := isNovaHDSourceSite(sourceSite)
+	switch {
+	case body != "" && keepSiteBody:
+		logx.Infof(fetchRepairContentLogModule, "NovaHD 正文保留源站 task_id=%s ptgen_body_len=%d", taskID, len([]rune(body)))
+		emitLog(deps, taskID, "获取正文", "NovaHD 正文沿用源站内容", "info")
+	case body != "":
+		reviewData.Body = body
+		logx.Infof(fetchRepairContentLogModule, "正文按 PTGen 覆盖 task_id=%s len=%d", taskID, len([]rune(body)))
+		emitLog(deps, taskID, "获取正文", "已使用 PTGen 正文覆盖源站正文", "success")
+	case siteBodyComplete:
+		logx.Infof(fetchRepairContentLogModule, "PTGen 未返回正文，保留源站正文 task_id=%s len=%d", taskID, len([]rune(siteBody)))
+		emitLog(deps, taskID, "获取正文", "PTGen 未返回正文，沿用源站正文", "info")
+	default:
+		logx.Warnf(fetchRepairContentLogModule, "正文缺失且 PTGen 未返回 taskID=%s site_body_len=%d", taskID, len([]rune(siteBody)))
+		emitLog(deps, taskID, "获取正文", "未获取到完整正文，保留源站结果", "warning")
+	}
+
+	if fetchErr != "" {
+		logx.Warnf(fetchRepairContentLogModule, "PTGen 内容获取未完全成功 task_id=%s err=%s", taskID, fetchErr)
+	}
+}
+
+// externalLinkChange 描述一次外链覆盖的前后值，用于日志与正文同步替换。
+type externalLinkChange struct {
+	Name   string
+	Before string
+	After  string
+}
+
+// applyPTGenExternalLinks 用 PTGen 返回的外链覆盖源站外链，并同步替换正文里的旧链接文本。
+// 参数/返回：reviewData.Body 可能被原地改写；三个外链指针原地更新；返回发生变化的条目。
+// 失败场景：PTGen 对应链接为空时保持原值，不返回错误。
+// 副作用：可能修改 reviewData.Body。
+func applyPTGenExternalLinks(reviewData *parser.ReviewExtractedData, imdbLink, doubanLink, tmdbLink *string, result MovieInfoResult) []externalLinkChange {
+	changes := make([]externalLinkChange, 0, 3)
+
+	apply := func(name string, target *string, next string) {
+		next = strings.TrimSpace(next)
+		if target == nil || next == "" {
 			return
 		}
-		missingCriticalFields := make([]string, 0, len(introCriticalFields))
-		for _, field := range introCriticalFields {
-			for _, missing := range updatedCompleteness.MissingFields {
-				if field == missing {
-					missingCriticalFields = append(missingCriticalFields, field)
-					break
-				}
-			}
+		before := strings.TrimSpace(*target)
+		if before == next {
+			return
 		}
-		logx.Warnf(
-			fetchRepairIntroLogModule,
-			"简介自动补全后仍缺少关键字段 title=%s missing=%s",
-			torrentName,
-			strings.Join(missingCriticalFields, ","),
-		)
-		emitLog(
-			deps,
-			taskID,
-			"修复简介",
-			"简介补全后仍缺少必填字段："+strings.Join(missingCriticalFields, "、"),
-			"warning",
-		)
-		return
+		*target = next
+		changes = append(changes, externalLinkChange{Name: name, Before: before, After: next})
 	}
 
-	logx.Warnf(fetchRepairIntroLogModule, "简介自动补全未产出内容 title=%s", torrentName)
-	emitLog(deps, taskID, "修复简介", "简介补全未产出内容", "warning")
+	apply("豆瓣", doubanLink, result.Douban)
+	apply("IMDb", imdbLink, result.IMDb)
+	if tmdbLink != nil {
+		apply("TMDb", tmdbLink, normalizeTMDbLinkKind(strings.TrimSpace(*tmdbLink), strings.TrimSpace(result.TMDb)))
+	}
+
+	if reviewData == nil || len(changes) == 0 {
+		return changes
+	}
+	body := reviewData.Body
+	for _, change := range changes {
+		if change.Before == "" || body == "" {
+			continue
+		}
+		body = strings.ReplaceAll(body, change.Before, change.After)
+	}
+	reviewData.Body = body
+	return changes
 }
 
 func repairScreenshotsDuringFetch(
@@ -604,10 +517,20 @@ func repairScreenshotsDuringFetch(
 	}
 
 	rawURLs := ExtractImageURLsFromText(reviewData.Screens)
+	// 只认自有图床（Pixhost / 末日图床）的截图：源站详情页里带的图往往是站内缩略图、
+	// 站标（如 hds_logo.png）或第三方图床，数量够也会被当成「截图已就绪」从而跳过重建。
+	ownRawURLs := filterOwnImageHostURLs(rawURLs, deps.RootConfig)
 	validateStartedAt := time.Now()
-	logx.Infof(fetchRepairScreenshotLogModule, "截图并发校验开始 raw_count=%d workers=%d", len(rawURLs), fetchScreenshotValidateWorker)
-	validURLs := filterReachableImageURLsConcurrently(rawURLs, fetchScreenshotValidateWorker)
-	logx.Infof(fetchRepairScreenshotLogModule, "截图并发校验结束 raw_count=%d valid_count=%d elapsed_ms=%d", len(rawURLs), len(validURLs), time.Since(validateStartedAt).Milliseconds())
+	logx.Infof(
+		fetchRepairScreenshotLogModule,
+		"截图并发校验开始 raw_count=%d own_count=%d dropped_count=%d workers=%d",
+		len(rawURLs),
+		len(ownRawURLs),
+		len(rawURLs)-len(ownRawURLs),
+		fetchScreenshotValidateWorker,
+	)
+	validURLs := filterReachableImageURLsConcurrently(ownRawURLs, fetchScreenshotValidateWorker)
+	logx.Infof(fetchRepairScreenshotLogModule, "截图并发校验结束 raw_count=%d own_count=%d valid_count=%d elapsed_ms=%d", len(rawURLs), len(ownRawURLs), len(validURLs), time.Since(validateStartedAt).Milliseconds())
 
 	configuredScreenshotCount := ScreenshotCountFromConfig(deps.RootConfig)
 	_, isBDInfo, _ := processingmedia.ValidateMediaInfoFormat(reviewData.Mediainfo)
@@ -621,8 +544,11 @@ func repairScreenshotsDuringFetch(
 	}
 
 	rebuildReason := "截图缺失或失效"
-	if !hasHDR {
+	switch {
+	case !hasHDR:
 		rebuildReason = "种子不是 HDR"
+	case len(validURLs) == 0 && len(rawURLs) > 0:
+		rebuildReason = "源站截图不是本站图床"
 	}
 	logx.Warnf(
 		fetchRepairScreenshotLogModule,
@@ -642,12 +568,12 @@ func repairScreenshotsDuringFetch(
 		"content_name":   strings.TrimSpace(contentName),
 		"current_images": reviewData.Screens,
 	}
-	// 截图决策前先确保 MediaInfo 就绪：源站抓出的 MediaInfo 若判不出中文字幕，
-	// 触发一次媒体信息刷新（同步），拿到新 MediaInfo 后再判定中文字幕，从而决定人工选图还是自动截图。
-	resolvedMedia := ensureScreenshotMediaReady(taskID, seedID, savePath, downloaderID, torrentNameForPath, contentName, reviewData, deps)
+	// 媒体文本已由步骤 3（resolveFetchMediaText）统一就绪，这里直接复用，
+	// 不再在截图任务内部按需刷新，避免两路各自触发一次提取。
+	resolvedMedia := strings.TrimSpace(reviewData.Mediainfo)
 	sourceInfo := map[string]any{
 		"main_title": strings.TrimSpace(contentName),
-		"mediainfo":  strings.TrimSpace(resolvedMedia),
+		"mediainfo":  resolvedMedia,
 	}
 	usePendingReview, previewDecisionErr := ShouldUseScreenshotPreview(ScreenshotGenerateInput{
 		Payload:     payload,
@@ -697,78 +623,75 @@ func repairScreenshotsDuringFetch(
 		return processingshared.ScreenshotReviewStatusNone, false
 	}
 
+	// 自有图床一张可用截图都没有时，才回头校验源站第三方截图作为最后兜底：
+	// 重建失败还硬丢图会让简介彻底没图，宁可保留并明确告警。
+	if fallback := filterReachableImageURLsConcurrently(excludeImageURLs(rawURLs, ownRawURLs), fetchScreenshotValidateWorker); len(fallback) > 0 {
+		reviewData.Screens = ToBBCodeImages(fallback)
+		logx.Warnf(fetchRepairScreenshotLogModule, "截图自动重建失败，最后兜底沿用源站第三方截图 count=%d err=%v", len(fallback), err)
+		emitLog(deps, taskID, "修复截图", "截图重建失败，已回退沿用源站截图（非本站图床）", "warning")
+		return processingshared.ScreenshotReviewStatusNone, false
+	}
+
 	logx.Warnf(fetchRepairScreenshotLogModule, "截图自动重建失败且无可用回退截图 err=%v", err)
 	emitLog(deps, taskID, "修复截图", "截图自动重建失败，未获得可用截图", "warning")
 	return processingshared.ScreenshotReviewStatusNone, false
 }
 
-// ensureScreenshotMediaReady 确保截图决策前媒体文本（MediaInfo/BDInfo）就绪。
-// 参数/返回：返回最终用于判断中文字幕的媒体文本（优先重新获取的 MediaInfo，失败回退源站抓取版）。
-// 行为：
+// resolveFetchMediaText 在抓取阶段把「用于判定中文字幕/HDR/标签的媒体文本」一次性就绪。
+// 参数/返回：返回最终可用的 MediaInfo/BDInfo 文本（优先本次刷新结果，失败回退源站抓取值）。
+// 失败场景：刷新回调未注册、刷新失败、未产出有效文本时回退现有文本，不返回错误。
+// 副作用：可能触发一次同步媒体提取（本地 ffprobe 或盒子代理）并写库；蓝光会启动 BDInfo 后台任务。
+//
+// 单飞的原因：截图决策（中文字幕）、标签（HDR/音轨语种）与编码/媒介纠偏都依赖同一份媒体文本。
+// 之前由截图任务内部按需刷新，流程重排后若两路各自刷新，会重复提取、互相覆盖 mediainfo，
+// 甚至重复触发 BDInfo 任务，因此收敛为流程里的一个独立步骤。
 //   - 现有 MediaInfo 已能明确判断中文字幕 → 直接返回，不额外刷新。
-//   - 现有 MediaInfo 判不出中文字幕（缺失/无中文标记）→ 触发一次同步刷新拿新 MediaInfo。
-//   - 刷新返回蓝光（bdinfo_async.processing）→ 不阻塞，返回现有文本（蓝光由 BDInfo 完成回调触发后续决策）。
+//   - 现有 MediaInfo 判不出中文字幕（缺失/无中文标记）→ 触发一次同步刷新。
+//   - 刷新返回蓝光（bdinfo_async.processing）→ 不阻塞，返回现有文本，由 BDInfo 完成回调补全。
 //   - 刷新失败 → 回退源站抓取的 MediaInfo。
-func ensureScreenshotMediaReady(
-	taskID string,
-	seedID string,
-	savePath string,
-	downloaderID string,
-	torrentNameForPath string,
-	contentName string,
-	reviewData *parser.ReviewExtractedData,
-	deps FetchRepairDeps,
-) string {
-	currentMedia := ""
-	if reviewData != nil {
-		currentMedia = strings.TrimSpace(reviewData.Mediainfo)
-	}
-
-	// 已有 MediaInfo 且能明确判断中文字幕，直接复用，避免无谓刷新。
+func resolveFetchMediaText(input ParallelFetchRepairInput, deps FetchRepairDeps) string {
+	currentMedia := strings.TrimSpace(input.ReviewData.Mediainfo)
 	if currentMedia != "" && mediaTextHasChineseSubtitle(currentMedia) {
+		logx.Infof(fetchRepairMediaLogModule, "媒体文本已可判定中文字幕，跳过刷新 task_id=%s", input.TaskID)
 		return currentMedia
 	}
 
-	// 判不出中文字幕（缺失或无中文标记）→ 触发同步刷新。
 	if deps.RefreshMediainfo == nil {
-		logx.Warnf(fetchRepairScreenshotLogModule, "媒体信息刷新回调未注册，沿用源站 MediaInfo 判断 task_id=%s", taskID)
+		logx.Warnf(fetchRepairMediaLogModule, "媒体信息刷新回调未注册，沿用源站 MediaInfo task_id=%s", input.TaskID)
 		return currentMedia
 	}
 
+	seedID := strings.TrimSpace(input.SeedID)
 	refreshPayload := map[string]any{
 		"seed_id":           strings.TrimSpace(seedID),
-		"save_path":         strings.TrimSpace(savePath),
-		"downloader_id":     strings.TrimSpace(downloaderID),
-		"torrent_name":      strings.TrimSpace(torrentNameForPath),
-		"content_name":      strings.TrimSpace(contentName),
+		"save_path":         strings.TrimSpace(input.SavePath),
+		"downloader_id":     strings.TrimSpace(input.DownloaderID),
+		"torrent_name":      strings.TrimSpace(input.TorrentNameForPath),
+		"content_name":      strings.TrimSpace(input.TorrentName),
 		"current_mediainfo": currentMedia,
 	}
 
-	logx.Infof(fetchRepairScreenshotLogModule, "源站 MediaInfo 判不出中文字幕，触发媒体信息刷新 seed_id=%s current_bytes=%d", seedID, len(currentMedia))
+	logx.Infof(fetchRepairMediaLogModule, "媒体文本判不出中文字幕，触发一次刷新 task_id=%s seed_id=%s current_bytes=%d", input.TaskID, seedID, len(currentMedia))
 	refreshResult, statusCode := deps.RefreshMediainfo(refreshPayload)
 	if statusCode != 200 {
-		logx.Warnf(fetchRepairScreenshotLogModule, "媒体信息刷新失败，回退源站 MediaInfo 判断 seed_id=%s status=%d", seedID, statusCode)
+		logx.Warnf(fetchRepairMediaLogModule, "媒体信息刷新失败，回退源站 MediaInfo task_id=%s status=%d", input.TaskID, statusCode)
 		return currentMedia
 	}
 
-	// 蓝光资源：MediaInfo 转 BDInfo 后台任务，本次不阻塞，返回现有文本。
 	if bdInfoAsync, ok := refreshResult["bdinfo_async"].(map[string]any); ok {
 		if strings.TrimSpace(toStringAny(bdInfoAsync["bdinfo_status"], "")) == "processing" {
-			logx.Infof(fetchRepairScreenshotLogModule, "蓝光资源转 BDInfo 后台任务，截图决策由 BDInfo 完成回调触发 seed_id=%s", seedID)
+			logx.Infof(fetchRepairMediaLogModule, "蓝光资源转 BDInfo 后台任务，本轮沿用现有媒体文本 task_id=%s", input.TaskID)
 			return currentMedia
 		}
 	}
 
 	newMedia := strings.TrimSpace(toStringAny(refreshResult["mediainfo"], ""))
 	if newMedia == "" {
-		logx.Warnf(fetchRepairScreenshotLogModule, "媒体信息刷新未返回有效文本，回退源站 MediaInfo seed_id=%s", seedID)
+		logx.Warnf(fetchRepairMediaLogModule, "媒体信息刷新未返回有效文本，回退源站 MediaInfo task_id=%s", input.TaskID)
 		return currentMedia
 	}
 
-	if reviewData != nil {
-		reviewData.Mediainfo = newMedia
-	}
-	logx.Infof(fetchRepairScreenshotLogModule, "媒体信息刷新完成，使用新 MediaInfo 判断中文字幕 seed_id=%s new_bytes=%d has_chinese=%t", seedID, len(newMedia), mediaTextHasChineseSubtitle(newMedia))
+	logx.Infof(fetchRepairMediaLogModule, "媒体信息刷新完成 task_id=%s new_bytes=%d has_chinese=%t", input.TaskID, len(newMedia), mediaTextHasChineseSubtitle(newMedia))
 	return newMedia
 }
 

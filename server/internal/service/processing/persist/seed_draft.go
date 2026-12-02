@@ -148,6 +148,11 @@ func (d *SeedDraft) ApplyRepairResult(result processingrepair.ParallelFetchRepai
 	d.Body = strings.TrimSpace(result.ReviewData.Body)
 	d.Screenshots = strings.TrimSpace(result.ReviewData.Screens)
 	d.ScreenshotReviewStatus = strings.TrimSpace(result.ScreenshotReviewStatus)
+	// 媒体文本：修复阶段可能已同步提取到比源站更新的 MediaInfo/BDInfo，
+	// 这里带回落库，避免落库后再触发一次重复提取。
+	if media := strings.TrimSpace(result.ReviewData.Mediainfo); media != "" {
+		d.Mediainfo = media
+	}
 
 	d.IMDbLink = strings.TrimSpace(result.IMDbLink)
 	d.DoubanLink = strings.TrimSpace(result.DoubanLink)

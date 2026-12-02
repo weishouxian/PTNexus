@@ -3,6 +3,24 @@
     <el-tabs v-model="activeTab" type="border-card" class="details-tabs">
       <el-tab-pane label="主要信息" name="main">
         <div class="main-info-container">
+          <!-- 发布前提醒：季集/类型冲突、标题中文、缺完结、参数与标题组件不一致、来源/年份/豆瓣为空 -->
+          <el-alert
+            v-if="detailWarnings.length > 0"
+            type="warning"
+            show-icon
+            :closable="false"
+            class="detail-warnings-alert"
+          >
+            <template #title>
+              发布前提醒（{{ detailWarnings.length }} 项，仅提示不影响继续编辑）
+            </template>
+            <ul class="detail-warnings-list">
+              <li v-for="warning in detailWarnings" :key="warning.key">
+                <span class="detail-warnings-list__label">{{ warning.label }}</span>
+                <span class="detail-warnings-list__text">{{ warning.message }}</span>
+              </li>
+            </ul>
+          </el-alert>
           <div class="full-width-form-column">
             <el-form label-position="top" class="fill-height-form">
               <div class="title-section">
@@ -638,6 +656,7 @@ import { Close, Monitor, Refresh, WarningFilled, Headset } from '@element-plus/i
 import { useCrossSeedPanelContext } from './crossSeedPanelContext'
 import MediaInfoSummaryCard from './MediaInfoSummaryCard.vue'
 import { findChineseChars } from '@/utils/titleCharset'
+import { buildCrossSeedWarnings } from '@/utils/crossSeedWarnings'
 
 const {
   activeTab,
@@ -695,5 +714,18 @@ const filteredTypeMappings = computed(() =>
   Object.fromEntries(
     Object.entries(reverseMappings.value.type).filter(([value]) => value !== 'category.animation'),
   ),
+)
+
+// 发布前提醒：只做提示不拦截，口径见 utils/crossSeedWarnings.ts。
+const detailWarnings = computed(() =>
+  buildCrossSeedWarnings({
+    originalTitle: torrentData.value.original_main_title,
+    doubanLink: torrentData.value.douban_link,
+    poster: torrentData.value.intro?.poster,
+    screenshots: torrentData.value.intro?.screenshots,
+    titleComponents: torrentData.value.title_components || [],
+    standardized: torrentData.value.standardized_params,
+    reverseMappings: reverseMappings.value,
+  }),
 )
 </script>

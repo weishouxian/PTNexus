@@ -64,7 +64,9 @@ func BuildUploadDescription(siteCode string, uploadData map[string]any) string {
 
 	statement := pickDescriptionSection(uploadData, intro, "statement")
 	poster := pickDescriptionSection(uploadData, intro, "poster")
-	body := pickDescriptionSection(uploadData, intro, "body")
+	// 截断必须只作用在正文上：源站正文里常自带「Quote:/【影片参数】/更多视频截图」段，
+	// 若留到最后对拼接结果统一截断，会把紧随其后拼进来的 MediaInfo 块与截图一并删掉。
+	body := TrimDescriptionAtMovieParams(pickDescriptionSection(uploadData, intro, "body"))
 	screenshots := pickDescriptionSection(uploadData, intro, "screenshots")
 	mediainfo := strings.TrimSpace(toStringAny(uploadData["mediainfo"], ""))
 
@@ -92,7 +94,7 @@ func BuildUploadDescription(siteCode string, uploadData map[string]any) string {
 func buildPTerClubUploadDescription(uploadData map[string]any, intro map[string]any) string {
 	statement := pickDescriptionSection(uploadData, intro, "statement")
 	poster := pickDescriptionSection(uploadData, intro, "poster")
-	body := pickDescriptionSection(uploadData, intro, "body")
+	body := TrimDescriptionAtMovieParams(pickDescriptionSection(uploadData, intro, "body"))
 	screenshots := pickDescriptionSection(uploadData, intro, "screenshots")
 	mediainfo := strings.TrimSpace(toStringAny(uploadData["mediainfo"], ""))
 	bdinfo := strings.TrimSpace(toStringAny(uploadData["bdinfo"], ""))
@@ -151,7 +153,7 @@ func buildPTerClubBDInfoBlock(mediaText string) string {
 func buildYemaPTUploadDescription(uploadData map[string]any, intro map[string]any) string {
 	statement := pickDescriptionSection(uploadData, intro, "statement")
 	poster := pickDescriptionSection(uploadData, intro, "poster")
-	body := pickDescriptionSection(uploadData, intro, "body")
+	body := TrimDescriptionAtMovieParams(pickDescriptionSection(uploadData, intro, "body"))
 	screenshots := pickDescriptionSection(uploadData, intro, "screenshots")
 
 	parts := make([]string, 0, 4)

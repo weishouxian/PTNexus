@@ -7,8 +7,12 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/pt-nexus/server/internal/platform/logx"
 	"gorm.io/gorm"
 )
+
+// siteLogModule 是站点相关仓储日志的模块名（与页面/功能名对齐，便于按模块筛日志）。
+const siteLogModule = "站点管理"
 
 type SiteRepository struct {
 	store *Store
@@ -392,12 +396,34 @@ func (r *SiteRepository) siteExists(siteID int64) (bool, error) {
 	return count > 0, nil
 }
 
+// DeleteSite 按主键删除站点，并联动清理以「站点代码」为唯一键的关联数据。
+//
+// 参数/返回：siteID 为 sites.id；返回是否真的删掉了一行。
+// 失败场景：读取站点代码失败或删除失败时返回 error。
+// 副作用：删除 sites 一行；同时删除 site_signin_caps 中同代码的签到能力行。
+//
+// 为什么要联动：site_signin_caps 以站点代码（不是 id）为唯一键，站点删掉后那一行就成了孤儿 ——
+// 接口虽然会按站点表过滤，但库里会一直留着「已删除的站还能签到」的记录，重新加同名站点时
+// 还会带着旧的签到结论和累计统计，容易误导。清理失败只记日志、不影响删除结果，
+// 因为站点本身已经删掉了，报错返回会让前端以为删除没成功。
 func (r *SiteRepository) DeleteSite(siteID int64) (bool, error) {
+	var code string
+	if err := r.store.DB.Table("sites").Where("id = ?", siteID).Limit(1).Pluck("site", &code).Error; err != nil {
+		return false, err
+	}
 	result := r.store.DB.Exec("DELETE FROM sites WHERE id = ?", siteID)
 	if result.Error != nil {
 		return false, result.Error
 	}
-	return result.RowsAffected > 0, nil
+	if result.RowsAffected == 0 {
+		return false, nil
+	}
+	if trimmed := strings.TrimSpace(code); trimmed != "" {
+		if err := r.store.DB.Exec("DELETE FROM site_signin_caps WHERE site_code = ?", trimmed).Error; err != nil {
+			logx.Warnf(siteLogModule, "清理站点签到能力记录失败 site=%s err=%v", trimmed, err)
+		}
+	}
+	return true, nil
 }
 
 func (r *SiteRepository) UpdateSiteCookie(nickname, cookie string) (bool, error) {

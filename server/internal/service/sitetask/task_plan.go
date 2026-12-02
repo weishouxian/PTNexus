@@ -144,6 +144,15 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 			}
 		}
 	}
+	// 签到能力在独立表里：计划列表判断「签到任务是否还在」必须用它，不能用任务快照的兼容列。
+	caps := map[string]repository.SiteSigninCap{}
+	if s.capRepo != nil {
+		if items, err := s.capRepo.List(); err == nil {
+			for _, item := range items {
+				caps[strings.ToLower(strings.TrimSpace(item.SiteCode))] = item
+			}
+		}
+	}
 
 	now := time.Now()
 	rows := make([]TaskPlanRow, 0, len(configs))
@@ -194,8 +203,9 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 		// 从站点快照里补当前状态（找不到说明任务可能已下架）。
 		if state, ok := states[strings.ToLower(config.SiteCode)]; ok {
 			key := planKeyOf(config.TaskID, config.TaskName)
-			// 内置动作（刮刮乐）不在快照里，要靠 mergeBuiltinTasks 现拼才能匹配上。
-			for _, task := range mergeBuiltinTasks(config.SiteCode, decodeTasks(state.TasksJSON)) {
+			signin := signinSnapshotFor(caps[strings.ToLower(config.SiteCode)], state)
+			// 内置动作（刮刮乐 / 每日签到）不在快照里，要靠 mergeSiteTasks 现拼才能匹配上。
+			for _, task := range mergeSiteTasks(signin, state, decodeTasks(state.TasksJSON)) {
 				if planKey(task) != key {
 					continue
 				}
@@ -211,6 +221,23 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 		rows = append(rows, row)
 	}
 	return rows, nil
+}
+
+// validateSigninPlan 在保存签到计划前按站点真实能力把关。
+//
+// 为什么要在保存时挡：不是所有站点都有签到。探不到入口的站点在「站点任务」里连签到行都不展示，
+// 正常点击进不来；这里挡的是直接调接口、以及站点改版后能力降级但旧计划还留着的情况 ——
+// 否则用户会在列表里看到一个每天刷红的签到计划，却不知道是自己那个站根本没有签到。
+func (s *Service) validateSigninPlan(target siteTarget, taskID string) error {
+	if !isSigninPlan(taskID) {
+		return nil
+	}
+	// 签到能力由静态清单决定（signin_targets.go）：清单里没有这个站就不允许建签到计划，
+	// 免得计划每天跑一轮都只记「未配置签到页」。
+	if _, ok := signinSpecFor(target.SiteCode); !ok {
+		return fmt.Errorf("该站点未配置签到页，无法设置签到计划（请先在 signin_targets.go 里补充签到入口）")
+	}
+	return nil
 }
 
 // shouldRunImmediately 判断本次保存是否应该「立即执行第 1 次」。
@@ -288,6 +315,9 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 	taskID := strings.TrimSpace(input.TaskID)
 	if taskID == "" {
 		taskID = planKeyOf("", input.TaskName)
+	}
+	if err := s.validateSigninPlan(target, taskID); err != nil {
+		return TaskPlanRow{}, err
 	}
 	config, err := s.configRepo.Get(target.SiteCode, taskID)
 	if err != nil {
@@ -586,11 +616,15 @@ func (s *Service) runTaskPlans(ctx context.Context, target siteTarget, plans []r
 
 	// 内置动作（站点的活动接口，例如 HDvideo 刮刮乐、音乐乌托邦幸运大转盘）不依赖任务页：
 	// 先按类型单独跑掉，剩下的计划再走「抓任务页 → 逐个领取」的原流程。
+	// 每日签到也走这条旁路：它压根不需要任务页，探测不到签到入口的站点还要在旁路里降级成 none。
+	signinPlans := make([]repository.SiteTaskConfig, 0, 1)
 	scratchPlans := make([]repository.SiteTaskConfig, 0, 1)
 	drawPlans := make([]repository.SiteTaskConfig, 0, 1)
 	rest := make([]repository.SiteTaskConfig, 0, len(plans))
 	for _, plan := range plans {
 		switch {
+		case isSigninPlan(plan.TaskID):
+			signinPlans = append(signinPlans, plan)
 		case isScratchPlan(plan.TaskID):
 			scratchPlans = append(scratchPlans, plan)
 		case isLuckyDrawPlan(plan.TaskID):
@@ -598,6 +632,9 @@ func (s *Service) runTaskPlans(ctx context.Context, target siteTarget, plans []r
 		default:
 			rest = append(rest, plan)
 		}
+	}
+	if len(signinPlans) > 0 {
+		s.runSigninPlans(ctx, target, base, signinPlans, trigger)
 	}
 	if len(scratchPlans) > 0 {
 		s.runScratchPlans(ctx, target, base, scratchPlans, trigger)
@@ -899,6 +936,12 @@ func (s *Service) finishPlan(plan repository.SiteTaskConfig, trigger, status, me
 func (s *Service) saveSiteSnapshot(state repository.SiteTaskState, target siteTarget, path string, tasks []Task, extraErr string) {
 	if s == nil || s.stateRepo == nil {
 		return
+	}
+	// 重新读一次最新行再写：同一轮里签到已经先写过 signin_* 列，
+	// 用调用方手里的旧 state 全量 Save 会把这些结论覆盖回旧值（签到能力忽有忽无）。
+	// 站点行不存在时（首次执行）读回来是空结构，就用传入的 state 走新建。
+	if latest, err := s.stateRepo.GetBySiteCode(target.SiteCode); err == nil && latest.ID > 0 {
+		state = latest
 	}
 	state.SiteCode = target.SiteCode
 	state.Nickname = firstNonEmptyText(target.Nickname, state.Nickname)

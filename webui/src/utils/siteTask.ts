@@ -28,6 +28,24 @@ export type SiteTaskItem = {
   fields?: Record<string, string>
 }
 
+/**
+ * 站点签到能力快照。
+ *
+ * 签到入口由后端静态清单（signin_targets.go）决定，不再探测：
+ * attendance 已配置签到页 / none 没有配置（前端只负责展示）。
+ */
+export type SiteSigninState = {
+  support: 'attendance' | 'none' | ''
+  status: 'signed' | 'unsigned' | 'unknown' | ''
+  /** 签到页路径（如 /attendance.php，接口型站点为 API 路径）。 */
+  path: string
+  message: string
+  /** 后端直出的中文文案（可签到 / 今日已签到 / 无签到）。 */
+  label: string
+  checked_at: string
+  last_sign_at: string
+}
+
 /** 站点行：该站有哪些任务、上次抓取结果。 */
 export type SiteTaskRow = {
   site_code: string
@@ -44,6 +62,50 @@ export type SiteTaskRow = {
   plan_count: number
   running: boolean
   tasks: SiteTaskItem[]
+  signin: SiteSigninState
+}
+
+/** 当日签到汇总里的一条站点记录。 */
+export type SigninSiteBrief = {
+  site_code: string
+  nickname: string
+  /** signed 已签到 / failed 失败 / pending 还没签 */
+  status: 'signed' | 'failed' | 'pending'
+  message: string
+  at: string
+}
+
+/**
+ * 当日签到汇总。
+ *
+ * 数字与站点列表都由后端算好（口径：当天日志以最后一条为准），
+ * 前端只负责展示，避免两边各写一套「什么算成功」。
+ */
+export type SigninDaySummary = {
+  date: string
+  total: number
+  success: number
+  failed: number
+  pending: number
+  success_sites: SigninSiteBrief[]
+  failed_sites: SigninSiteBrief[]
+  pending_sites: SigninSiteBrief[]
+  /** 直出的一句话：签到成功 10 个站，失败 2 个站（织梦、星陨阁） */
+  text: string
+  generated_at: string
+}
+
+/** 一键建签到计划的结果。 */
+export type SigninPlanBatchResult = {
+  created: number
+  updated: number
+  kept: number
+  no_support: number
+  no_cookie: number
+  failed: { site_code: string; nickname: string; reason: string }[]
+  window_start: string
+  window_end: string
+  message: string
 }
 
 /** 任务计划行（已设置任务）。 */

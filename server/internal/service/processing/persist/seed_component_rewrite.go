@@ -177,6 +177,38 @@ func RewriteSeedTitleComponentsByMediaInfo(
 	return true, true, result.IsBDInfo
 }
 
+// StandardParamsUpdatesFromMediaText 用媒体文本推断 video_codec/audio_codec/resolution，返回需要更新的字段。
+// 参数/返回：row 为 seed_parameters 当前行，mediaInfoText 为 MediaInfo/BDInfo 文本；返回与现有值不同的字段（可能为空）。
+// 失败场景：推断为空或为 .other 时跳过该字段；row 为空时返回空 map。
+// 副作用：无。
+//
+// 背景：MediaInfo 链路在 mediainfo_refresh.go 的 AfterPersist 里会回写这三个字段，
+// 而原盘走 BDInfo 异步回调（bdinfo_callbacks.go），此前只回写标题组件与媒介，
+// 导致原盘的 video_codec/audio_codec/resolution 一直停在源站抓取值。
+func StandardParamsUpdatesFromMediaText(row map[string]any, mediaInfoText string) map[string]any {
+	updates := map[string]any{}
+	if len(row) == 0 {
+		return updates
+	}
+	title := strings.TrimSpace(toStringSimple(row["title"]))
+	if title == "" {
+		title = strings.TrimSpace(toStringSimple(row["name"]))
+	}
+	body := strings.TrimSpace(toStringSimple(row["body"]))
+	inferred := parser.InferStandardizedValues(title, strings.TrimSpace(mediaInfoText), body)
+	for _, key := range []string{"video_codec", "audio_codec", "resolution"} {
+		candidate := strings.TrimSpace(inferred[key])
+		if candidate == "" || strings.HasSuffix(candidate, ".other") {
+			continue
+		}
+		if strings.TrimSpace(toStringSimple(row[key])) == candidate {
+			continue
+		}
+		updates[key] = candidate
+	}
+	return updates
+}
+
 func toStringSimple(value any) string {
 	switch typed := value.(type) {
 	case string:

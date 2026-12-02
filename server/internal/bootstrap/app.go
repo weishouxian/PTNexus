@@ -217,7 +217,9 @@ func NewApp() (*App, error) {
 	// 自动领取任务：按站点读取 /task.php 任务列表并领取可领取的任务，计划由用户逐站设置。
 	siteTaskRepo := repository.NewSiteTaskRepository(store)
 	siteTaskConfigRepo := repository.NewSiteTaskConfigRepository(store)
-	siteTaskService := sitetask.NewService(siteRepo, siteTaskRepo, siteTaskConfigRepo)
+	// 签到执行历史单独一张表：任务快照会被抓取重写/清空，签到结果要能留得住。
+	siteSigninCapRepo := repository.NewSiteSigninCapRepository(store)
+	siteTaskService := sitetask.NewService(siteRepo, siteTaskRepo, siteTaskConfigRepo, siteSigninCapRepo)
 	siteTaskHandler := handler.NewSiteTaskHandler(siteTaskService)
 	siteTaskScheduler := sitetask.NewScheduler(siteTaskService)
 	siteTaskScheduler.Start()
@@ -512,6 +514,14 @@ func registerRoutes(
 		sitesAPI.GET("/tasks/logs", siteTaskHandler.Logs)
 		// 清空执行日志：POST /tasks/logs/clear（body 带筛选条件，全空则清空整表）。
 		sitesAPI.POST("/tasks/logs/clear", siteTaskHandler.ClearLogs)
+		// 每日签到：签到入口由 signin_targets.go 的静态清单决定，不做能力探测。
+		// 直接执行（/tasks/signin/run）或建计划（/tasks/signin/plans），都是异步，
+		// 前端轮询 GET /tasks 看 signin 字段。
+		sitesAPI.POST("/tasks/signin/run", siteTaskHandler.SigninNow)
+		// 一键给「已配置签到页」的站点建每日签到计划（默认 08:00 + 随机延后 10 分钟）。
+		sitesAPI.POST("/tasks/signin/plans", siteTaskHandler.CreateSigninPlans)
+		// 当日签到汇总：成功/失败/待签各多少站，失败站点带原因（query date=YYYY-MM-DD）。
+		sitesAPI.GET("/tasks/signin/summary", siteTaskHandler.SigninSummary)
 	}
 
 	configAPI := engine.Group("/api/config")

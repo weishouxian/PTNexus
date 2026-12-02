@@ -44,6 +44,18 @@ type SiteTaskState struct {
 	TasksJSON      string `json:"-" gorm:"column:tasks_json;type:text"`
 	TasksFetchedAt string `json:"tasks_fetched_at" gorm:"column:tasks_fetched_at;size:32"`
 
+	// 签到能力：签到入口由 sitetask/signin_targets.go 的静态清单决定（口径见 sitetask/signin.go）。
+	//   SigninSupport: attendance（已配置签到页）/ none（未配置）
+	//   SigninStatus:  signed（今日已签）/ unsigned（可签）/ unknown
+	// 老库升级后可能残留历史值（task / unknown），读取时一律归一到上面两档。
+	// 这两列与任务快照同表：签到是站点级能力，一行一个站，不需要再开一张表。
+	SigninSupport   string `json:"signin_support" gorm:"column:signin_support;size:16"`
+	SigninPath      string `json:"signin_path" gorm:"column:signin_path;size:64"`
+	SigninStatus    string `json:"signin_status" gorm:"column:signin_status;size:16"`
+	SigninMessage   string `json:"signin_message" gorm:"column:signin_message;size:512"`
+	SigninCheckedAt string `json:"signin_checked_at" gorm:"column:signin_checked_at;size:32"`
+	SigninLastAt    string `json:"signin_last_at" gorm:"column:signin_last_at;size:32"`
+
 	CreatedAt string `json:"created_at" gorm:"column:created_at;size:32"`
 	UpdatedAt string `json:"updated_at" gorm:"column:updated_at;size:32"`
 }

@@ -304,8 +304,11 @@ func extractRawTagsFromMediaText(mediaText string, isBDInfo bool) []string {
 		for _, sec := range sections {
 			switch sec.Name {
 			case "Audio":
-				lang := detectLanguageInSection(sec.Lines)
-				applyLanguageTag(&tags, lang)
+				// 收集该段全部语种：一条 Audio 段里可能同时出现 `Title: 国语` 与 `Language: zh`，
+				// 只取首个命中会漏掉后续语种线索（多音轨种子尤其明显）。
+				for _, lang := range detectLanguagesInMediaInfoAudioSection(sec.Lines) {
+					applyLanguageTag(&tags, lang)
+				}
 			case "Text":
 				applySubtitleTagsFromTextSection(&tags, sec.Lines)
 			}
@@ -441,7 +444,7 @@ func applyBDInfoSubtitleTags(tags *[]string, lines []string) {
 	}
 	for _, line := range lines {
 		lower := strings.ToLower(line)
-		if containsAnySubstring(lower, []string{"chinese", "简体", "繁体", "chs", "cht", "中字"}) {
+		if isChineseSubtitleLanguageValue(lower) {
 			*tags = appendUniqueStringLocal(*tags, "中字")
 		}
 		if strings.Contains(lower, "english") {
@@ -450,29 +453,17 @@ func applyBDInfoSubtitleTags(tags *[]string, lines []string) {
 	}
 }
 
-func detectLanguageInSection(lines []string) string {
-	if len(lines) == 0 {
-		return ""
-	}
-	for _, line := range lines {
-		lower := strings.ToLower(line)
-		if strings.Contains(lower, "title") && strings.Contains(lower, ":") {
-			value := strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-			if lang := detectLanguageByKeyword(strings.ToLower(value)); lang != "" {
-				return lang
-			}
-		}
-		if strings.HasPrefix(lower, "language") && strings.Contains(lower, ":") {
-			value := strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
-			if lang := detectLanguageByKeyword(strings.ToLower(value)); lang != "" {
-				return lang
-			}
-		}
-	}
-	return ""
-}
-
 func detectLanguageByKeyword(lowerText string) string {
+	// ISO 639 的 zh / zho / chi 都代表中文：MediaInfo 里极常见 `Language: zh-CN`、`Language: zho`，
+	// 而下面的关键词表只有 chinese / mandarin / 中文，会把这些音轨漏判成「无中文音轨」。
+	// 先做前缀判定，避免 `zh` 作为子串误伤其它语种名称。
+	normalized := strings.TrimSpace(lowerText)
+	switch {
+	case normalized == "zh", normalized == "zho", normalized == "chi",
+		strings.HasPrefix(normalized, "zh-"), strings.HasPrefix(normalized, "zh_"):
+		return "国语"
+	}
+
 	type rule struct {
 		lang     string
 		keywords []string
@@ -572,7 +563,8 @@ func splitMediaInfoOrBDInfoSections(text string, isBDInfo bool) []mediaInfoSecti
 }
 
 // detectLanguagesInMediaInfoAudioSection 收集 MediaInfo 单个 Audio 段中出现的全部语种。
-// 与 detectLanguageInSection 的差异：后者遇到首个命中即返回，会漏掉多音轨段的其余语种。
+// 与「取首个命中即返回」的老做法不同：一段里可能同时有 `Title: 国语` 与 `Language: zh`，
+// 只取第一个会漏掉其余语种线索。
 func detectLanguagesInMediaInfoAudioSection(lines []string) []string {
 	languages := make([]string, 0, 2)
 	for _, line := range lines {
@@ -670,6 +662,29 @@ func ReconcileHDRTagsWithMediaText(tags []string, mediaText string, isBDInfo boo
 	return result
 }
 
+// isChineseSubtitleLanguageValue 判断字幕轨的语种值是否属于中文（含简繁与 ISO 639 代码）。
+// 参数/返回：value 为 `Language:` / `Title:` 行冒号后的原始值；返回 true 表示中文轨。
+// 失败场景：空值返回 false。
+// 副作用：无。
+//
+// 覆盖 MediaInfo/BDInfo 的常见写法：`Chinese`、`zh`、`zh-CN`、`zh-Hans`、`zho`、`chi`、`简体`、`繁体`、`中文`。
+// 早先只认 chinese/简体/繁体/chs/cht，导致 `Language: zh` 与 `Language: 中文` 的种子漏打「中字」。
+func isChineseSubtitleLanguageValue(value string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(value))
+	if normalized == "" {
+		return false
+	}
+	if containsAnySubstring(normalized, []string{"chinese", "简体", "繁体", "簡體", "繁體", "chs", "cht", "中文", "中字"}) {
+		return true
+	}
+	switch {
+	case normalized == "zh", normalized == "zho", normalized == "chi",
+		strings.HasPrefix(normalized, "zh-"), strings.HasPrefix(normalized, "zh_"):
+		return true
+	}
+	return false
+}
+
 func applySubtitleTagsFromTextSection(tags *[]string, lines []string) {
 	if tags == nil || len(lines) == 0 {
 		return
@@ -684,7 +699,7 @@ func applySubtitleTagsFromTextSection(tags *[]string, lines []string) {
 		}
 		value := strings.TrimSpace(strings.SplitN(line, ":", 2)[1])
 		valueLower := strings.ToLower(value)
-		if containsAnySubstring(valueLower, []string{"chinese", "简体", "繁体", "chs", "cht"}) {
+		if isChineseSubtitleLanguageValue(valueLower) {
 			*tags = appendUniqueStringLocal(*tags, "中字")
 		}
 		if containsAnySubstring(valueLower, []string{"english"}) {

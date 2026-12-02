@@ -1930,6 +1930,33 @@
     margin-bottom: 10px;
   }
 
+  /* 编辑页顶部的「发布前提醒」：只提示不拦截，逐条列出 */
+  .detail-warnings-alert {
+    margin-bottom: 12px;
+
+    .el-alert__content {
+      width: 100%;
+    }
+  }
+
+  .detail-warnings-list {
+    margin: 6px 0 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+
+    li {
+      font-size: 12px;
+      line-height: 1.5;
+    }
+  }
+
+  .detail-warnings-list__label {
+    font-weight: 600;
+    margin-right: 4px;
+  }
+
   /* --- 类型和媒介未选择时的红色提示样式 --- */
   .el-select.is-empty .el-select__wrapper {
     box-shadow: 0 0 0 1px var(--el-color-danger) inset !important;

@@ -95,8 +95,10 @@ var builtinPTGenNodeDefinitions = []PTGenNodeDefinition{
 			if resource == "" {
 				return "", "缺少有效的资源链接"
 			}
+			// douban=1 是豆影的「按豆瓣库反查」开关：不开时只做「豆瓣 → 其它」单向映射，
+			// 传 IMDb/TMDb 只会回 IMDb/TMDB 链接，豆瓣链接恒为空；开启后传 IMDb 可回豆瓣链接。
 			return fmt.Sprintf(
-				"https://doubaninfo.com/api/v1_douban.php?key=%s&url=%s&format",
+				"https://doubaninfo.com/api/v1_douban.php?key=%s&url=%s&format&douban=1",
 				neturl.QueryEscape(key),
 				neturl.QueryEscape(resource),
 			), ""

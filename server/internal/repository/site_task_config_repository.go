@@ -289,6 +289,26 @@ func (r *SiteTaskConfigRepository) QueryLogs(query SiteTaskLogQuery) (SiteTaskLo
 	return page, err
 }
 
+// ListLogsBetween 返回指定任务在时间区间内的全部执行日志（按时间升序，不分页）。
+// 参数/返回：taskID 为空表示不按任务过滤；from/to 为 "YYYY-MM-DD HH:mm:ss"。
+// 失败场景：数据库未初始化返回空列表。
+// 副作用：无（只读）。
+//
+// 为什么要单独一个方法：签到日汇总要「当天全部站点的记录」，
+// 而 QueryLogs 有分页上限（200），站点多、失败重试多时会被截断，汇总就不准了。
+func (r *SiteTaskConfigRepository) ListLogsBetween(taskID, from, to string) ([]SiteTaskLog, error) {
+	if !r.ready() {
+		return nil, nil
+	}
+	tx := r.store.DB.Where("created_at >= ? AND created_at <= ?", from, to)
+	if trimmed := strings.TrimSpace(taskID); trimmed != "" {
+		tx = tx.Where("task_id = ?", trimmed)
+	}
+	var items []SiteTaskLog
+	err := tx.Order("created_at ASC").Order("id ASC").Find(&items).Error
+	return items, err
+}
+
 // applyLogFilter 把查询条件套到日志表上（分页查询与清空共用同一套条件）。
 // 参数/返回：tx 为起始查询，query 为条件；返回套好条件的查询。
 // 失败场景：无。

@@ -5,7 +5,11 @@
         <div class="header-title">
           <h2 class="page-title">自动领取任务</h2>
           <span class="header-hint">
-            按站点读取 <code>/task.php</code>，可对单个任务设置开始时间、间隔与延后
+            按站点读取
+            <code>/task.php</code
+            >，可对单个任务设置开始时间、间隔与延后<template v-if="SIGNIN_TAB_ENABLED"
+              >；签到在「签到」页签里按站点执行</template
+            >
           </span>
         </div>
         <div class="header-actions">
@@ -31,6 +35,9 @@
                 class="search-input"
               />
               <el-switch v-model="showAllSites" size="small" active-text="显示全部站点" />
+              <span v-if="SIGNIN_TAB_ENABLED" class="form-hint inline">
+                签到已独立成「签到」页签：批量签到与每日计划都在那里设置
+              </span>
             </div>
           </div>
 
@@ -453,6 +460,328 @@
                       :disabled="row.running"
                       @change="onTogglePlan(row)"
                     />
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </el-tab-pane>
+
+      <!-- ───────────── 签到 ───────────── -->
+      <!-- 签到是站点级动作，与「任务」不是一回事：批量签到、每日自动签到都在这里，
+           避免在站点任务表里塞一列按钮后既挤又难勾选多个站点。
+           签到入口由后端 signin_targets.go 的静态清单决定，页面不再提供「探测」。
+           当前按需求整体隐藏（v-if=SIGNIN_TAB_ENABLED），代码与后端接口保留。 -->
+      <el-tab-pane v-if="SIGNIN_TAB_ENABLED" name="signin">
+        <template #label>
+          签到
+          <el-badge
+            v-if="signinPendingCount"
+            :value="signinPendingCount"
+            type="warning"
+            class="tab-badge"
+          />
+        </template>
+        <div class="tab-pane-body">
+          <div class="tab-toolbar glass-card glass-rounded">
+            <div class="toolbar-left">
+              <el-input
+                v-model="signinKeyword"
+                size="small"
+                clearable
+                placeholder="筛选站点"
+                class="search-input"
+              />
+              <el-select v-model="signinSupportFilter" size="small" class="filter-select">
+                <el-option label="只看可签到" value="attendance" />
+                <el-option label="未配置签到页" value="none" />
+                <el-option label="全部站点" value="all" />
+              </el-select>
+              <el-select v-model="signinStatusFilter" size="small" class="filter-select narrow">
+                <el-option label="全部状态" value="" />
+                <el-option label="今日未签" value="unsigned" />
+                <el-option label="今日已签" value="signed" />
+              </el-select>
+              <span v-if="selectedSigninCodes.length" class="form-hint inline"
+                >已选 {{ selectedSigninCodes.length }} 站</span
+              >
+              <el-button
+                v-if="selectedSigninCodes.length"
+                link
+                size="small"
+                @click="clearSigninSelection"
+                >清空选择</el-button
+              >
+            </div>
+            <div class="toolbar-right">
+              <el-button
+                size="small"
+                type="success"
+                plain
+                :disabled="!selectedSigninCodes.length"
+                @click="signinSelected"
+                >立即签到{{
+                  selectedSigninCodes.length ? `（${selectedSigninCodes.length}）` : ''
+                }}</el-button
+              >
+              <el-button size="small" type="primary" plain @click="openBatchSignin"
+                >设置自动签到</el-button
+              >
+            </div>
+          </div>
+
+          <!-- 当日签到汇总：成功/失败/待签各多少站，失败站点直接点名 -->
+          <div class="signin-summary glass-card glass-rounded">
+            <div class="summary-head">
+              <span class="summary-title">今日签到</span>
+              <span class="summary-date">{{ signinSummary?.date || '—' }}</span>
+              <span class="summary-text">{{ signinSummary?.text || '尚未统计' }}</span>
+              <el-button
+                link
+                size="small"
+                :loading="loadingSummary"
+                class="summary-refresh"
+                @click="loadSummary()"
+                >刷新</el-button
+              >
+            </div>
+            <div v-if="signinSummary?.failed_sites?.length" class="summary-row">
+              <span class="summary-label is-fail">失败</span>
+              <el-tooltip
+                v-for="site in signinSummary.failed_sites"
+                :key="site.site_code"
+                :content="site.message || '签到失败'"
+                placement="top"
+              >
+                <el-tag
+                  size="small"
+                  type="danger"
+                  effect="light"
+                  class="summary-tag is-clickable"
+                  @click="filterBySite(site.nickname)"
+                  >{{ site.nickname }}</el-tag
+                >
+              </el-tooltip>
+            </div>
+            <div v-if="signinSummary?.pending_sites?.length" class="summary-row">
+              <span class="summary-label">待签</span>
+              <el-tooltip
+                v-for="site in signinSummary.pending_sites"
+                :key="site.site_code"
+                :content="site.message || '今日尚未签到'"
+                placement="top"
+              >
+                <el-tag
+                  size="small"
+                  type="warning"
+                  effect="plain"
+                  class="summary-tag is-clickable"
+                  @click="filterBySite(site.nickname)"
+                  >{{ site.nickname }}</el-tag
+                >
+              </el-tooltip>
+            </div>
+            <div v-if="signinSummary?.success_sites?.length" class="summary-row">
+              <span class="summary-label is-ok">成功</span>
+              <el-tooltip
+                v-for="site in signinSummary.success_sites.slice(0, 12)"
+                :key="site.site_code"
+                :content="site.message || '签到成功'"
+                placement="top"
+              >
+                <el-tag
+                  size="small"
+                  type="success"
+                  effect="plain"
+                  class="summary-tag is-clickable"
+                  @click="filterBySite(site.nickname)"
+                  >{{ site.nickname }}</el-tag
+                >
+              </el-tooltip>
+              <span v-if="signinSummary.success_sites.length > 12" class="summary-more">
+                等 {{ signinSummary.success_sites.length }} 站
+              </span>
+            </div>
+          </div>
+
+          <div class="table-card glass-card glass-rounded">
+            <div class="card-head">
+              <div class="card-head-left">
+                <span class="card-title">站点签到</span>
+                <span class="card-hint">
+                  共 {{ filteredSigninSites.length }} 站 · 可签到 {{ signinAttendanceCount }} ·
+                  今日待签
+                  {{ signinPendingCount }}
+                </span>
+              </div>
+              <div class="card-head-right">
+                <span class="card-hint">勾选站点后可批量签到 / 设每日自动签到</span>
+              </div>
+            </div>
+
+            <div class="table-body">
+              <el-table
+                v-if="!isMobile"
+                ref="signinTableRef"
+                v-loading="loadingSites"
+                :data="filteredSigninSites"
+                row-key="site_code"
+                border
+                height="100%"
+                size="small"
+                @selection-change="onSigninSelectionChange"
+              >
+                <template #empty>
+                  <el-empty description="当前筛选下没有站点" :image-size="60">
+                    <p class="empty-hint">
+                      签到入口由后端的站点清单决定：清单里没有的站点显示「无签到」，不会被执行。
+                    </p>
+                  </el-empty>
+                </template>
+
+                <el-table-column type="selection" width="44" reserve-selection />
+
+                <el-table-column label="站点" min-width="170">
+                  <template #default="scope">
+                    <div class="site-cell">
+                      <a
+                        :href="signinPageUrl(scope.row) || taskPageUrl(scope.row) || undefined"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        class="site-name site-detail-link"
+                        :title="`在站点打开签到页：${signinPageUrl(scope.row) || taskPageUrl(scope.row) || '未配置站点域名'}`"
+                        >{{ scope.row.nickname || scope.row.site_code }}</a
+                      >
+                      <el-icon v-if="scope.row.running" class="is-loading running-icon">
+                        <Loading />
+                      </el-icon>
+                      <span class="site-code">{{ scope.row.site_code }}</span>
+                    </div>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="签到状态" width="150" align="center">
+                  <template #default="scope">
+                    <el-tooltip
+                      :content="signinTip(scope.row)"
+                      placement="top"
+                      :disabled="!signinTip(scope.row)"
+                    >
+                      <el-tag size="small" effect="light" :type="signinTagType(scope.row)">
+                        {{ scope.row.signin?.label || '无签到' }}
+                      </el-tag>
+                    </el-tooltip>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="上次签到" width="165" align="center">
+                  <template #default="scope">
+                    <span class="time-text">{{ scope.row.signin?.last_sign_at || '—' }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="签到页" width="165" align="center">
+                  <template #default="scope">
+                    <span class="time-text">{{ scope.row.signin?.path || '—' }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="最近检查" width="165" align="center">
+                  <template #default="scope">
+                    <span class="time-text">{{ scope.row.signin?.checked_at || '—' }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="自动签到" min-width="200">
+                  <template #default="scope">
+                    <div v-if="signinPlanMap[scope.row.site_code]" class="plan-cell">
+                      <el-tag
+                        size="small"
+                        effect="light"
+                        :type="signinPlanMap[scope.row.site_code]?.enabled ? 'success' : 'info'"
+                      >
+                        {{ signinPlanMap[scope.row.site_code]?.enabled ? '已启用' : '已暂停' }}
+                      </el-tag>
+                      <span v-if="signinPlanMap[scope.row.site_code]?.next_run_at" class="plan-sub">
+                        下次 {{ signinPlanMap[scope.row.site_code]?.next_run_at }}
+                      </span>
+                    </div>
+                    <span v-else class="muted">未设置</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="操作" width="110" align="center" fixed="right">
+                  <template #default="scope">
+                    <el-button
+                      v-if="canSigninNow(scope.row)"
+                      link
+                      size="small"
+                      type="success"
+                      :disabled="scope.row.running"
+                      @click="signinSite(scope.row)"
+                      >签到</el-button
+                    >
+                    <span v-else class="muted">—</span>
+                  </template>
+                </el-table-column>
+              </el-table>
+
+              <div v-else v-loading="loadingSites" class="mobile-list">
+                <!-- 移动端卡片：勾选框 + 站点 + 状态，批量操作走顶部工具栏 -->
+                <el-empty
+                  v-if="!filteredSigninSites.length"
+                  description="当前筛选下没有站点"
+                  :image-size="60"
+                />
+                <div v-for="row in filteredSigninSites" :key="row.site_code" class="mobile-card">
+                  <div class="mobile-card-head">
+                    <el-checkbox
+                      :model-value="selectedSigninCodes.includes(row.site_code)"
+                      @change="toggleSigninSelect(row.site_code, $event)"
+                    />
+                    <a
+                      :href="signinPageUrl(row) || taskPageUrl(row) || undefined"
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      class="mobile-card-title site-detail-link"
+                      :title="`在站点打开签到页：${signinPageUrl(row) || taskPageUrl(row) || '未配置站点域名'}`"
+                      >{{ row.nickname || row.site_code }}</a
+                    >
+                    <el-icon v-if="row.running" class="is-loading running-icon">
+                      <Loading />
+                    </el-icon>
+                    <el-tag size="small" effect="light" :type="signinTagType(row)">{{
+                      row.signin?.label || '无签到'
+                    }}</el-tag>
+                  </div>
+                  <div class="mobile-meta">
+                    <span>上次签到 {{ row.signin?.last_sign_at || '—' }}</span>
+                    <span>最近检查 {{ row.signin?.checked_at || '—' }}</span>
+                  </div>
+                  <div class="mobile-meta">
+                    <span v-if="signinPlanMap[row.site_code]">
+                      自动签到{{ signinPlanMap[row.site_code]?.enabled ? '已启用' : '已暂停' }}
+                      <template v-if="signinPlanMap[row.site_code]?.next_run_at"
+                        >· 下次 {{ signinPlanMap[row.site_code]?.next_run_at }}</template
+                      >
+                    </span>
+                    <span v-else>自动签到未设置</span>
+                  </div>
+                  <div v-if="row.signin?.message" class="mobile-note">
+                    {{ row.signin.message }}
+                  </div>
+                  <div class="mobile-actions">
+                    <el-button
+                      v-if="canSigninNow(row)"
+                      size="small"
+                      type="success"
+                      plain
+                      :disabled="row.running"
+                      @click="signinSite(row)"
+                      >立即签到</el-button
+                    >
+                    <span v-else class="muted">该站点未配置签到页</span>
                   </div>
                 </div>
               </div>
@@ -975,6 +1304,68 @@
         <el-button type="primary" :loading="configSaving" @click="saveConfig">保存</el-button>
       </template>
     </el-dialog>
+
+    <!-- 每日自动签到：给勾选的站点（或全部可签到站点）建计划，每天固定基准点 + 随机延后 -->
+    <el-dialog
+      v-model="batchVisible"
+      title="设置每日自动签到"
+      width="540px"
+      top="14vh"
+      :fullscreen="isMobile"
+      append-to-body
+    >
+      <el-form label-width="96px">
+        <el-form-item label="作用范围">
+          <el-radio-group v-model="batchForm.scope" size="small">
+            <el-radio-button value="selected" :disabled="!selectedSigninCodes.length">
+              选中站点（{{ selectedSigninCodes.length }}）
+            </el-radio-button>
+            <el-radio-button value="all">全部可签到站点</el-radio-button>
+          </el-radio-group>
+        </el-form-item>
+        <el-form-item label="每天">
+          <el-time-picker
+            v-model="batchForm.time"
+            format="HH:mm"
+            value-format="HH:mm"
+            placeholder="08:00"
+            :clearable="false"
+            class="config-datetime"
+          />
+          <span class="form-hint inline">基准时刻，实际执行在此基础上随机延后</span>
+        </el-form-item>
+        <el-form-item label="随机延后">
+          <el-input-number
+            v-model="batchForm.jitter"
+            :min="0"
+            :max="180"
+            controls-position="right"
+            class="config-number"
+          />
+          <span class="form-hint inline">
+            分钟（0 = 所有站点同一时刻；几十个站同时打卡容易被站点风控）
+          </span>
+        </el-form-item>
+        <el-form-item label="已有计划">
+          <el-switch v-model="batchForm.overwrite" />
+          <span class="form-hint inline"
+            >开启后连已有签到计划一起重置；默认只给还没计划的站点建</span
+          >
+        </el-form-item>
+      </el-form>
+      <el-alert
+        type="info"
+        :closable="false"
+        show-icon
+        title="只处理「后端清单里已配置签到页」的站点：其余站点会被跳过，范围外的站点不会被改动。"
+      />
+      <template #footer>
+        <el-button @click="batchVisible = false">取消</el-button>
+        <el-button type="primary" :loading="batchSaving" @click="submitBatchSignin"
+          >保存计划</el-button
+        >
+      </template>
+    </el-dialog>
   </div>
 </template>
 
@@ -984,7 +1375,13 @@ import axios from 'axios'
 import { Delete, Loading, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import { ElMessage } from '@/utils/uiNotify'
-import type { SiteTaskItem, SiteTaskRow, TaskLogRow, TaskPlanRow } from '@/utils/siteTask'
+import type {
+  SigninDaySummary,
+  SiteTaskItem,
+  SiteTaskRow,
+  TaskLogRow,
+  TaskPlanRow,
+} from '@/utils/siteTask'
 import {
   addMonthsClamped,
   formatDateTime,
@@ -1021,7 +1418,10 @@ const syncViewport = () => {
   isMobile.value = window.innerWidth <= MOBILE_BREAKPOINT
 }
 
-const activeTab = ref<'sites' | 'plans' | 'logs'>('sites')
+// 页签：站点任务 / 已设置任务 / 签到 / 执行日志（签到是站点级动作，单独一页更清楚）。
+// 签到页签当前整体隐藏（功能与后端接口都保留），置 true 即可恢复。
+const SIGNIN_TAB_ENABLED = false
+const activeTab = ref<'sites' | 'plans' | 'signin' | 'logs'>('sites')
 
 const sites = ref<SiteTaskRow[]>([])
 const plans = ref<TaskPlanRow[]>([])
@@ -1029,10 +1429,36 @@ const loadingSites = ref(false)
 const loadingPlans = ref(false)
 const refreshing = ref(false)
 const runningAll = ref(false)
+/** 当日签到汇总（成功/失败/待签站点，后端算好直接展示）。 */
+const signinSummary = ref<SigninDaySummary | null>(null)
+const loadingSummary = ref(false)
+/** 「一键建签到计划」弹窗与提交态。 */
+const batchVisible = ref(false)
+const batchSaving = ref(false)
+const batchForm = ref({
+  /** 作用范围：勾选的站点 / 全部可签到站点。 */
+  scope: 'all' as 'selected' | 'all',
+  /** 基准时刻 HH:mm，默认 8 点（与用户口径一致）。 */
+  time: '08:00',
+  /** 随机延后窗口（分钟），各站点在这一区间内随机取点，避免同一秒一起打卡。 */
+  jitter: 10,
+  /** 是否连已有签到计划一起重置。 */
+  overwrite: false,
+})
 const showAllSites = ref(false)
 const siteKeyword = ref('')
 const planKeyword = ref('')
 const onlyEnabledPlans = ref(false)
+
+// ── 签到页签：站点筛选与多选（批量签到 / 批量设自动签到） ──
+/** 能力筛选：默认只看「可签到」的站点，避免一屏都是「无签到」。 */
+const signinSupportFilter = ref<'attendance' | 'none' | 'all'>('attendance')
+/** 今日状态筛选（signed / unsigned，空 = 全部）。 */
+const signinStatusFilter = ref<'' | 'signed' | 'unsigned'>('')
+const signinKeyword = ref('')
+/** 当前勾选的站点代码；桌面表格与手机卡片共用这一份，动作只认代码。 */
+const selectedSigninCodes = ref<string[]>([])
+const signinTableRef = ref<{ clearSelection: () => void } | null>(null)
 
 const taskSiteCount = computed(() => sites.value.filter(hasTasks).length)
 const runningCount = computed(() => sites.value.filter((row) => row.running).length)
@@ -1069,6 +1495,21 @@ const taskPageUrl = (row: { site_code: string; base_url?: string; task_path?: st
   return found ? siteTaskUrl(found) : ''
 }
 
+/**
+ * 站点签到页地址：base_url + 签到页路径（如 /attendance.php，由后端清单给出）。
+ *
+ * 没有路径时返回空串，调用方回退到任务页，避免给一个必然 404 的链接。
+ */
+const signinPageUrl = (row: SiteTaskRow): string => {
+  const path = (row.signin?.path || '').trim()
+  if (!path) return ''
+  if (/^https?:\/\//i.test(path)) return path
+  let base = (row.base_url || '').trim().replace(/\/+$/, '')
+  if (!base) return ''
+  if (!/^https?:\/\//i.test(base)) base = `https://${base}`
+  return `${base}/${path.replace(/^\/+/, '')}`
+}
+
 const filteredSites = computed(() => {
   const needle = siteKeyword.value.trim().toLowerCase()
   return sites.value.filter((row) => {
@@ -1092,6 +1533,49 @@ const filteredPlans = computed(() => {
       row.task_name.toLowerCase().includes(needle)
     )
   })
+})
+
+/**
+ * 签到页签的站点列表：能力筛选 + 今日状态筛选 + 站名关键字。
+ *
+ * 能力只有两种（attendance / none），后端会把空值归一成 none，
+ * 这里再兜一层，避免字段缺失时整行被筛掉。
+ */
+const filteredSigninSites = computed(() => {
+  const needle = signinKeyword.value.trim().toLowerCase()
+  return sites.value.filter((row) => {
+    const support = row.signin?.support === 'attendance' ? 'attendance' : 'none'
+    if (signinSupportFilter.value !== 'all' && support !== signinSupportFilter.value) return false
+    // unknown（还没执行过）在文案上就是「可签到」，所以也算「今日未签」，否则新站点筛不出来。
+    const status = row.signin?.status || 'unknown'
+    if (signinStatusFilter.value === 'unsigned' && status !== 'unsigned' && status !== 'unknown') {
+      return false
+    }
+    if (signinStatusFilter.value === 'signed' && status !== 'signed') return false
+    if (!needle) return true
+    return (
+      row.nickname.toLowerCase().includes(needle) || row.site_code.toLowerCase().includes(needle)
+    )
+  })
+})
+
+/** 可签到的站点数（签到页签的头部统计）。 */
+const signinAttendanceCount = computed(
+  () => sites.value.filter((row) => row.signin?.support === 'attendance').length,
+)
+
+/** 今日待签站点数：页签角标与表格统计共用，直接取后端汇总口径。 */
+const signinPendingCount = computed(() => signinSummary.value?.pending ?? 0)
+
+/** 站点代码 → 该站的每日签到计划（task_id 固定为 builtin:signin）。 */
+const signinPlanMap = computed<Record<string, TaskPlanRow>>(() => {
+  const map: Record<string, TaskPlanRow> = {}
+  for (const plan of plans.value) {
+    if ((plan.task_id || '').trim().toLowerCase() === 'builtin:signin') {
+      map[plan.site_code] = plan
+    }
+  }
+  return map
 })
 
 // ───────────────────────── 计划执行状态（页面专属展示） ─────────────────────────
@@ -1148,9 +1632,25 @@ const loadPlans = async (silent = false) => {
   }
 }
 
+/** 拉当日签到汇总；失败只提示不阻塞列表（汇总坏了不该让整页不可用）。 */
+const loadSummary = async (silent = false) => {
+  // 签到页签隐藏时不再请求汇总接口，避免页面打开/刷新时白跑一次。
+  if (!SIGNIN_TAB_ENABLED) return
+  if (!silent) loadingSummary.value = true
+  try {
+    const response = await axios.get('/api/sites/tasks/signin/summary')
+    const data = response.data?.data
+    signinSummary.value = data && typeof data === 'object' ? (data as SigninDaySummary) : null
+  } catch (error) {
+    if (!silent) ElMessage.error(`获取签到汇总失败：${errorReason(error)}`)
+  } finally {
+    if (!silent) loadingSummary.value = false
+  }
+}
+
 const reloadAll = async () => {
   refreshing.value = true
-  await Promise.all([loadSites(), loadPlans()])
+  await Promise.all([loadSites(), loadPlans(), loadSummary(true)])
   refreshing.value = false
 }
 
@@ -1170,7 +1670,7 @@ const startPolling = () => {
   stopPolling()
   pollTimer = window.setInterval(async () => {
     pollTicks += 1
-    await Promise.all([loadSites(true), loadPlans(true)])
+    await Promise.all([loadSites(true), loadPlans(true), loadSummary(true)])
     const stillRunning =
       sites.value.some((row) => row.running) || plans.value.some((row) => row.running)
     if (!stillRunning || pollTicks >= 90) {
@@ -1225,6 +1725,146 @@ const runPlan = async (row: TaskPlanRow) => {
   } catch (error) {
     ElMessage.error(`执行失败：${errorReason(error)}`)
   }
+}
+
+// ───────────────────────── 签到能力 ─────────────────────────
+
+/**
+ * 签到标签配色。
+ *
+ * 口径：能签还没签 = 警示（今天该处理了）；今天签完了 = 成功；
+ * 「无签到」用中性色 —— 那不是一个需要处理的问题，标红只会制造焦虑。
+ */
+const signinTagType = (row: SiteTaskRow): 'success' | 'warning' | 'danger' | 'info' | 'primary' => {
+  const signin = row.signin
+  if (!signin || signin.support !== 'attendance') return 'info'
+  if (signin.status === 'signed') return 'success'
+  if (signin.status === 'unsigned') return 'warning'
+  return 'primary'
+}
+
+/** 签到标签的悬浮说明：最近结果 + 上次签到时间 + 最近检查时间。 */
+const signinTip = (row: SiteTaskRow): string => {
+  const signin = row.signin
+  if (!signin) return ''
+  const parts: string[] = []
+  if (signin.path) parts.push(`签到页 ${signin.path}`)
+  if (signin.message) parts.push(signin.message)
+  if (signin.last_sign_at) parts.push(`上次签到 ${signin.last_sign_at}`)
+  if (signin.checked_at) parts.push(`最近检查 ${signin.checked_at}`)
+  return parts.join(' · ')
+}
+
+/** 只有「已配置签到页且今天还没签」才给「签到」按钮。 */
+const canSigninNow = (row: SiteTaskRow): boolean =>
+  row.signin?.support === 'attendance' && row.signin?.status !== 'signed'
+
+// ── 签到页签：多选与批量动作 ──
+
+/** 桌面表格勾选变化：只记站点代码，刷新后仍按代码对齐（表格开了 reserve-selection）。 */
+const onSigninSelectionChange = (rows: SiteTaskRow[]) => {
+  selectedSigninCodes.value = rows.map((row) => row.site_code)
+}
+
+/** 手机卡片的勾选框：手动维护同一份代码列表。 */
+const toggleSigninSelect = (siteCode: string, checked: string | number | boolean) => {
+  const set = new Set(selectedSigninCodes.value)
+  if (checked) {
+    set.add(siteCode)
+  } else {
+    set.delete(siteCode)
+  }
+  selectedSigninCodes.value = Array.from(set)
+}
+
+const clearSigninSelection = () => {
+  selectedSigninCodes.value = []
+  signinTableRef.value?.clearSelection()
+}
+
+const signinSite = async (row: SiteTaskRow) => {
+  try {
+    await axios.post('/api/sites/tasks/signin/run', { site: row.site_code })
+    row.running = true
+    ElMessage.success(`已开始签到：${row.nickname || row.site_code}`)
+    startPolling()
+  } catch (error) {
+    ElMessage.error(`签到失败：${errorReason(error)}`)
+  }
+}
+
+/** 批量签到：只对勾选的站点执行一次（后端异步跑，前端轮询状态）。 */
+const signinSelected = async () => {
+  const codes = [...selectedSigninCodes.value]
+  if (!codes.length) {
+    ElMessage.warning('先在列表里勾选要签到的站点')
+    return
+  }
+  try {
+    const response = await axios.post('/api/sites/tasks/signin/run', { sites: codes })
+    const started = response.data?.data?.started ?? 0
+    ElMessage.success(`已开始签到 ${started} 个站点`)
+    sites.value.forEach((row) => {
+      if (codes.includes(row.site_code)) row.running = true
+    })
+    startPolling()
+  } catch (error) {
+    ElMessage.error(`签到失败：${errorReason(error)}`)
+  }
+}
+
+// ───────────────────────── 每日自动签到（建计划） ─────────────────────────
+
+/** 打开弹窗：有勾选默认只给勾选的站点建，没有勾选就是全部可签到站点。 */
+const openBatchSignin = () => {
+  batchForm.value.scope = selectedSigninCodes.value.length ? 'selected' : 'all'
+  batchVisible.value = true
+}
+
+/** 把 HH:mm 拆成 hour / minute（后端只认数字，省得两边各写一套时间解析）。 */
+const splitClock = (value: string): { hour: number; minute: number } => {
+  const [hourText, minuteText] = (value || '').split(':')
+  const hour = Number(hourText)
+  const minute = Number(minuteText)
+  return {
+    hour: Number.isFinite(hour) ? hour : 8,
+    minute: Number.isFinite(minute) ? minute : 0,
+  }
+}
+
+const submitBatchSignin = async () => {
+  const { hour, minute } = splitClock(batchForm.value.time)
+  const scopedCodes = batchForm.value.scope === 'selected' ? [...selectedSigninCodes.value] : []
+  if (batchForm.value.scope === 'selected' && !scopedCodes.length) {
+    ElMessage.warning('请先在列表里勾选要自动签到的站点')
+    return
+  }
+  batchSaving.value = true
+  try {
+    const payload: Record<string, unknown> = {
+      hour,
+      minute,
+      jitter_minutes: batchForm.value.jitter,
+      overwrite: batchForm.value.overwrite,
+    }
+    // 传了 sites 后端就只动这批站点，范围外的计划保持原样。
+    if (scopedCodes.length) payload.sites = scopedCodes
+    const response = await axios.post('/api/sites/tasks/signin/plans', payload)
+    ElMessage.success(response.data?.message || '已保存签到计划')
+    batchVisible.value = false
+    await Promise.all([loadSites(true), loadPlans(true), loadSummary(true)])
+  } catch (error) {
+    ElMessage.error(`保存签到计划失败：${errorReason(error)}`)
+  } finally {
+    batchSaving.value = false
+  }
+}
+
+/** 点汇总里的站点标签 = 在签到页签按站名筛选（能力筛选放宽到全部，否则无签到的站点筛不出来）。 */
+const filterBySite = (nickname: string) => {
+  signinKeyword.value = nickname || ''
+  signinSupportFilter.value = 'all'
+  signinStatusFilter.value = ''
 }
 
 // ───────────────────────── 站点任务弹窗 ─────────────────────────
@@ -1669,12 +2309,14 @@ const clearTaskFilter = () => {
 const onTabChange = (name: string | number) => {
   if (name === 'logs' && !logs.value.length) void loadLogs()
   if (name === 'plans' && !plans.value.length) void loadPlans()
+  // 签到页签的汇总与站点状态可能被后台计划改过，进来时静默刷新一次。
+  if (name === 'signin') void loadSummary(true)
 }
 
 onMounted(async () => {
   syncViewport()
   window.addEventListener('resize', syncViewport)
-  await Promise.all([loadSites(), loadPlans()])
+  await Promise.all([loadSites(), loadPlans(), loadSummary(true)])
 })
 
 onBeforeUnmount(() => {
@@ -1882,6 +2524,86 @@ onBeforeUnmount(() => {
 
 .site-name {
   font-weight: 600;
+}
+
+/* 签到列：标签 + 行内「签到」文字按钮，窄列也要能换行。 */
+.signin-cell {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+/* 当日签到汇总条：一句人话 + 失败/待签/成功三组站点标签（点标签即按站名筛选）。 */
+.signin-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 14px;
+  flex-shrink: 0;
+  border: 1px solid var(--el-border-color-lighter);
+  background: var(--el-fill-color-blank);
+}
+
+.summary-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.summary-title {
+  font-weight: 600;
+  font-size: 13px;
+}
+
+.summary-date {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.summary-text {
+  font-size: 13px;
+  color: var(--el-text-color-primary);
+}
+
+.summary-refresh {
+  margin-left: auto;
+}
+
+.summary-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.summary-label {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  min-width: 28px;
+}
+
+.summary-label.is-fail {
+  color: var(--el-color-danger);
+}
+
+.summary-label.is-ok {
+  color: var(--el-color-success);
+}
+
+.summary-tag {
+  cursor: default;
+}
+
+.summary-tag.is-clickable {
+  cursor: pointer;
+}
+
+.summary-more {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 /* 站点名即站点任务页入口（新窗口打开）：保持文字观感，hover 才出现下划线。 */

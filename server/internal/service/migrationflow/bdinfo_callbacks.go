@@ -68,6 +68,24 @@ func (s *MigrateService) BDInfoCompleteCallback(payload map[string]any) (map[str
 	)
 	s.recomputeAndPersistTags(hash, torrentID, siteName, strings.TrimSpace(processingshared.ToString(row["save_path"], "")), strings.TrimSpace(processingshared.ToString(row["name"], "")), "BDInfo完成")
 
+	// 原盘补全：BDInfo 是异步任务，抓取阶段拿不到媒体文本，video_codec/audio_codec/resolution
+	// 会停在源站抓取值。这里按 BDInfo 文本重新推断并回写，与 MediaInfo 链路的 AfterPersist 对齐。
+	if updates := processingpersist.StandardParamsUpdatesFromMediaText(row, mediaInfo); len(updates) > 0 {
+		updates["updated_at"] = time.Now().Format("2006-01-02 15:04:05")
+		if err := s.repo.UpdateSeedParameterByKey(hash, torrentID, siteName, updates); err != nil {
+			logx.Warnf(bdinfoTaskLogModule, "BDInfo后处理：标准参数回写失败 seed_id=%s err=%v", seedID, err)
+		} else {
+			logx.Infof(
+				bdinfoTaskLogModule,
+				"BDInfo后处理：标准参数回写完成 seed_id=%s video_codec=%s audio_codec=%s resolution=%s",
+				seedID,
+				strings.TrimSpace(processingshared.ToString(updates["video_codec"], "")),
+				strings.TrimSpace(processingshared.ToString(updates["audio_codec"], "")),
+				strings.TrimSpace(processingshared.ToString(updates["resolution"], "")),
+			)
+		}
+	}
+
 	// 蓝光截图决策钩子：BDInfo 完成产出文本后，据此判断是否有中文字幕。
 	// 若判不出中文字幕，标记截图待人工确认（pending），供审查阶段人工选图；
 	// 命中中文字幕则不改动，维持现状（自动截图直出）。

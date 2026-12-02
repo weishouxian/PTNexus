@@ -31,7 +31,7 @@ func newPlanTestService(t *testing.T) (*Service, *repository.SiteTaskConfigRepos
 	if err := configRepo.Migrate(); err != nil {
 		t.Fatalf("migrate failed: %v", err)
 	}
-	service := NewService(nil, repository.NewSiteTaskRepository(store), configRepo)
+	service := NewService(nil, repository.NewSiteTaskRepository(store), configRepo, repository.NewSiteSigninCapRepository(store))
 	return service, configRepo
 }
 

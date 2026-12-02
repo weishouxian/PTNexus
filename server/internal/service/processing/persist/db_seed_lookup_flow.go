@@ -20,6 +20,7 @@ type DBSeedLookupResult struct {
 	SeedID     string
 
 	SiteName     string
+	TorrentID    string
 	Hash         string
 	Name         string
 	SavePath     string
@@ -46,6 +47,7 @@ func LookupSeedForMigration(input DBSeedLookupInput, repo SeedQueryRepo) (DBSeed
 		Normalized:   normalized,
 		SeedID:       seedID,
 		SiteName:     strings.TrimSpace(toStringAny(normalized["site_name"], siteName)),
+		TorrentID:    strings.TrimSpace(toStringAny(normalized["torrent_id"], torrentID)),
 		Hash:         strings.TrimSpace(toStringAny(normalized["hash"], "")),
 		Name:         strings.TrimSpace(toStringAny(normalized["name"], "")),
 		SavePath:     strings.TrimSpace(toStringAny(normalized["save_path"], "")),

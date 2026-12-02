@@ -1,6 +1,9 @@
 package uploader
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestTrimDescriptionAtMovieParams(t *testing.T) {
 	cases := []struct {
@@ -46,5 +49,81 @@ func TestTrimDescriptionAtMovieParams(t *testing.T) {
 				t.Errorf("TrimDescriptionAtMovieParams(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
+	}
+}
+
+// TestBuildUploadDescriptionKeepsMediaInfoAndScreenshots 回归：正文自带 Quote:/【影片参数】段时，
+// 截断必须只作用在正文上，不能把其后拼接的 MediaInfo 块与截图一起删掉。
+// 背景：TTG 等站的 body 里带「Quote: + 裸 MediaInfo」，旧实现最后对整体拼接结果做截断，
+// 导致发到目标站的简介只剩声明/海报/豆瓣简介（真实事故：zmpt 详情页无 MediaInfo 与截图）。
+func TestBuildUploadDescriptionKeepsMediaInfoAndScreenshots(t *testing.T) {
+	uploadData := map[string]any{
+		"statement":   "[quote]官组作品[/quote]",
+		"poster":      "[img]https://img.example/poster.jpg[/img]",
+		"body":        "◎简　　介\n剧情介绍正文\nQuote:/nGeneral/nVideo: H.264",
+		"mediainfo":   "General\nUnique ID : 123\nVideo: H.264",
+		"screenshots": "[img]https://img3.pixhost.to/images/1_s1.png[/img]\n[img]https://img3.pixhost.to/images/1_s2.png[/img]",
+	}
+
+	desc := BuildUploadDescription("zmpt", uploadData)
+
+	if !strings.Contains(desc, "剧情介绍正文") {
+		t.Error("正文被整体删除了，应保留 Quote: 之前的内容")
+	}
+	if strings.Contains(desc, "Quote:") {
+		t.Error("正文里的 Quote: 段未被截断")
+	}
+	if !strings.Contains(desc, "[quote]General\nUnique ID : 123") {
+		t.Error("MediaInfo 块丢失：截断误伤了拼接在其后的内容")
+	}
+	if got := strings.Count(desc, "pixhost"); got != 2 {
+		t.Errorf("截图数量 = %d，期望 2（截图被截断误删）", got)
+	}
+	if got := strings.Count(desc, "[img]"); got != 3 {
+		t.Errorf("[img] 数量 = %d，期望 3（1 海报 + 2 截图）", got)
+	}
+	if got := strings.Count(desc, "General"); got != 1 {
+		t.Errorf("General 出现 %d 次，期望 1（正文裸 MediaInfo 应被截断，只保留 [quote] 块）", got)
+	}
+}
+
+// TestBuildUploadDescriptionPTerClubKeepsMediaInfo 同口径覆盖 pterclub 分支（mediainfo/bdinfo 用 [hide] 包裹）。
+func TestBuildUploadDescriptionPTerClubKeepsMediaInfo(t *testing.T) {
+	uploadData := map[string]any{
+		"statement":   "[quote]官组作品[/quote]",
+		"body":        "◎简　　介\n剧情介绍正文\nQuote:/nGeneral/nVideo: H.264",
+		"mediainfo":   "General\nUnique ID : 123",
+		"screenshots": "[img]https://img3.pixhost.to/images/1_s1.png[/img]",
+	}
+
+	desc := BuildUploadDescription("pterclub", uploadData)
+
+	if !strings.Contains(desc, "[hide=mediainfo]General") {
+		t.Error("pterclub MediaInfo 块丢失")
+	}
+	if !strings.Contains(desc, "pixhost") {
+		t.Error("pterclub 截图丢失")
+	}
+}
+
+// TestBuildUploadDescriptionDropsOldScreenshotsKeepsNew 正文自带旧「更多视频截图」段时，
+// 旧图应被截掉，而补在图床上的新截图必须保留（两者都命中同一个截断标记）。
+func TestBuildUploadDescriptionDropsOldScreenshotsKeepsNew(t *testing.T) {
+	uploadData := map[string]any{
+		"body":        "◎简　　介\n正文\n[quote][b]★★★★★ 更多视频截图 ★★★★★[/b][/quote]\n[img]https://old.example/old1.jpg[/img]",
+		"mediainfo":   "General\nUnique ID : 9",
+		"screenshots": "[img]https://img3.pixhost.to/images/new1.png[/img]",
+	}
+
+	desc := BuildUploadDescription("zmpt", uploadData)
+
+	if strings.Contains(desc, "old.example") {
+		t.Error("正文里的旧截图段未被截断")
+	}
+	if !strings.Contains(desc, "img3.pixhost.to") {
+		t.Error("新截图被截断误删")
+	}
+	if !strings.Contains(desc, "Unique ID : 9") {
+		t.Error("MediaInfo 被截断误删")
 	}
 }

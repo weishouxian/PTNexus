@@ -100,6 +100,11 @@ func (m *SchemaManager) EnsureSchema() error {
 		return fmt.Errorf("创建自动领取任务表失败: %w", err)
 	}
 
+	// 站点签到能力表（独立于任务快照：能力是站点级资产，不该跟 tasks_json 同生共死）。
+	if err := NewSiteSigninCapRepository(m.store).Migrate(); err != nil {
+		return fmt.Errorf("创建站点签到能力表失败: %w", err)
+	}
+
 	for tableName, columns := range m.columnSpecs() {
 		if err := m.ensureTableColumns(tableName, columns); err != nil {
 			return err

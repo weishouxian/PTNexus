@@ -24,6 +24,11 @@ type DBSeedQueryEntryDeps struct {
 	NewContextID      func() string
 	RegisterDBContext func(contextID string, lookup DBSeedLookupResult, torrentID string)
 	ReverseMappings   map[string]any
+
+	// RefreshCachedSeed 在缓存命中后按字段完整性补齐缺失数据（海报/正文、媒体信息、截图）。
+	// 返回 true 表示写入了新数据，入口会重新读取一次再返回，保证前端拿到补全后的行。
+	// 为 nil 时保持「命中即用」的老行为。
+	RefreshCachedSeed func(seed DBSeedLookupResult) bool
 }
 
 // ExecuteDBSeedQueryEntry 执行数据库种子查询入口流程，并返回标准接口响应。
@@ -55,6 +60,19 @@ func ExecuteDBSeedQueryEntry(input DBSeedQueryEntryInput, deps DBSeedQueryEntryD
 			}, 202, nil
 		}
 		return map[string]any{"success": false, "message": "数据库读取失败: " + err.Error()}, 500, nil
+	}
+
+	// 命中缓存后先按字段完整性补齐：只有缺海报/正文、媒体信息没跑完、或截图数量不足时才重跑对应步骤。
+	// 补全后再注册上下文与返回数据，避免前端拿到的是补全前的旧值。
+	if deps.RefreshCachedSeed != nil {
+		if refreshed := deps.RefreshCachedSeed(lookupResult); refreshed {
+			if latest, latestErr := LookupSeedForMigration(DBSeedLookupInput{TorrentID: torrentID, SiteName: siteName}, deps.Repo); latestErr == nil {
+				lookupResult = latest
+				if taskID != "" && deps.EmitLog != nil {
+					deps.EmitLog("数据补全", "已按字段完整性补齐缓存数据", "success")
+				}
+			}
+		}
 	}
 
 	contextID := ""

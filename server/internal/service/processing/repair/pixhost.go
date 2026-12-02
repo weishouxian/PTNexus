@@ -30,16 +30,20 @@ type PixhostUploadConfig struct {
 }
 
 var (
-	rePixhostDirect             = regexp.MustCompile(`(\d+)/([^/]+\.(?:jpg|jpeg|png|gif|webp))`)
-	rePixhostOgImage            = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:image["'][^>]*content=["']([^"']+)["']`)
-	rePixhostImageTag           = regexp.MustCompile(`(?is)<img[^>]+id=["']image["'][^>]*src=["']([^"']+)["']`)
-	rePixhostThumbSuffix        = regexp.MustCompile(`_[^.]{1,3}\.(jpg|jpeg|png|gif|webp)$`)
-	rePixhostDirectURL          = regexp.MustCompile(`^https://img\d+\.pixhost\.(?:to|cc)/images/\d+/[^/]+\.(jpg|jpeg|png|gif|webp)$`)
-	posterTransferProxyPrefixes = []string{
-		"http://pt-nexus-proxy.sqing33.dpdns.org/",
-		"http://pt-nexus-proxy.1395251710.workers.dev/",
-	}
+	rePixhostDirect      = regexp.MustCompile(`(\d+)/([^/]+\.(?:jpg|jpeg|png|gif|webp))`)
+	rePixhostOgImage     = regexp.MustCompile(`(?is)<meta[^>]+property=["']og:image["'][^>]*content=["']([^"']+)["']`)
+	rePixhostImageTag    = regexp.MustCompile(`(?is)<img[^>]+id=["']image["'][^>]*src=["']([^"']+)["']`)
+	rePixhostThumbSuffix = regexp.MustCompile(`_[^.]{1,3}\.(jpg|jpeg|png|gif|webp)$`)
+	rePixhostDirectURL   = regexp.MustCompile(`^https://img\d+\.pixhost\.(?:to|cc)/images/\d+/[^/]+\.(jpg|jpeg|png|gif|webp)$`)
 )
+
+// posterTransferProxyPrefixes 仅用于剥离历史数据里已被代理包装的图片地址（还原成原图）。
+// 两个域名（dpdns 已无 DNS、workers.dev 连接超时）长期不可达，不再作为下载兜底候选：
+// 下载失败时直接回传失败原因到「海报链接」下方，而不是继续等待代理超时。
+var posterTransferProxyPrefixes = []string{
+	"http://pt-nexus-proxy.sqing33.dpdns.org/",
+	"http://pt-nexus-proxy.1395251710.workers.dev/",
+}
 
 // NormalizePosterBBCode 规范化海报字段，统一输出为单个 [img]...[/img]。
 func NormalizePosterBBCode(raw string) string {
@@ -117,14 +121,14 @@ func normalizePosterURLForChevereto(url string, cfg CheveretoUploadConfig) (stri
 	token, err := CheveretoLogin(cfg)
 	if err != nil {
 		logx.Warnf(posterTransferLogModule, "末日图床登录失败，回退原始URL source=%s err=%v", CompactLogText(url, 160), err)
-		return url, "末日图床登录失败，已回退原始链接：" + CompactLogText(err.Error(), 120)
+		return url, "末日图床登录失败，已回退原始链接：" + CompactLogText(err.Error(), 160)
 	}
 
 	transferred, err := TransferRemoteImageToChevereto(url, cfg, token)
 	if err != nil || strings.TrimSpace(transferred) == "" {
 		if err != nil {
 			logx.Warnf(posterTransferLogModule, "海报转存末日图床失败，回退原始URL source=%s err=%v", CompactLogText(url, 160), err)
-			return url, "海报转存末日图床失败，已回退原始链接：" + CompactLogText(err.Error(), 120)
+			return url, "海报转存末日图床失败，已保留原始链接：" + CompactLogText(err.Error(), 160)
 		}
 		logx.Warnf(posterTransferLogModule, "海报转存末日图床失败，回退原始URL source=%s err=empty transfer result", CompactLogText(url, 160))
 		return url, "海报转存末日图床失败（返回空链接），已回退原始链接"
@@ -154,7 +158,7 @@ func normalizePosterURLForPixhost(url string, cfg PixhostUploadConfig) (string, 
 	if err != nil || strings.TrimSpace(transferred) == "" {
 		if err != nil {
 			logx.Warnf(posterTransferLogModule, "海报转存Pixhost失败，回退原始URL source=%s err=%v", CompactLogText(url, 160), err)
-			return url, "海报转存 Pixhost 失败，已回退原始链接：" + CompactLogText(err.Error(), 120)
+			return url, "海报转存 Pixhost 失败，已保留原始链接：" + CompactLogText(err.Error(), 160)
 		}
 		logx.Warnf(posterTransferLogModule, "海报转存Pixhost失败，回退原始URL source=%s err=empty transfer result", CompactLogText(url, 160))
 		return url, "海报转存 Pixhost 失败（返回空链接），已回退原始链接"
@@ -182,6 +186,8 @@ func TransferRemoteImageToPixhostWithConfig(imageURL string, cfg PixhostUploadCo
 	candidates := buildPosterDownloadCandidates(trimmed)
 	logx.Infof(posterTransferLogModule, "开始海报转存 source=%s candidates=%d", CompactLogText(trimmed, 160), len(candidates))
 	errMsgs := make([]string, 0, len(candidates)*posterTransferDownloadRetry)
+	// 单独记下下载/上传两类失败，便于把「原图下载失败」这类根因放在错误文案最前面回传前端。
+	var downloadFailure, uploadFailure error
 
 	for _, candidate := range candidates {
 		candidate = strings.TrimSpace(candidate)
@@ -191,6 +197,7 @@ func TransferRemoteImageToPixhostWithConfig(imageURL string, cfg PixhostUploadCo
 		for attempt := 1; attempt <= posterTransferDownloadRetry; attempt++ {
 			data, contentType, downloadErr := downloadPosterImage(candidate)
 			if downloadErr != nil {
+				downloadFailure = downloadErr
 				errMsgs = append(errMsgs, fmt.Sprintf("下载失败 candidate=%s attempt=%d err=%v", CompactLogText(candidate, 120), attempt, downloadErr))
 				logx.Warnf(posterTransferLogModule, "下载海报失败 candidate=%s attempt=%d/%d err=%v", CompactLogText(candidate, 160), attempt, posterTransferDownloadRetry, downloadErr)
 				if attempt < posterTransferDownloadRetry {
@@ -218,6 +225,7 @@ func TransferRemoteImageToPixhostWithConfig(imageURL string, cfg PixhostUploadCo
 			showURL, uploadErr := UploadImageToPixhostWithConfig(tmpPath, cfg)
 			_ = os.Remove(tmpPath)
 			if uploadErr != nil {
+				uploadFailure = uploadErr
 				errMsgs = append(errMsgs, fmt.Sprintf("上传失败 candidate=%s attempt=%d err=%v", CompactLogText(candidate, 120), attempt, uploadErr))
 				logx.Warnf(posterTransferLogModule, "上传海报到Pixhost失败 candidate=%s attempt=%d/%d err=%v", CompactLogText(candidate, 160), attempt, posterTransferDownloadRetry, uploadErr)
 				if attempt < posterTransferDownloadRetry {
@@ -251,47 +259,42 @@ func TransferRemoteImageToPixhostWithConfig(imageURL string, cfg PixhostUploadCo
 		}
 	}
 
-	if len(errMsgs) == 0 {
-		return "", fmt.Errorf("poster transfer failed without details")
+	// 错误文案把根因放在最前面：上游会截断后直接展示在海报链接下方，前缀比细节更重要。
+	switch {
+	case downloadFailure != nil && uploadFailure == nil:
+		return "", fmt.Errorf("原图下载失败：%v", downloadFailure)
+	case uploadFailure != nil:
+		return "", fmt.Errorf("上传图床失败：%v", uploadFailure)
 	}
-	return "", fmt.Errorf(strings.Join(errMsgs, " | "))
+	if len(errMsgs) == 0 {
+		return "", fmt.Errorf("海报转存失败：未知原因")
+	}
+	return "", fmt.Errorf("%s", strings.Join(errMsgs, " | "))
 }
 
+// buildPosterDownloadCandidates 返回海报下载候选地址。
+// 参数/返回：imageURL 为待下载图片地址；返回唯一候选（历史遗留的代理包装地址会被还原为原图）。
+// 失败场景：地址为空时返回空切片。
+// 副作用：无。
+//
+// 只保留原图一个候选，不再追加 pt-nexus-proxy.* 兜底：那两个域名长期不可达，
+// 追加候选只会在原图失败后继续白等两轮超时，失败原因也无法及时反馈到前端。
 func buildPosterDownloadCandidates(imageURL string) []string {
-	trimmed := strings.TrimSpace(imageURL)
-	if trimmed == "" {
+	original := unwrapPosterProxyURL(imageURL)
+	if original == "" {
 		return []string{}
 	}
-
-	candidates := make([]string, 0, 1+len(posterTransferProxyPrefixes))
-	seen := map[string]struct{}{}
-	appendCandidate := func(url string) {
-		item := strings.TrimSpace(url)
-		if item == "" {
-			return
-		}
-		if _, exists := seen[item]; exists {
-			return
-		}
-		seen[item] = struct{}{}
-		candidates = append(candidates, item)
-	}
-
-	appendCandidate(trimmed)
-	if isPosterURLProxyWrapped(trimmed) {
-		return candidates
-	}
-	for _, prefix := range posterTransferProxyPrefixes {
-		proxyURL := makeProxyWrappedPosterURL(prefix, trimmed)
-		appendCandidate(proxyURL)
-	}
-	return candidates
+	return []string{original}
 }
 
-func isPosterURLProxyWrapped(targetURL string) bool {
+// unwrapPosterProxyURL 剥离历史遗留的代理前缀，还原真实图片地址。
+// 参数/返回：targetURL 可能带 pt-nexus-proxy.* 前缀；返回去掉前缀后的地址（不含前缀时原样返回）。
+// 失败场景：输入为空时返回空字符串。
+// 副作用：无。
+func unwrapPosterProxyURL(targetURL string) string {
 	trimmed := strings.TrimSpace(targetURL)
 	if trimmed == "" {
-		return false
+		return ""
 	}
 	for _, prefix := range posterTransferProxyPrefixes {
 		p := strings.TrimSpace(prefix)
@@ -302,25 +305,10 @@ func isPosterURLProxyWrapped(targetURL string) bool {
 			p += "/"
 		}
 		if strings.HasPrefix(trimmed, p) {
-			return true
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, p))
 		}
 	}
-	return false
-}
-
-func makeProxyWrappedPosterURL(prefix, targetURL string) string {
-	p := strings.TrimSpace(prefix)
-	t := strings.TrimSpace(targetURL)
-	if p == "" || t == "" {
-		return ""
-	}
-	if !strings.HasSuffix(p, "/") {
-		p += "/"
-	}
-	if strings.HasPrefix(t, p) {
-		return t
-	}
-	return p + t
+	return trimmed
 }
 
 // buildPosterReferer 为带防盗链的图床生成同源 Referer（豆瓣/亚马逊等缺 Referer 会返回 418/403）。
@@ -331,20 +319,10 @@ func buildPosterReferer(target string) string {
 		return ""
 	}
 
-	// 若目标已被代理前缀包装，取内嵌的真实地址推导 Referer。
-	inner := trimmed
-	for _, prefix := range posterTransferProxyPrefixes {
-		p := strings.TrimSpace(prefix)
-		if p == "" {
-			continue
-		}
-		if !strings.HasSuffix(p, "/") {
-			p += "/"
-		}
-		if strings.HasPrefix(trimmed, p) {
-			inner = strings.TrimSpace(strings.TrimPrefix(trimmed, p))
-			break
-		}
+	// 若目标带历史遗留的代理前缀，先还原出真实地址再推导 Referer。
+	inner := unwrapPosterProxyURL(trimmed)
+	if inner == "" {
+		return ""
 	}
 
 	parsed, err := neturl.Parse(inner)
@@ -366,6 +344,20 @@ func buildPosterReferer(target string) string {
 		return ""
 	}
 	return parsed.Scheme + "://" + refererHost + "/"
+}
+
+// posterDownloadStatusError 把海报下载的 HTTP 状态码翻译成可读原因，供前端直接展示。
+// 参数/返回：status 为响应状态码；返回带中文说明的错误。
+// 失败场景：无。
+// 副作用：无。
+func posterDownloadStatusError(status int) error {
+	switch status {
+	case http.StatusForbidden, http.StatusUnauthorized, http.StatusTeapot:
+		return fmt.Errorf("HTTP %d（图床防盗链拒绝）", status)
+	case http.StatusNotFound, http.StatusGone:
+		return fmt.Errorf("HTTP %d（图片已失效）", status)
+	}
+	return fmt.Errorf("HTTP %d", status)
 }
 
 func downloadPosterImage(target string) ([]byte, string, error) {
@@ -393,7 +385,7 @@ func downloadPosterImage(target string) ([]byte, string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 400 {
-		return nil, "", fmt.Errorf("download poster http %d", resp.StatusCode)
+		return nil, "", posterDownloadStatusError(resp.StatusCode)
 	}
 
 	reader := io.LimitReader(resp.Body, maxPosterBytes+1)
@@ -402,10 +394,10 @@ func downloadPosterImage(target string) ([]byte, string, error) {
 		return nil, "", err
 	}
 	if len(data) == 0 {
-		return nil, "", fmt.Errorf("empty poster content")
+		return nil, "", fmt.Errorf("图片内容为空")
 	}
 	if len(data) > maxPosterBytes {
-		return nil, "", fmt.Errorf("poster too large")
+		return nil, "", fmt.Errorf("图片超过 %dMB", maxPosterBytes/(1024*1024))
 	}
 
 	contentType := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
