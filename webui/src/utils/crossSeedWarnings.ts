@@ -206,7 +206,7 @@ const MEDIUM_ALIASES: Record<string, string> = {
  */
 const MEDIUM_COMPATIBLE: Record<string, string[]> = {
   bluray: ['bluray'],
-  uhdbluray: ['uhdbluray', 'bluray'],
+  uhdbluray: ['uhdbluray', 'bluray', 'remux'],
   remux: ['remux', 'bluray', 'uhdbluray'],
   encode: ['encode', 'bluray', 'uhdbluray'],
   webdl: ['webdl'],
@@ -215,13 +215,38 @@ const MEDIUM_COMPATIBLE: Record<string, string[]> = {
   dvd: ['dvd'],
 }
 
+/** 已排序的媒介别名表（最长优先），用于把 `blurayremux` 这类复合写法拆回单个词元。 */
+const MEDIUM_ALIAS_KEYS = Object.keys(MEDIUM_ALIASES).sort((a, b) => b.length - a.length)
+
+/**
+ * 把标题侧的媒介串拆成标准媒介词元：`blurayremux` -> ['bluray', 'remux']。
+ * 拆不开（含无法识别的片段）时返回空数组，由调用方退回精确匹配。
+ */
+function splitMediumTokens(text: string): string[] {
+  const tokens: string[] = []
+  let rest = text
+  while (rest) {
+    const hit = MEDIUM_ALIAS_KEYS.find((alias) => rest.startsWith(alias))
+    if (!hit) return []
+    tokens.push(MEDIUM_ALIASES[hit])
+    rest = rest.slice(hit.length)
+  }
+  return tokens
+}
+
 /** 媒介是否与所选标准值兼容（标题侧 -> 标准侧）。 */
 export function isMediumCompatible(titleMedium: string, standardMedium: string): boolean {
-  const titleKey = MEDIUM_ALIASES[compact(titleMedium)] || compact(titleMedium)
+  const rawTitle = compact(titleMedium)
+  if (!rawTitle) return true
   const standardKey = compact(stripStandardPrefix(standardMedium))
   const allowed = MEDIUM_COMPATIBLE[standardKey]
   if (!allowed) return true
-  return allowed.includes(titleKey)
+  const titleKey = MEDIUM_ALIASES[rawTitle] || rawTitle
+  if (allowed.includes(titleKey)) return true
+  // 标题常把媒介与制作方式拼在一起（`BluRay Remux`、`UHD BluRay Remux`），拆成词元后要求逐个都在允许集合内：
+  // 这样 `BluRay Remux` 配 Remux 不再误报，而 `BluRay Encode` 配 Remux 仍会被拦下。
+  const tokens = splitMediumTokens(rawTitle)
+  return tokens.length > 0 && tokens.every((token) => allowed.includes(token))
 }
 
 /** 剧集状态是否算「已完结」（后端只提取 Complete，人工也可能写成中文）。 */
