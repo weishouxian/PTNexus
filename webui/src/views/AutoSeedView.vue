@@ -3,7 +3,6 @@
     <el-tabs v-model="activeTab" class="auto-tabs">
       <el-tab-pane label="自动发种列表" name="items">
         <div class="toolbar glass-table">
-          <el-button type="primary" @click="openRuleDialog()">新增规则</el-button>
           <el-button @click="manualDialogVisible = true">添加种子地址</el-button>
           <el-select v-model="filters.source_site" placeholder="源站" clearable class="filter">
             <el-option v-for="site in sourceSiteNames" :key="site" :label="site" :value="site" />
@@ -171,6 +170,34 @@
       </el-tab-pane>
 
       <el-tab-pane label="规则配置" name="rules">
+        <div class="toolbar glass-table">
+          <el-button type="primary" @click="openRuleDialog()">新增规则</el-button>
+          <div class="scheduler-setting">
+            <span class="scheduler-label">调度轮询间隔</span>
+            <el-input-number
+              v-model="tickIntervalMinutes"
+              :min="1"
+              :max="1440"
+              :step="1"
+              :precision="0"
+              size="small"
+              controls-position="right"
+              class="scheduler-input"
+            />
+            <span class="scheduler-unit">分钟</span>
+            <el-button
+              size="small"
+              type="primary"
+              :loading="schedulerSaving"
+              @click="saveScheduler"
+            >
+              保存
+            </el-button>
+            <span class="scheduler-hint">
+              调度器多久检查一次到期规则并同步下载进度，最低 1 分钟；各规则自身的拉取频率不受影响。
+            </span>
+          </div>
+        </div>
         <el-table
           :data="rules"
           border
@@ -604,6 +631,9 @@ const activeTab = ref('items')
 const loading = ref(false)
 const rulesLoading = ref(false)
 const progressLoading = ref(false)
+// 调度轮询间隔（分钟）：由设置页保存到 ui_settings.auto_seed_scheduler，最低 1 分钟。
+const tickIntervalMinutes = ref(1)
+const schedulerSaving = ref(false)
 const items = ref<Item[]>([])
 const rules = ref<Rule[]>([])
 const progressRows = ref<Item[]>([])
@@ -811,6 +841,36 @@ const fetchRules = async () => {
     rules.value = response.data?.data || []
   } finally {
     rulesLoading.value = false
+  }
+}
+
+// fetchScheduler 读取调度轮询间隔（分钟），失败时保持默认 1 分钟，不阻断页面。
+const fetchScheduler = async () => {
+  try {
+    const response = await axios.get('/api/config/auto_seed_scheduler')
+    const minutes = Number(response.data?.data?.tick_interval_minutes || 1)
+    tickIntervalMinutes.value = Number.isFinite(minutes) && minutes >= 1 ? Math.floor(minutes) : 1
+  } catch (e) {
+    console.error('读取自动发种调度设置失败:', e)
+  }
+}
+
+// saveScheduler 保存调度轮询间隔，后端会立即唤醒调度器按新间隔重算。
+const saveScheduler = async () => {
+  const minutes = Math.max(1, Math.floor(Number(tickIntervalMinutes.value) || 1))
+  schedulerSaving.value = true
+  try {
+    const response = await axios.post('/api/config/auto_seed_scheduler', {
+      tick_interval_minutes: minutes,
+    })
+    const saved = Number(response.data?.data?.tick_interval_minutes || minutes)
+    tickIntervalMinutes.value = saved
+    ElMessage.success(`调度轮询间隔已保存为 ${saved} 分钟`)
+  } catch (e: unknown) {
+    const message = (e as { response?: { data?: { message?: string } } })?.response?.data?.message
+    ElMessage.error(message || '保存调度设置失败')
+  } finally {
+    schedulerSaving.value = false
   }
 }
 
@@ -1165,7 +1225,7 @@ onMounted(async () => {
   const globalDownloaderId = await loadGlobalDownloaderSelection()
   filters.value.downloader_id = globalDownloaderId
   progressDownloader.value = globalDownloaderId
-  await Promise.all([fetchItems(), fetchRules()])
+  await Promise.all([fetchItems(), fetchRules(), fetchScheduler()])
   uiInitializing.value = false
 })
 </script>
@@ -1194,6 +1254,31 @@ onMounted(async () => {
   gap: 10px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--el-border-color-lighter);
+}
+.scheduler-setting {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  min-width: 0;
+}
+.scheduler-label {
+  color: var(--el-text-color-regular);
+  white-space: nowrap;
+}
+.scheduler-input {
+  width: 110px;
+}
+.scheduler-unit {
+  color: var(--el-text-color-regular);
+  white-space: nowrap;
+}
+.scheduler-hint {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .filter {
   width: 130px;

@@ -37,21 +37,21 @@ type AutoSeedRule struct {
 	SourceSite string `json:"source_site" gorm:"column:source_site"`
 	RSSURL     string `json:"rss_url" gorm:"column:rss_url"`
 
-	DownloaderID   string `json:"downloader_id" gorm:"column:downloader_id"`
-	SavePath       string `json:"save_path" gorm:"column:save_path"`
-	DownloadURL    string `json:"download_url" gorm:"column:download_url"`
-	AutoPause      bool   `json:"auto_pause" gorm:"column:auto_pause"`
-	AutoOrganize   bool   `json:"auto_organize" gorm:"column:auto_organize"`
+	DownloaderID string `json:"downloader_id" gorm:"column:downloader_id"`
+	SavePath     string `json:"save_path" gorm:"column:save_path"`
+	DownloadURL  string `json:"download_url" gorm:"column:download_url"`
+	AutoPause    bool   `json:"auto_pause" gorm:"column:auto_pause"`
+	AutoOrganize bool   `json:"auto_organize" gorm:"column:auto_organize"`
 
-	MinSizeGB       float64 `json:"min_size_gb" gorm:"column:min_size_gb"`
-	MaxSizeGB       float64 `json:"max_size_gb" gorm:"column:max_size_gb"`
+	MinSizeGB float64 `json:"min_size_gb" gorm:"column:min_size_gb"`
+	MaxSizeGB float64 `json:"max_size_gb" gorm:"column:max_size_gb"`
 	// OnlyFree 为「仅下载免费种」开关：开启后，详情页未识别出免费的条目一律跳过。
 	// 默认 false，保证既有规则升级后行为不变。
-	OnlyFree        bool    `json:"only_free" gorm:"column:only_free"`
-	TypesJSON       string  `json:"types_json" gorm:"column:types_json"`
-	MediaJSON       string  `json:"media_json" gorm:"column:media_json"`
-	TagsJSON        string  `json:"tags_json" gorm:"column:tags_json"`
-	TargetSitesJSON string  `json:"target_sites_json" gorm:"column:target_sites_json"`
+	OnlyFree        bool   `json:"only_free" gorm:"column:only_free"`
+	TypesJSON       string `json:"types_json" gorm:"column:types_json"`
+	MediaJSON       string `json:"media_json" gorm:"column:media_json"`
+	TagsJSON        string `json:"tags_json" gorm:"column:tags_json"`
+	TargetSitesJSON string `json:"target_sites_json" gorm:"column:target_sites_json"`
 
 	PullIntervalMinutes    int     `json:"pull_interval_minutes" gorm:"column:pull_interval_minutes"`
 	PublishIntervalMinutes int     `json:"publish_interval_minutes" gorm:"column:publish_interval_minutes"`
@@ -115,8 +115,18 @@ type AutoSeedItem struct {
 	PublishedAt *string `json:"published_at,omitempty" gorm:"column:published_at"`
 	// RetainedAt 记录保种到期清理时间；非空表示这条记录已被保种清理，仅保留用于 RSS 去重。
 	RetainedAt *string `json:"retained_at,omitempty" gorm:"column:retained_at"`
-	CreatedAt  string  `json:"created_at" gorm:"column:created_at"`
-	UpdatedAt  string  `json:"updated_at" gorm:"column:updated_at"`
+
+	// PublishAttempts 连续发布入队失败次数，用于退避重试。
+	PublishAttempts int `json:"publish_attempts" gorm:"column:publish_attempts"`
+	// NextRetryAt 下次允许自动重试发布的时间；未到时间前 SyncProgressAndAutoPublish 不再重试。
+	NextRetryAt *string `json:"next_retry_at,omitempty" gorm:"column:next_retry_at"`
+	// ScreenshotsRefreshed 本次发种流程是否已刷新过正式截图，避免失败重试时重复生成上传。
+	ScreenshotsRefreshed bool `json:"screenshots_refreshed" gorm:"column:screenshots_refreshed"`
+	// RetentionMinutes 发布时快照的规则保种时间（分钟），规则删除后仍能据此清理。
+	RetentionMinutes int `json:"retention_minutes" gorm:"column:retention_minutes"`
+
+	CreatedAt string `json:"created_at" gorm:"column:created_at"`
+	UpdatedAt string `json:"updated_at" gorm:"column:updated_at"`
 }
 
 func (AutoSeedItem) TableName() string { return "auto_seed_items" }
@@ -225,24 +235,32 @@ func (r *AutoSeedRepository) UpdateRule(rule *AutoSeedRule) error {
 
 // DeleteRule 删除规则以及该规则下尚未发布的 RSS 记录。
 // 已发布（published）与保种到期已清理（retained）的记录保留：前者是历史，后者还需要继续参与 RSS 去重。
+// 删除前会把规则的保种时间快照到已发布记录上，规则没了之后保种清理仍能按快照执行。
 func (r *AutoSeedRepository) DeleteRule(id int64) error {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return errors.New("auto seed repo is nil")
 	}
 	return r.store.DB.Transaction(func(tx *gorm.DB) error {
+		rule := AutoSeedRule{}
+		if err := tx.Table("auto_seed_rules").Where("id = ?", id).First(&rule).Error; err != nil {
+			if errors.Is(err, gorm.ErrRecordNotFound) {
+				return errors.New("规则不存在")
+			}
+			return err
+		}
+		if rule.SeedRetentionMinutes > 0 {
+			if err := tx.Table("auto_seed_items").
+				Where("rule_id = ? AND status = ? AND retention_minutes = 0", id, AutoSeedItemStatusPublished).
+				Update("retention_minutes", rule.SeedRetentionMinutes).Error; err != nil {
+				return err
+			}
+		}
 		if err := tx.Table("auto_seed_items").
 			Where("rule_id = ? AND status NOT IN ?", id, []string{AutoSeedItemStatusPublished, AutoSeedItemStatusRetained}).
 			Delete(&AutoSeedItem{}).Error; err != nil {
 			return err
 		}
-		result := tx.Table("auto_seed_rules").Where("id = ?", id).Delete(&AutoSeedRule{})
-		if result.Error != nil {
-			return result.Error
-		}
-		if result.RowsAffected == 0 {
-			return errors.New("规则不存在")
-		}
-		return nil
+		return tx.Table("auto_seed_rules").Where("id = ?", id).Delete(&AutoSeedRule{}).Error
 	})
 }
 
@@ -344,26 +362,29 @@ func (r *AutoSeedRepository) ResetItemForRetry(item *AutoSeedItem) error {
 		return errors.New("item is nil")
 	}
 	return r.store.DB.Table("auto_seed_items").Where("id = ?", item.ID).Updates(map[string]any{
-		"source_site":          item.SourceSite,
-		"torrent_url":          item.TorrentURL,
-		"detail_url":           item.DetailURL,
-		"name":                 item.Name,
-		"size_bytes":           item.SizeBytes,
-		"resource_type":        item.ResourceType,
-		"medium":               item.Medium,
-		"tags_json":            item.TagsJSON,
-		"status":               AutoSeedItemStatusPending,
-		"reject_reason":        "",
-		"publish_results_json": "",
-		"downloader_id":        item.DownloaderID,
-		"downloader_hash":      "",
-		"progress":             0,
-		"downloaded":           false,
-		"retained_at":          nil,
-		"torrent_id":           item.TorrentID,
-		"site_name":            item.SiteName,
-		"pushed_at":            nil,
-		"updated_at":           time.Now().Format(PublishQueueTimeLayout),
+		"source_site":           item.SourceSite,
+		"torrent_url":           item.TorrentURL,
+		"detail_url":            item.DetailURL,
+		"name":                  item.Name,
+		"size_bytes":            item.SizeBytes,
+		"resource_type":         item.ResourceType,
+		"medium":                item.Medium,
+		"tags_json":             item.TagsJSON,
+		"status":                AutoSeedItemStatusPending,
+		"reject_reason":         "",
+		"publish_results_json":  "",
+		"downloader_id":         item.DownloaderID,
+		"downloader_hash":       "",
+		"progress":              0,
+		"downloaded":            false,
+		"retained_at":           nil,
+		"torrent_id":            item.TorrentID,
+		"site_name":             item.SiteName,
+		"pushed_at":             nil,
+		"publish_attempts":      0,
+		"next_retry_at":         nil,
+		"screenshots_refreshed": false,
+		"updated_at":            time.Now().Format(PublishQueueTimeLayout),
 	}).Error
 }
 
@@ -491,18 +512,22 @@ func (r *AutoSeedRepository) UpdateItemFetchedDetails(item *AutoSeedItem) error 
 
 // MarkItemPushed 更新种子推送下载器后的状态。
 // 同时清空 retained_at：保种到期清理过的记录被手动重新推送后，应回到正常的推送生命周期。
+// 重新进入流程时一并重置发布失败计数、重试时间与截图刷新标记，让新一轮发种可以重新刷图并立即尝试发布。
 func (r *AutoSeedRepository) MarkItemPushed(id int64, downloaderID, downloaderHash, rejectReason string) error {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return errors.New("auto seed repo is nil")
 	}
 	nowText := time.Now().Format(PublishQueueTimeLayout)
 	updates := map[string]any{
-		"status":          AutoSeedItemStatusPushed,
-		"downloader_hash": strings.TrimSpace(downloaderHash),
-		"reject_reason":   strings.TrimSpace(rejectReason),
-		"pushed_at":       nowText,
-		"retained_at":     nil,
-		"updated_at":      nowText,
+		"status":                AutoSeedItemStatusPushed,
+		"downloader_hash":       strings.TrimSpace(downloaderHash),
+		"reject_reason":         strings.TrimSpace(rejectReason),
+		"pushed_at":             nowText,
+		"retained_at":           nil,
+		"publish_attempts":      0,
+		"next_retry_at":         nil,
+		"screenshots_refreshed": false,
+		"updated_at":            nowText,
 	}
 	if value := strings.TrimSpace(downloaderID); value != "" {
 		updates["downloader_id"] = value
@@ -673,8 +698,12 @@ func (r *AutoSeedRepository) FindTorrentByDownloaderHash(downloaderID, hash stri
 	return row, nil
 }
 
-// UpdateSeedParameterScreenshotsByTorrentIDAndSiteName 更新自动发种对应种子参数中的截图内容。
-func (r *AutoSeedRepository) UpdateSeedParameterScreenshotsByTorrentIDAndSiteName(torrentID, siteName, screenshots string) error {
+// UpdateSeedParameterScreenshotsByTorrentIDAndSiteName 更新自动发种对应种子参数中的截图内容与审查状态。
+// 参数/返回：reviewStatus 取 none/pending/confirmed，与「一种多站」抓取时的截图审查口径保持一致；
+// 传空时按 none 处理。
+// 失败场景：参数缺失或数据库更新失败时返回错误。
+// 副作用：更新 seed_parameters 的 screenshots / screenshot_review_status / updated_at。
+func (r *AutoSeedRepository) UpdateSeedParameterScreenshotsByTorrentIDAndSiteName(torrentID, siteName, screenshots, reviewStatus string) error {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return errors.New("auto seed repo is nil")
 	}
@@ -684,20 +713,28 @@ func (r *AutoSeedRepository) UpdateSeedParameterScreenshotsByTorrentIDAndSiteNam
 	if torrentID == "" || siteName == "" {
 		return errors.New("torrentID or siteName is empty")
 	}
+	if strings.TrimSpace(reviewStatus) == "" {
+		reviewStatus = "none"
+	}
 	lowered := strings.ToLower(siteName)
 	return r.store.DB.Table("seed_parameters").
 		Where("torrent_id = ? AND (LOWER(site_name) = ? OR LOWER(nickname) = ?)", torrentID, lowered, lowered).
 		Updates(map[string]any{
 			"screenshots":              screenshots,
-			"screenshot_review_status": "none",
+			"screenshot_review_status": strings.TrimSpace(reviewStatus),
 			"updated_at":               time.Now().Format(PublishQueueTimeLayout),
 		}).Error
 }
 
 // MarkItemPublished 写入发布结果并标记为已发布。
-func (r *AutoSeedRepository) MarkItemPublished(id int64, resultsJSON string) error {
+// retentionMinutes 为发布时快照的规则保种时间（分钟），规则被删除后清理逻辑仍可据此执行。
+// 发布成功会清空失败计数与重试时间，避免残留状态影响后续手动重发。
+func (r *AutoSeedRepository) MarkItemPublished(id int64, resultsJSON string, retentionMinutes int) error {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return errors.New("auto seed repo is nil")
+	}
+	if retentionMinutes < 0 {
+		retentionMinutes = 0
 	}
 	nowText := time.Now().Format(PublishQueueTimeLayout)
 	return r.store.DB.Table("auto_seed_items").Where("id = ?", id).Updates(map[string]any{
@@ -705,7 +742,48 @@ func (r *AutoSeedRepository) MarkItemPublished(id int64, resultsJSON string) err
 		"publish_results_json": strings.TrimSpace(resultsJSON),
 		"reject_reason":        "",
 		"published_at":         nowText,
+		"retention_minutes":    retentionMinutes,
+		"publish_attempts":     0,
+		"next_retry_at":        nil,
 		"updated_at":           nowText,
+	}).Error
+}
+
+// MarkItemPublishRetry 记录一次发布入队失败，并设置下次允许自动重试的时间。
+// 参数/返回：attempts 为累计失败次数，nextRetryAt 为下次可重试时间，reason 为展示给用户的原因。
+// 失败场景：仓储未初始化或数据库更新失败。
+// 副作用：更新发布结果、原因、失败计数、重试时间与更新时间，不改动 status。
+func (r *AutoSeedRepository) MarkItemPublishRetry(id int64, attempts int, nextRetryAt time.Time, resultsJSON, reason string) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("auto seed repo is nil")
+	}
+	if attempts < 0 {
+		attempts = 0
+	}
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	updates := map[string]any{
+		"publish_results_json": strings.TrimSpace(resultsJSON),
+		"reject_reason":        strings.TrimSpace(reason),
+		"publish_attempts":     attempts,
+		"updated_at":           nowText,
+	}
+	if nextRetryAt.IsZero() {
+		updates["next_retry_at"] = nil
+	} else {
+		updates["next_retry_at"] = nextRetryAt.Format(PublishQueueTimeLayout)
+	}
+	return r.store.DB.Table("auto_seed_items").Where("id = ?", id).Updates(updates).Error
+}
+
+// MarkItemScreenshotsRefreshed 标记本次发种流程已完成截图刷新。
+// 用于避免发布失败重试时重复生成并上传截图（NovaHD/DStudio 源站每次都会强制重刷）。
+func (r *AutoSeedRepository) MarkItemScreenshotsRefreshed(id int64) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("auto seed repo is nil")
+	}
+	return r.store.DB.Table("auto_seed_items").Where("id = ?", id).Updates(map[string]any{
+		"screenshots_refreshed": true,
+		"updated_at":            time.Now().Format(PublishQueueTimeLayout),
 	}).Error
 }
 
@@ -788,18 +866,22 @@ func (r *AutoSeedRepository) ListRetentionCandidates(limit int) ([]AutoSeedReten
 		lastPublishAtNonEmpty = "\n\t\t\t  AND last_publish_at <> ''"
 	}
 	rows := make([]AutoSeedRetentionCandidate, 0)
+	// 保种时间优先用发布时快照到 auto_seed_items.retention_minutes，其次回退到规则当前值。
+	// 用 LEFT JOIN：规则被删除后，已发布记录仍要能按快照继续清理，否则文件会永久留在下载器里。
+	retentionExpr := "COALESCE(NULLIF(i.retention_minutes, 0), r.seed_retention_minutes, 0)"
 	err := r.store.DB.Table("auto_seed_items AS i").
-		Select("i.*, r.seed_retention_minutes, "+lastPublishAtSelect).
-		Joins("JOIN auto_seed_rules AS r ON r.id = i.rule_id").
+		Select("i.*, "+retentionExpr+" AS seed_retention_minutes, "+lastPublishAtSelect).
+		Joins("LEFT JOIN auto_seed_rules AS r ON r.id = i.rule_id").
 		Joins(`LEFT JOIN (
 			SELECT hash, MAX(last_publish_at) AS last_publish_at
 			FROM seed_parameters
 			WHERE hash IS NOT NULL
 			  AND hash <> ''
-			  AND last_publish_at IS NOT NULL` + lastPublishAtNonEmpty + `
+			  AND last_publish_at IS NOT NULL`+lastPublishAtNonEmpty+`
 			GROUP BY hash
 		) AS sp ON LOWER(TRIM(sp.hash)) = LOWER(TRIM(i.downloader_hash))`).
-		Where("i.status = ? AND r.seed_retention_minutes > 0", AutoSeedItemStatusPublished).
+		Where("i.status = ?", AutoSeedItemStatusPublished).
+		Where(retentionExpr + " > 0").
 		Where("i.downloader_id <> ''").
 		Order("COALESCE(sp.last_publish_at, i.published_at) ASC, i.id ASC").
 		Limit(limit).
@@ -816,6 +898,34 @@ func (r *AutoSeedRepository) ListProgressItems(downloaderID string) ([]AutoSeedI
 		return nil, errors.New("auto seed repo is nil")
 	}
 	db := r.store.DB.Table("auto_seed_items")
+	if strings.TrimSpace(downloaderID) != "" {
+		db = db.Where("downloader_id = ?", strings.TrimSpace(downloaderID))
+	}
+	rows := make([]AutoSeedItem, 0)
+	if err := db.Order("updated_at DESC, id DESC").Limit(500).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// ListProgressSyncItems 查询需要同步下载进度的记录。
+// 参数/返回：downloaderID 为空表示不限下载器；返回仍在流程中的记录。
+// 失败场景：数据库未初始化或查询失败时返回 error。
+// 副作用：无，仅查询。
+//
+// 只取 pending/pushed/organized：published（已发完）、retained（保种已清理）、rejected（已拒绝）
+// 都不会再推进，同步它们的进度只会白白调用下载器并回写数据库。
+// 没有配置任何规则时这张表通常只剩 published/retained，于是整轮同步不产生任何下载器请求。
+func (r *AutoSeedRepository) ListProgressSyncItems(downloaderID string) ([]AutoSeedItem, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil, errors.New("auto seed repo is nil")
+	}
+	db := r.store.DB.Table("auto_seed_items").
+		Where("status IN ?", []string{
+			AutoSeedItemStatusPending,
+			AutoSeedItemStatusPushed,
+			AutoSeedItemStatusOrganized,
+		})
 	if strings.TrimSpace(downloaderID) != "" {
 		db = db.Where("downloader_id = ?", strings.TrimSpace(downloaderID))
 	}

@@ -10,16 +10,16 @@ import (
 )
 
 type TorrentsDataParams struct {
-	Page                      int
-	PageSize                  int
-	PathFilters               []string
-	StateFilters              []string
-	SourceDataStatusFilters   []string
-	DownloaderFilters         []string
+	Page                    int
+	PageSize                int
+	PathFilters             []string
+	StateFilters            []string
+	SourceDataStatusFilters []string
+	DownloaderFilters       []string
 	// TypeFilters/MediumFilters/SourceFilters 按源站抽取的类型/媒介/地区标准值筛选（如 category.movie、medium.remux、source.china）。
-	TypeFilters   []string
-	MediumFilters []string
-	SourceFilters []string
+	TypeFilters               []string
+	MediumFilters             []string
+	SourceFilters             []string
 	SourceAvailabilityFilters []string
 	ExistSiteNames            []string
 	NotExistSiteNames         []string
@@ -63,6 +63,8 @@ type TorrentDataService struct {
 	autoSeedRepo *repository.AutoSeedRepository
 	// publishLogRepo 用于「一种多站」删除种子后把对应的发种日志标记为作废，可缺省（为 nil 时跳过作废）。
 	publishLogRepo *repository.PublishLogRepository
+	// queueRepo 用于「一种多站」删除种子后取消该种子在发布队列中的待发布任务，可缺省（为 nil 时跳过取消）。
+	queueRepo *repository.PublishQueueRepository
 
 	refreshMu      sync.Mutex
 	refreshRunning bool
@@ -112,6 +114,17 @@ func (s *TorrentDataService) SetPublishLogRepository(repo *repository.PublishLog
 		return
 	}
 	s.publishLogRepo = repo
+}
+
+// SetPublishQueueRepository 注入发布队列仓储，用于删除种子时取消该种子的待发布任务。
+// 参数/返回：repo 为发布队列仓储实例；无返回值。
+// 失败场景：无。
+// 副作用：后续「一种多站」删除操作会把命中种子在队列中排队的任务标记为已取消。
+func (s *TorrentDataService) SetPublishQueueRepository(repo *repository.PublishQueueRepository) {
+	if s == nil {
+		return
+	}
+	s.queueRepo = repo
 }
 
 // SetIYUULogger 设置 IYUU 查询过程的日志回调，便于在设置页展示进度信息。

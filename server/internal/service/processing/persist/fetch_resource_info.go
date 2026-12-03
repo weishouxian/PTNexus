@@ -90,6 +90,24 @@ func ExtractYearFromText(text string) string {
 	return ""
 }
 
+// ResolveResourceYear 解析资源年份，供资源信息库入库使用。
+// 参数/返回：summary 为简介正文（PTGen 返回的 ◎ 行正文）；title 为种子标题；未解析到返回空字符串。
+// 失败场景：无。
+// 副作用：无。
+//
+// 取值顺序：简介「年代」行 > 简介里首个 4 位年份 > 种子标题里首个 4 位年份。
+// 必须先看「年代」行：片名本身常带年份（银翼杀手2049 / 2001太空漫游 / 刺激1995(台)），
+// 直接取首个 4 位数字会把片名里的数字当发行年，实测已产生 2049、1995 这类错值。
+func ResolveResourceYear(summary, title string) string {
+	if year := parser.InferYearFromDescription(summary); year != "" {
+		return year
+	}
+	if year := ExtractYearFromText(summary); year != "" {
+		return year
+	}
+	return ExtractYearFromText(title)
+}
+
 // extractIntroLineValue 从简介文本中按行提取指定标记后的取值，兼容全角空格（U+3000）。
 func extractIntroLineValue(body string, pattern *regexp.Regexp) string {
 	if body == "" {
@@ -252,10 +270,7 @@ func SaveResourceInfoFromDraft(store ResourceInfoStore, draft *SeedDraft) {
 	if country == "" {
 		country = strings.TrimSpace(draft.Source)
 	}
-	year := ExtractYearFromText(summary)
-	if year == "" {
-		year = ExtractYearFromText(draft.Title)
-	}
+	year := ResolveResourceYear(summary, draft.Title)
 	info := &repository.ResourceInfo{
 		Title:       title,
 		Year:        year,
@@ -306,10 +321,7 @@ func SaveResourceInfoFromRow(store ResourceInfoStore, normalized map[string]any)
 	if country == "" {
 		country = strings.TrimSpace(toStringSimple(normalized["source"]))
 	}
-	year := ExtractYearFromText(summary)
-	if year == "" {
-		year = ExtractYearFromText(title + " " + name)
-	}
+	year := ResolveResourceYear(summary, title+" "+name)
 	info := &repository.ResourceInfo{
 		Title:       title,
 		Year:        year,
@@ -429,10 +441,7 @@ func SyncResourceInfoFromParams(store ResourceInfoStore, params map[string]any) 
 	if country == "" {
 		country = strings.TrimSpace(toStringSimple(params["source"]))
 	}
-	year := ExtractYearFromText(summary)
-	if year == "" {
-		year = ExtractYearFromText(title)
-	}
+	year := ResolveResourceYear(summary, title)
 	info := &repository.ResourceInfo{
 		Title:       title,
 		Year:        year,

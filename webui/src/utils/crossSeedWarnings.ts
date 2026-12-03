@@ -190,6 +190,8 @@ const MEDIUM_ALIASES: Record<string, string> = {
   uhdbluray: 'uhdbluray',
   uhd: 'uhdbluray',
   '4kbluray': 'uhdbluray',
+  // 标题里常把它当独立词元（`4K Remux`、`Blu-ray 4K Remux`），不认就和 Remux 拆不开。
+  '4k': 'uhdbluray',
   remux: 'remux',
   encode: 'encode',
   webdl: 'webdl',
@@ -202,7 +204,7 @@ const MEDIUM_ALIASES: Record<string, string> = {
 
 /**
  * 各标准媒介允许出现的标题写法。
- * 关键点：Remux / Encode 的标题通常只写「Blu-ray」，不能算冲突。
+ * 关键点：Encode 的标题通常只写「Blu-ray」，不能算冲突；Remux 例外，见 MEDIUM_REQUIRED_TOKENS。
  */
 const MEDIUM_COMPATIBLE: Record<string, string[]> = {
   bluray: ['bluray'],
@@ -213,6 +215,15 @@ const MEDIUM_COMPATIBLE: Record<string, string[]> = {
   webrip: ['webrip', 'webdl'],
   hdtv: ['hdtv'],
   dvd: ['dvd'],
+}
+
+/**
+ * 标准值必须由标题明确写出的词元。
+ * 标准参数选 Remux 时，标题媒介没标 remux（只有 `BluRay` / `UHD BluRay` 这类载体词）就提醒；
+ * 反过来 `UHD BluRay` 这类载体词元只是 Remux 的附属修饰，仍留在 MEDIUM_COMPATIBLE 的允许集合里。
+ */
+const MEDIUM_REQUIRED_TOKENS: Record<string, string> = {
+  remux: 'remux',
 }
 
 /** 已排序的媒介别名表（最长优先），用于把 `blurayremux` 这类复合写法拆回单个词元。 */
@@ -242,11 +253,16 @@ export function isMediumCompatible(titleMedium: string, standardMedium: string):
   const allowed = MEDIUM_COMPATIBLE[standardKey]
   if (!allowed) return true
   const titleKey = MEDIUM_ALIASES[rawTitle] || rawTitle
-  if (allowed.includes(titleKey)) return true
+  const splitTokens = splitMediumTokens(rawTitle)
+  // 拆不开时保持原来的整串匹配口径，避免把无法识别的写法放行。
+  const tokens = splitTokens.length > 0 ? splitTokens : [titleKey]
+
+  const required = MEDIUM_REQUIRED_TOKENS[standardKey]
+  if (required && !tokens.includes(required)) return false
+
   // 标题常把媒介与制作方式拼在一起（`BluRay Remux`、`UHD BluRay Remux`），拆成词元后要求逐个都在允许集合内：
   // 这样 `BluRay Remux` 配 Remux 不再误报，而 `BluRay Encode` 配 Remux 仍会被拦下。
-  const tokens = splitMediumTokens(rawTitle)
-  return tokens.length > 0 && tokens.every((token) => allowed.includes(token))
+  return tokens.every((token) => allowed.includes(token))
 }
 
 /** 剧集状态是否算「已完结」（后端只提取 Complete，人工也可能写成中文）。 */

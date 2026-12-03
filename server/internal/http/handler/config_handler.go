@@ -171,3 +171,32 @@ func (h *ConfigHandler) SaveSiteDataRefresh(c *gin.Context) {
 		"data":    h.settings.GetSiteDataRefresh(),
 	})
 }
+
+// GetAutoSeedScheduler 返回自动发种调度器的轮询配置。
+// 参数/返回：无参数；data 为 {"tick_interval_minutes":int}，未配置时默认 1 分钟。
+// 失败场景：无（配置缺失按默认口径返回）。
+// 副作用：无，仅读取内存配置。
+func (h *ConfigHandler) GetAutoSeedScheduler(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": h.settings.GetAutoSeedScheduler()})
+}
+
+// SaveAutoSeedScheduler 保存自动发种调度器的轮询配置。
+// 参数/返回：body 为 {"tick_interval_minutes":5}；返回保存后的配置。
+// 失败场景：间隔小于 1 分钟或大于 1440 分钟返回 400，写入失败返回 500。
+// 副作用：写入应用配置并持久化，随后唤醒调度器立即按新间隔重算。
+func (h *ConfigHandler) SaveAutoSeedScheduler(c *gin.Context) {
+	var payload settings.AutoSeedSchedulerConfig
+	if err := c.ShouldBindJSON(&payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请求体格式错误"})
+		return
+	}
+	if err := h.settings.SaveAutoSeedScheduler(payload); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "自动发种调度设置已保存",
+		"data":    h.settings.GetAutoSeedScheduler(),
+	})
+}

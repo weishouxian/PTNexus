@@ -95,9 +95,14 @@ func (s *TorrentDataService) DeleteTorrentByHash(payload map[string]any) (map[st
 	// 「只删除记录」场景下种子仍在下载器里做种，标记 retained 会与事实不符。
 	retainedCount := int64(0)
 	invalidatedLogCount := int64(0)
+	cancelledQueueCount := int64(0)
 	if deleteFiles {
 		retainedCount = s.markAutoSeedItemsRetained(deleteHashes)
-		invalidatedLogCount = s.invalidatePublishLogs(deleteHashes)
+		// 队列任务与发种日志的 torrent_id 可能是站点侧标识（数字 ID），
+		// 先按 hash 映射出 seed_parameters.torrent_id，再统一匹配。
+		publishKeys := s.publishMatchKeys(deleteHashes)
+		invalidatedLogCount = s.invalidatePublishLogs(publishKeys)
+		cancelledQueueCount = s.cancelQueuedPublishTasks(publishKeys)
 	}
 
 	message := fmt.Sprintf("已删除 %d 条种子记录", deleted)
@@ -112,6 +117,9 @@ func (s *TorrentDataService) DeleteTorrentByHash(payload map[string]any) (map[st
 		if invalidatedLogCount > 0 {
 			message = fmt.Sprintf("%s，并已作废 %d 条发种日志（定时发种不会再重复发布该种子）", message, invalidatedLogCount)
 		}
+		if cancelledQueueCount > 0 {
+			message = fmt.Sprintf("%s，并已取消 %d 条待发布队列任务", message, cancelledQueueCount)
+		}
 	}
 	return map[string]any{
 		"success":                       true,
@@ -123,6 +131,7 @@ func (s *TorrentDataService) DeleteTorrentByHash(payload map[string]any) (map[st
 		"extra_copy_count":              extraCopies,
 		"auto_seed_retained_count":      retainedCount,
 		"publish_log_invalidated_count": invalidatedLogCount,
+		"publish_queue_cancelled_count": cancelledQueueCount,
 	}, 200
 }
 
@@ -145,35 +154,60 @@ func (s *TorrentDataService) markAutoSeedItemsRetained(hashes []string) int64 {
 	return count
 }
 
-// invalidatePublishLogs 把已被删除种子的发种日志标记为作废，返回作废条数。
-// 参数/返回：hashes 为本次从下载器删除的种子 infohash；返回被作废的日志条数。
-// 失败场景：仓储未注入、hash 为空或更新失败时记录告警日志并返回 0，不影响删除主流程。
-// 副作用：更新 publish_logs 的 status（invalidated）与 logs；
-// 记录不删除以便追溯，同时定时发种查重仍将其视为已处理，不会因此重新发种。
+// publishMatchKeys 计算用于匹配发种日志与队列任务的种子标识集合。
+// 参数/返回：hashes 为本次从下载器删除的种子 infohash；返回 infohash 与 seed_parameters.torrent_id 的去重合集。
+// 失败场景：站点侧标识映射查询失败时仅记录告警，退化为只用 infohash 匹配。
+// 副作用：无。
 //
-// 匹配口径：publish_logs.torrent_id 存的是站点侧种子标识（部分站点为数字 ID，不等于 infohash），
-// 因此先经 seed_parameters.hash → torrent_id 映射补齐，再把 infohash 与站点侧标识一起交给仓储作废。
-func (s *TorrentDataService) invalidatePublishLogs(hashes []string) int64 {
-	if s == nil || s.publishLogRepo == nil || len(hashes) == 0 {
-		return 0
-	}
-
+// 匹配口径：publish_logs / publish_queue_tasks 的 torrent_id 存的是站点侧种子标识
+// （部分站点为数字 ID，不等于 infohash），因此需要先把 infohash 映射成 torrent_id 一并匹配。
+func (s *TorrentDataService) publishMatchKeys(hashes []string) []string {
 	keys := append([]string{}, hashes...)
-	if s.repo != nil {
+	if s != nil && s.repo != nil {
 		if seedTorrentIDs, err := s.repo.ListSeedTorrentIDsByHashes(hashes); err != nil {
-			logx.Warnf(torrentDataLogModule, "查询种子站点侧标识失败，将仅按 infohash 作废发种日志 err=%v", err)
+			logx.Warnf(torrentDataLogModule, "查询种子站点侧标识失败，将仅按 infohash 匹配发种日志与队列任务 err=%v", err)
 		} else {
 			keys = append(keys, seedTorrentIDs...)
 		}
 	}
+	return compactStrings(keys)
+}
 
+// invalidatePublishLogs 把已被删除种子的发种日志标记为作废，返回作废条数。
+// 参数/返回：keys 为 infohash 与站点侧种子标识的合集（由 publishMatchKeys 计算）；返回被作废的日志条数。
+// 失败场景：仓储未注入、keys 为空或更新失败时记录告警日志并返回 0，不影响删除主流程。
+// 副作用：更新 publish_logs 的 status（invalidated）与 logs；
+// 记录不删除以便追溯，同时定时发种查重仍将其视为已处理，不会因此重新发种。
+func (s *TorrentDataService) invalidatePublishLogs(keys []string) int64 {
+	if s == nil || s.publishLogRepo == nil || len(keys) == 0 {
+		return 0
+	}
 	count, err := s.publishLogRepo.InvalidatePublishedByTorrentIDs(keys, "「一种多站」删除种子与文件")
 	if err != nil {
 		logx.Warnf(torrentDataLogModule, "作废发种日志失败 err=%v", err)
 		return 0
 	}
 	if count > 0 {
-		logx.Infof(torrentDataLogModule, "发种日志已作废 count=%d hashes=%d keys=%d", count, len(hashes), len(keys))
+		logx.Infof(torrentDataLogModule, "发种日志已作废 count=%d keys=%d", count, len(keys))
+	}
+	return count
+}
+
+// cancelQueuedPublishTasks 取消该种子在发布队列中尚未执行的任务，返回取消条数。
+// 参数/返回：keys 为 infohash 与站点侧种子标识的合集（由 publishMatchKeys 计算）；返回被取消的队列任务数。
+// 失败场景：队列仓储未注入、keys 为空或更新失败时记录告警并返回 0，不影响删除主流程。
+// 副作用：把 queued 任务改为 cancelled；已在执行（running/dispatched）的任务不中断。
+func (s *TorrentDataService) cancelQueuedPublishTasks(keys []string) int64 {
+	if s == nil || s.queueRepo == nil || len(keys) == 0 {
+		return 0
+	}
+	count, err := s.queueRepo.CancelQueuedTasksByTorrentIDs(keys, "「一种多站」删除种子与文件")
+	if err != nil {
+		logx.Warnf(torrentDataLogModule, "取消待发布队列任务失败 err=%v", err)
+		return 0
+	}
+	if count > 0 {
+		logx.Infof(torrentDataLogModule, "待发布队列任务已取消 count=%d keys=%d", count, len(keys))
 	}
 	return count
 }

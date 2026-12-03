@@ -258,15 +258,29 @@
             </template>
           </div>
 
-          <!-- 该种子的发布记录明细：发过哪些站点、结果、失败原因 -->
+          <!-- 该种子的发布记录明细：发过哪些站点、结果、失败原因（默认折叠，点标题展开） -->
           <div v-if="props.row.publish_sites && props.row.publish_sites.length" class="publish-detail">
-            <div class="publish-detail__header">
+            <div
+              class="publish-detail__header"
+              :class="{ 'is-expanded': isPublishDetailExpanded(props.row) }"
+              role="button"
+              tabindex="0"
+              :title="isPublishDetailExpanded(props.row) ? '收起发布记录' : '展开发布记录'"
+              @click.stop="togglePublishDetail(props.row)"
+              @keydown.enter.stop.prevent="togglePublishDetail(props.row)"
+              @keydown.space.stop.prevent="togglePublishDetail(props.row)"
+            >
+              <el-icon class="publish-detail__arrow"><CaretBottom /></el-icon>
               <span class="publish-detail__title">发布记录</span>
               <span class="publish-detail__hint">
                 共 {{ props.row.publish_sites.length }} 个站点，同一站点多次发布取最新状态
               </span>
+              <span class="publish-detail__toggle-text">{{
+                isPublishDetailExpanded(props.row) ? '收起' : '展开'
+              }}</span>
             </div>
             <el-table
+              v-if="isPublishDetailExpanded(props.row)"
               :data="props.row.publish_sites"
               size="small"
               border
@@ -1172,7 +1186,7 @@
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, reactive, watch, nextTick, computed } from 'vue'
 import { useRouter } from 'vue-router'
-import { Download, Close } from '@element-plus/icons-vue'
+import { Download, Close, CaretBottom } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import type { TableInstance, Sort } from 'element-plus'
 import type { ElTree } from 'element-plus'
@@ -2304,7 +2318,7 @@ const deleteTorrentRow = async (row: Torrent) => {
   let deleteFiles = false
   try {
     await ElMessageBox.confirm(
-      `确定要删除「${row.name}」吗？“删除记录和文件”会删除本系统已记录的全部下载器任务与文件（含同名同大小的隐藏残留记录）；若该下载器在设置中开启了“删除前核对副本”，未同步入库的副本也会一并删除。`,
+      `确定要删除「${row.name}」吗？“删除记录和文件”会删除本系统已记录的全部下载器任务与文件（含同名同大小的隐藏残留记录）；若该下载器在设置中开启了“删除前核对副本”，未同步入库的副本也会一并删除。发布队列里该种子尚未执行的任务会一并取消。`,
       '删除种子',
       {
         confirmButtonText: '删除记录和文件',
@@ -3201,6 +3215,19 @@ const siteTagTooltip = (row: Torrent, siteName: string): string => {
 /** 判断该行是否存在任何发布记录。 */
 const hasPublishRecords = (row: Torrent) => Boolean(row.publish_sites && row.publish_sites.length)
 
+// 展开行里的「发布记录」明细默认折叠：站点多时一口气铺开会把列表撑得很长，
+// 想看再点标题展开。按种子 unique_id 记住状态，收起/展开不会因为重渲染丢失。
+const expandedPublishDetails = ref<Set<string>>(new Set())
+const publishDetailKey = (row: Torrent) => String(row.unique_id ?? `${row.name}__${row.size}`)
+const isPublishDetailExpanded = (row: Torrent) => expandedPublishDetails.value.has(publishDetailKey(row))
+const togglePublishDetail = (row: Torrent) => {
+  const key = publishDetailKey(row)
+  const next = new Set(expandedPublishDetails.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedPublishDetails.value = next
+}
+
 // 删除「站点连接」= 清掉该站点在这颗种子下的详情链接地址（torrents.details）。
 // 只对「绿色」标签开放：绿色代表该站点已发布成功/有详情链接，才有链接可删；
 // 做种记录、发种记录与下载器任务都不动，因此删除后站点仍留在列表里（标签变蓝/无链接）。
@@ -3927,9 +3954,33 @@ watch(visibleColumns, () => {
 
 .publish-detail__header {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 10px;
-  margin-bottom: 6px;
+  cursor: pointer;
+  user-select: none;
+  padding: 2px 0;
+  border-radius: 4px;
+  outline: none;
+}
+
+.publish-detail__header:hover .publish-detail__title,
+.publish-detail__header:focus-visible .publish-detail__title {
+  color: #2f6fd0;
+}
+
+.publish-detail__arrow {
+  font-size: 12px;
+  color: #909399;
+  transition: transform 0.2s ease;
+}
+
+.publish-detail__header.is-expanded .publish-detail__arrow {
+  transform: rotate(180deg);
+}
+
+.publish-detail__toggle-text {
+  font-size: 12px;
+  color: #2f6fd0;
 }
 
 .publish-detail__title {
@@ -3945,6 +3996,7 @@ watch(visibleColumns, () => {
 
 .publish-detail__table {
   background: #fff;
+  margin-top: 8px;
 }
 
 .publish-status-text {

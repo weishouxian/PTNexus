@@ -5,7 +5,12 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/pt-nexus/server/internal/platform/logx"
 )
+
+// resourceInfoRepoLogModule 是资源信息仓储写库日志的模块名。
+const resourceInfoRepoLogModule = "资源信息库"
 
 // ResourceInfo 表示资源信息库中的一条影视资源元数据。
 // 用于按 豆瓣ID / IMDbID / TMDbID 复用标题、年份、国家、海报与简介，
@@ -145,8 +150,20 @@ func (r *MigrateRepository) UpsertResourceInfo(info *ResourceInfo) error {
 		return r.store.DB.Create(info).Error
 	}
 
-	// 资源已存在：直接复用库内数据，不回写、不更新任何字段、也不把本次抓取信息合并回库内记录。
-	// 仅在真正不存在时才插入新记录，从而保证“已存在则不修改”。
+	// 资源已存在：默认不回写、不更新任何字段，也不把本次抓取信息合并回库内记录，
+	// 从而保证“已存在则不修改”。
+	// 唯一例外是年份：年份是强字段且历史上会被片名里的数字带偏（银翼杀手2049 存成 2049），
+	// 一旦本次解析出非空年份且与库内不同，就直接覆盖，让后续抓取能自动纠偏。
+	if info.Year == "" || info.Year == strings.TrimSpace(existing.Year) {
+		return nil
+	}
+	if err := r.store.DB.Table("resource_info").Where("id = ?", existing.ID).Updates(map[string]any{
+		"year":       info.Year,
+		"updated_at": now,
+	}).Error; err != nil {
+		return err
+	}
+	logx.Infof(resourceInfoRepoLogModule, "资源信息年份已覆盖 id=%d before=%s after=%s", existing.ID, existing.Year, info.Year)
 	return nil
 }
 

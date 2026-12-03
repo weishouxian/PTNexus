@@ -1325,6 +1325,15 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			{name: "organized_at", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
 			{name: "published_at", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
 			{name: "retained_at", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
+			// publish_attempts / next_retry_at：发布入队失败后的退避重试控制。
+			// 之前失败只写 reject_reason、不改 status，导致每 30 秒重试一次；
+			// 对 NovaHD/DStudio 这类每次发种都重刷截图的源站会无限生成并上传截图。
+			{name: "publish_attempts", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "INT NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
+			{name: "next_retry_at", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
+			// screenshots_refreshed：本次发种流程是否已刷过正式截图，避免失败重试时重复生成上传。
+			{name: "screenshots_refreshed", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "BOOLEAN NOT NULL DEFAULT FALSE"}},
+			// retention_minutes：发布时快照规则保种时间，规则被删除后仍能按快照执行保种清理。
+			{name: "retention_minutes", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "INT NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
 			{name: "created_at", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "DATETIME NOT NULL", "postgresql": "TIMESTAMP NOT NULL"}},
 			{name: "updated_at", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "DATETIME NOT NULL", "postgresql": "TIMESTAMP NOT NULL"}},
 		},
@@ -1779,6 +1788,10 @@ func (m *SchemaManager) createAutoSeedMySQLTables() error {
 			organized_at DATETIME NULL,
 			published_at DATETIME NULL,
 			retained_at DATETIME NULL,
+			publish_attempts INT NOT NULL DEFAULT 0,
+			next_retry_at DATETIME NULL,
+			screenshots_refreshed TINYINT(1) NOT NULL DEFAULT 0,
+			retention_minutes INT NOT NULL DEFAULT 0,
 			created_at DATETIME NOT NULL,
 			updated_at DATETIME NOT NULL
 		) ENGINE=InnoDB ROW_FORMAT=Dynamic`,

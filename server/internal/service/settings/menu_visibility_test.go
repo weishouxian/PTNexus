@@ -40,13 +40,21 @@ func TestMenuVisibilityDefaultsAndSave(t *testing.T) {
 	if got["home"] {
 		t.Error("保存后首页菜单应隐藏")
 	}
-	if !got["auto_seed"] {
-		t.Error("保存后自动发种菜单应显示（用户配置覆盖环境变量默认值）")
+	// 环境变量是硬门禁：PTNEXUS_SHOW_AUTO_SEED=false 时，用户在设置页保存 true 也不能放出来。
+	if got["auto_seed"] {
+		t.Error("环境变量关闭时，保存 true 也不应显示自动发种菜单")
 	}
 	if !got["info"] {
 		t.Error("未提交的菜单项应保持默认显示")
 	}
 	if _, exists := got["unknown_key"]; exists {
 		t.Error("未知菜单键不应写入配置")
+	}
+
+	// 环境变量打开后，之前保存的 true 才生效。
+	t.Setenv(config.ShowAutoSeedMenuEnv, "true")
+	got = svc.GetMenuVisibility()
+	if !got["auto_seed"] {
+		t.Error("环境变量打开后，已保存的自动发种菜单应显示")
 	}
 }

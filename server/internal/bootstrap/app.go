@@ -97,6 +97,8 @@ func NewApp() (*App, error) {
 	publishLogRepo := repository.NewPublishLogRepository(store)
 	// 「一种多站」删除种子（含文件）时，需要把命中的发种日志标记为已作废，避免定时发种又发一遍。
 	torrentDataService.SetPublishLogRepository(publishLogRepo)
+	// 同时取消该种子在发布队列里尚未执行的任务，避免删除后队列继续跑到必然失败。
+	torrentDataService.SetPublishQueueRepository(queueRepo)
 
 	migrateService := migrationflow.NewMigrateService(migrateRepo, cfgManager)
 	migrateService.InitPublishQueue(queueRepo, statsRepo)
@@ -135,6 +137,8 @@ func NewApp() (*App, error) {
 	autoSeedService := autoseed.NewService(autoSeedRepo, cfgManager)
 	autoSeedService.SetEnqueueFn(migrateService.EnqueuePublishQueueBatch)
 	autoSeedService.SetFetchSeedFn(migrateService.FetchAndStore)
+	// 设置页改「轮询间隔」后立刻唤醒调度器重算，避免要等满上一轮才生效。
+	settingsService.SetAutoSeedSchedulerHook(autoSeedService.Wake)
 	autoSeedService.Start()
 	autoSeedHandler := handler.NewAutoSeedHandler(autoSeedService)
 	resourceInfoHandler := handler.NewResourceInfoHandler(migrateRepo)
@@ -540,6 +544,8 @@ func registerRoutes(
 		// 站点数据定时刷新：页面顶部「定时刷新」读写每天执行时刻。
 		configAPI.GET("/site_data_refresh", configHandler.GetSiteDataRefresh)
 		configAPI.POST("/site_data_refresh", configHandler.SaveSiteDataRefresh)
+		configAPI.GET("/auto_seed_scheduler", configHandler.GetAutoSeedScheduler)
+		configAPI.POST("/auto_seed_scheduler", configHandler.SaveAutoSeedScheduler)
 	}
 
 	scheduledSeedAPI := engine.Group("/api/scheduled-seed")

@@ -589,6 +589,50 @@ func (r *PublishQueueRepository) CancelQueuedTask(id int64, reason string) error
 	return ErrPublishQueueTaskNotQueued
 }
 
+// CancelQueuedTasksByTorrentIDs 按种子标识批量取消待发布任务（仅 queued 状态）。
+// 参数/返回：torrentIDs 为 publish_queue_tasks.torrent_id 候选值（站点侧种子标识或 infohash）；
+// reason 为取消原因；返回被取消的任务数。
+// 失败场景：仓储未初始化或更新失败时返回 error；入参为空时直接返回 0。
+// 副作用：把 queued 任务改为 cancelled，并清空 next_run_at/started_at、写入 finished_at 与 last_error。
+// 说明：running/dispatched 任务已在执行，这里不中断，避免与执行器状态竞争。
+func (r *PublishQueueRepository) CancelQueuedTasksByTorrentIDs(torrentIDs []string, reason string) (int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return 0, errors.New("publish queue repo is nil")
+	}
+	ids := make([]string, 0, len(torrentIDs))
+	seen := map[string]struct{}{}
+	for _, raw := range torrentIDs {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		if _, exists := seen[trimmed]; exists {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		ids = append(ids, trimmed)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	result := r.store.DB.Table("publish_queue_tasks").
+		Where("torrent_id IN ?", ids).
+		Where("status = ?", PublishQueueStatusQueued).
+		Updates(map[string]any{
+			"status":      PublishQueueStatusCancelled,
+			"next_run_at": nil,
+			"started_at":  nil,
+			"finished_at": nowText,
+			"last_error":  strings.TrimSpace(reason),
+			"updated_at":  nowText,
+		})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
+}
+
 // PromoteQueuedTaskToNow 把 queued 任务的可执行时间提前到当前时刻，使队列下一轮扫描立即领取执行。
 // 参数/返回：id 为任务主键；now 为当前时间；返回 error。
 // 失败场景：任务不存在返回 ErrPublishQueueTaskNotFound；任务非 queued 返回 ErrPublishQueueTaskNotQueued；更新失败返回 error。

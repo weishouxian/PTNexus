@@ -18,6 +18,8 @@ type SettingsService struct {
 	iyuuLogs []string
 
 	iyuuTrigger func() map[string]any
+	// autoSeedSchedulerHook 在自动发种调度配置变更后触发，用于唤醒调度器立即重算轮询间隔。
+	autoSeedSchedulerHook func()
 }
 
 func NewSettingsService(cfg *config.Manager) *SettingsService {
