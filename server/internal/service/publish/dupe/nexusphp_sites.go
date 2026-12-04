@@ -20,12 +20,16 @@ import "strings"
 //   - ssd     ：springsunday.net（不可说）search_area 0/3/4/5（有豆瓣）→ 豆瓣 + IMDb + 标题；
 //     筛选为平铺名（medium1 生效、medium[] 返回 0）；type 段位是 501 电影/502 剧集（不是 401）。
 //     IMDb / 豆瓣检索均接受 tt 前缀与纯数字（实测 1160419 与 tt1160419 结果相同），无需特殊处理。
+//   - ilolicon：mua.xloli.cc（爱萝莉）search_area 0/4/9（豆瓣是 9 不是 5）→ 豆瓣 + IMDb + 标题；
+//     筛选为「纯字段名=值」形式（medium=12 / standard=1 / codec=8 / audiocodec=6 / cat=405，
+//     既非平铺名也非数组名）。类型是动漫站，cat=405 动画、412 剧集等。
 const (
 	hdhomeDupeLogModule   = "发布-dupe校验-家园"
 	pterclubDupeLogModule = "发布-dupe校验-猫站"
 	ourbitsDupeLogModule  = "发布-dupe校验-我堡"
 	chdbitsDupeLogModule  = "发布-dupe校验-彩虹岛"
 	ssdDupeLogModule      = "发布-dupe校验-不可说"
+	iloliconDupeLogModule = "发布-dupe校验-爱萝莉"
 )
 
 // CheckHDHomeDupe 在 HDHome（家园）检索 dupe 候选。
@@ -63,6 +67,13 @@ func CheckSSDDupe(query Query) (Result, string, error) {
 	return checkNexusPHPSiteDupe("ssd", query, ssdDupeLogModule)
 }
 
+// CheckIloliconDupe 在 ilolicon（爱萝莉，mua.xloli.cc）检索 dupe 候选。
+// 参数/返回：query 为检索输入；返回命中结论、过程日志与错误。
+// 副作用：向站点发起 1~3 次 GET 请求。
+func CheckIloliconDupe(query Query) (Result, string, error) {
+	return checkNexusPHPSiteDupe("ilolicon", query, iloliconDupeLogModule)
+}
+
 // siteDupeLogModules 汇总各站点 dupe 校验的日志模块名。
 // 放在 dupe 包内作为唯一来源：站点适配器与通用钩子都从这里取，避免同一个名字在两处各写一遍。
 var siteDupeLogModules = map[string]string{
@@ -73,6 +84,7 @@ var siteDupeLogModules = map[string]string{
 	"ourbits":   ourbitsDupeLogModule,
 	"chdbits":   chdbitsDupeLogModule,
 	"ssd":       ssdDupeLogModule,
+	"ilolicon":  iloliconDupeLogModule,
 }
 
 // LogModuleForSite 返回站点 dupe 校验的日志模块名（未接入的站点返回空串）。

@@ -46,6 +46,8 @@ func CheckBySite(siteCode string, query Query) (Result, string, error) {
 		return CheckChdbitsDupe(query)
 	case "ssd":
 		return CheckSSDDupe(query)
+	case "ilolicon":
+		return CheckIloliconDupe(query)
 	default:
 		return Result{}, "", fmt.Errorf("站点 %s 未实现 dupe 检索", strings.TrimSpace(siteCode))
 	}

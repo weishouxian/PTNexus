@@ -1,6 +1,28 @@
 # 站点名称
 site_name: "ilolicon"
 
+# dupe 校验（发布前查重）。仅当站点设置里开启「dupe 校验」时生效。
+# 实测（mua.xloli.cc/torrents.php，标准 NexusPHP）：
+#  - search_area 为 0=标题 / 4=IMDb ID / 9=Douban ID（该站另有 5=Bangumi标签 6=Bangumi ID 7=TMDB 8=MAL，未用）。
+#    ⚠️ 豆瓣是 9、不是其它站的 5；IMDb 是 4（tt 前缀与纯数字都命中，实测 tt32820897 与 32820897 同为 16 条）。
+#  - 筛选参数是「纯字段名=值」形式（medium=12 / standard=1 / codec=8 / audiocodec=6 / cat=405），
+#    既不是平铺名 medium12=1，也不是数组名 medium[]=12（三者都已实测，只有纯字段名生效）。
+#    值与上传页 mappings 一致（medium.webdl=12、resolution.r1080p=1、video.h265=8、audio.aac=6、category.animation=405）。
+dupe_check:
+  enabled: true
+  search_path: "torrents.php"
+  search_area_param: "search_area"
+  search_areas:
+    douban: "9"
+    imdb: "4"
+    title: "0"
+  param_templates:
+    type: "cat"
+    medium: "medium"
+    resolution: "standard"
+    video_codec: "codec"
+    audio_codec: "audiocodec"
+
 # 表单字段定义
 form_fields:
   category: "type" # 类别字段（固定发布到种子区）
