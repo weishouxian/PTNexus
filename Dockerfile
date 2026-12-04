@@ -156,13 +156,15 @@ RUN set -eux; \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
 
-# --- ffmpeg 9.0（静态构建，替换 Debian 源的 5.1）---
+# --- ffmpeg 9.1（静态构建，替换 Debian 源的 5.1）---
 # Debian bookworm 源的 ffmpeg 仍是 5.1，对 HEVC m2ts 快速 seek 会报
 # "Could not find ref with POC" 产出花帧；且 HDR10/HLG 截图需 libplacebo 做色调映射，
-# 5.1 的 libplacebo 过老。这里下载 BtbN 的静态 ffmpeg 9.0（含 libplacebo），
+# 5.1 的 libplacebo 过老。这里下载 BtbN 的静态 ffmpeg 9.1（含 libplacebo），
 # 软链 ffmpeg/ffprobe 到 /usr/local/bin，使 server 的 resolveBinary("ffmpeg", ...)
-# 走 PATH 即可命中 9.0，无需额外环境变量。
+# 走 PATH 即可命中 9.1，无需额外环境变量。
 # 架构命名：amd64 -> linux64，arm64 -> linuxarm64。
+# ⚠️ BtbN 的 latest tag 滚动更新，n9.x 分支会退役：n9.0 已于 2026-12 退役（404），
+# 现用 n9.1；将来再 404 时查 https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest 取当前版本号。
 ARG TARGETARCH
 RUN set -eux; \
     case "${TARGETARCH}" in \
@@ -170,8 +172,8 @@ RUN set -eux; \
       arm64) FF_ARCH="linuxarm64" ;; \
       *) echo "Unsupported TARGETARCH for ffmpeg: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    FF_VER="n9.0-latest"; \
-    FF_DIR="ffmpeg-${FF_VER}-${FF_ARCH}-gpl-9.0"; \
+    FF_VER="n9.1-latest"; \
+    FF_DIR="ffmpeg-${FF_VER}-${FF_ARCH}-gpl-9.1"; \
     FF_TARBALL="${FF_DIR}.tar.xz"; \
     FF_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/${FF_TARBALL}"; \
     mkdir -p /opt/ffmpeg-static; \
