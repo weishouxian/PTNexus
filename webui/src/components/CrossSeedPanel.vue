@@ -345,6 +345,8 @@ interface SiteStatus {
   uses_public_publisher?: boolean
   uses_public_extractor?: boolean
   forbidden_transfer_sites?: string[]
+  /** 允许官组资源回传到本站（sites_data.json:allow_official_backflow），默认 false。 */
+  allow_official_backflow?: boolean
 }
 
 interface ScreenshotPreviewCandidateItem {
@@ -1552,7 +1554,42 @@ const isTargetSiteSelectable = (siteName: string): boolean => {
   return true
 }
 
+// 官种回传判定：官组资源（如 -LongWeb）不允许再发回它自己的官种站。
+// 与「官种站禁转黑名单」是两条独立规则 —— 黑名单为空时也要拦，除非目标站在
+// sites_data.json 里显式声明 allow_official_backflow=true（站点确实接受回传，例如补档）。
+const isOfficialBackflowBlocked = (siteName: string): boolean => {
+  const officialSite = String(
+    torrentData.value.official_site ||
+      torrentData.value.standardized_params.official_site ||
+      '',
+  )
+    .trim()
+    .toLowerCase()
+  if (!officialSite) return false
+
+  // 目标站已有该种子（仅开启「更新已有种子信息」时才可能走到发布）属于信息更新，
+  // 不是「把官种再传一次」，放行；后端按 upload_data.target_site_exists 同样跳过回传拦截。
+  if (autoUpdateExistingTorrent.value && torrent.value?.sites?.[siteName]) return false
+
+  const targetStatus = allSitesStatus.value.find((site) => site.name === siteName)
+  if (!targetStatus || targetStatus.allow_official_backflow) return false
+
+  const officialStatus = allSitesStatus.value.find((site) =>
+    [site.name, site.site].some(
+      (value) => String(value || '').trim().toLowerCase() === officialSite,
+    ),
+  )
+  // 官种站与目标站是同一个对象时直接命中；官种站不在列表里时退回别名比较，避免漏判。
+  if (officialStatus && officialStatus === targetStatus) return true
+  return [targetStatus.name, targetStatus.site].some(
+    (value) => String(value || '').trim().toLowerCase() === officialSite,
+  )
+}
+
 const isTransferForbidden = (siteName: string): boolean => {
+  // 官种回传优先判定，文案与黑名单拦截区分开（见 CrossSeedStepSiteSelection）。
+  if (isOfficialBackflowBlocked(siteName)) return true
+
   const officialSite = String(
     torrentData.value.official_site ||
       torrentData.value.standardized_params.official_site ||
@@ -2951,6 +2988,7 @@ provide(crossSeedPanelContextKey, {
   getButtonType,
   isTargetSiteSelectable,
   isTransferForbidden,
+  isOfficialBackflowBlocked,
   toggleSiteSelection,
   isAutoUpdateHighlightSite,
   isIloliconSite,

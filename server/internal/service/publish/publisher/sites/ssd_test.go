@@ -177,6 +177,98 @@ func TestPublishSSDScreenshotMustBePNG(t *testing.T) {
 	}
 }
 
+// TestPublishSSDRejectsPlaylet 验证带「短剧」标签的种子在不可说站点被确定性拒绝
+// （PreCheckError，上层判为「预检查限制跳过」），并覆盖「类型是短剧 / 单集不足 5 分钟」的自动补标场景。
+func TestPublishSSDRejectsPlaylet(t *testing.T) {
+	publish := func(t *testing.T, uploadData map[string]any) error {
+		t.Helper()
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/upload.php"):
+				w.Header().Set("Content-Type", "text/html; charset=utf-8")
+				fmt.Fprint(w, `<html><head><title>SSD :: 发布</title></head><body>
+<form action="takeupload.php" method="post" enctype="multipart/form-data">
+<input type="file" name="file"/>
+<input type="text" name="name"/>
+</form></body></html>`)
+			case strings.HasSuffix(r.URL.Path, "/takeupload.php"):
+				http.Redirect(w, r, "/details.php?id=1", http.StatusFound)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		torrentPath := t.TempDir() + "/x.torrent"
+		if err := os.WriteFile(torrentPath, []byte("d8:announce0:4:infod4:name6:testee"), 0o644); err != nil {
+			t.Fatalf("写种子失败: %v", err)
+		}
+		input := publisher.PublishInput{
+			SiteCode:    "ssd",
+			BaseURL:     srv.URL,
+			Cookie:      "SPRINGID=test",
+			TargetName:  "不可说",
+			TorrentPath: torrentPath,
+			Title:       "Test Drama 2024 1080p WEB-DL H.265 AAC 2.0-GROUP",
+			MediaInfo:   toStringAny(uploadData["mediainfo"], ""),
+			UploadData:  uploadData,
+		}
+		_, err := PublishSSD(input)
+		return err
+	}
+
+	baseData := func() map[string]any {
+		return map[string]any{
+			"standardized_params": map[string]any{
+				"type":        "category.tv_series",
+				"source":      "source.china",
+				"medium":      "medium.webdl",
+				"resolution":  "resolution.r1080p",
+				"video_codec": "video.h265",
+				"audio_codec": "audio.aac",
+				"tags":        []any{"tag.中字"},
+			},
+			"intro": map[string]any{"statement": "短剧声明"},
+		}
+	}
+
+	// 1. 标签里明确带短剧 → 拒绝。
+	withTag := baseData()
+	withTag["standardized_params"].(map[string]any)["tags"] = []any{"tag.短剧"}
+	withTag["mediainfo"] = "General\nFormat : Matroska"
+	if err := publish(t, withTag); err == nil {
+		t.Fatal("带短剧标签的种子应被拒绝，实际通过")
+	} else if _, ok := publisher.AsPreCheckError(err); !ok {
+		t.Fatalf("短剧应返回 *PreCheckError，实际=%T: %v", err, err)
+	}
+
+	// 2. 类型是短剧（存量种子标签里没写短剧）→ 自动补标后拒绝。
+	legacy := baseData()
+	legacy["standardized_params"].(map[string]any)["type"] = "category.playlet"
+	legacy["mediainfo"] = "General\nFormat : Matroska"
+	if err := publish(t, legacy); err == nil {
+		t.Fatal("类型为短剧的种子应被拒绝，实际通过")
+	} else if _, ok := publisher.AsPreCheckError(err); !ok {
+		t.Fatalf("类型短剧应返回 *PreCheckError，实际=%T: %v", err, err)
+	}
+
+	// 3. 电视剧单集 3 分钟 → 自动判为短剧后拒绝。
+	shortEpisode := baseData()
+	shortEpisode["mediainfo"] = "General\nDuration : 3 min 12 s\n"
+	if err := publish(t, shortEpisode); err == nil {
+		t.Fatal("单集 3 分钟的电视剧应被拒绝，实际通过")
+	} else if _, ok := publisher.AsPreCheckError(err); !ok {
+		t.Fatalf("短集数应返回 *PreCheckError，实际=%T: %v", err, err)
+	}
+
+	// 4. 普通 45 分钟剧集 → 正常通过。
+	normal := baseData()
+	normal["mediainfo"] = "General\nDuration : 45 min 0 s\n"
+	if err := publish(t, normal); err != nil {
+		t.Fatalf("常规剧集应正常发种，实际失败: %v", err)
+	}
+}
+
 // 中国大陆/香港/台湾/港台复合产地都不下发 mandarin；其他产地照常下发 mandarin=1。
 func TestPublishSSDMandarinRule(t *testing.T) {
 	capture := func(t *testing.T, source string) map[string]string {

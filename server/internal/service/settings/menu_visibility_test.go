@@ -22,7 +22,8 @@ func TestMenuVisibilityDefaultsAndSave(t *testing.T) {
 		t.Fatalf("应返回全部 %d 个菜单键，实际 %d", len(menuVisibilityKeys), len(got))
 	}
 	for _, key := range menuVisibilityKeys {
-		want := key != "auto_seed"
+		// 默认值来自 menuVisibilityDefaultHidden：自动发种、发种日志、做种检索、资源信息、番组数据默认隐藏。
+		want := !menuVisibilityDefaultHidden[key]
 		if got[key] != want {
 			t.Errorf("默认 %q 应为 %v，实际 %v", key, want, got[key])
 		}
@@ -46,6 +47,16 @@ func TestMenuVisibilityDefaultsAndSave(t *testing.T) {
 	}
 	if !got["info"] {
 		t.Error("未提交的菜单项应保持默认显示")
+	}
+	// 默认隐藏的项在用户显式保存 true 后应显示（不落库时保持隐藏）。
+	if got["publish_logs"] {
+		t.Error("未保存时发种日志菜单应保持默认隐藏")
+	}
+	if err := svc.SaveMenuVisibility(map[string]bool{"publish_logs": true}); err != nil {
+		t.Fatal(err)
+	}
+	if !svc.GetMenuVisibility()["publish_logs"] {
+		t.Error("显式保存 true 后发种日志菜单应显示")
 	}
 	if _, exists := got["unknown_key"]; exists {
 		t.Error("未知菜单键不应写入配置")

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/pt-nexus/server/internal/config"
 	"github.com/pt-nexus/server/internal/platform/logx"
 	"gorm.io/gorm"
 )
@@ -545,8 +546,12 @@ func (r *SiteRepository) SitesStatus() ([]map[string]any, error) {
 	}
 
 	result := make([]map[string]any, 0, len(raw))
+	// 官种回传白名单来自 sites_data.json（不在 sites 表里），批量场景一次读取后按站点匹配。
+	backflowAllowlist := config.OfficialBackflowSiteSet()
 	for _, row := range raw {
 		migration := toIntWithDefault(row["migration"], 0)
+		_, allowBackflowBySite := backflowAllowlist[strings.ToLower(strings.TrimSpace(toString(row["site"], "")))]
+		_, allowBackflowByNick := backflowAllowlist[strings.ToLower(strings.TrimSpace(toString(row["nickname"], "")))]
 		result = append(result, map[string]any{
 			"name":                     toString(row["nickname"], ""),
 			"site":                     toString(row["site"], ""),
@@ -558,6 +563,8 @@ func (r *SiteRepository) SitesStatus() ([]map[string]any, error) {
 			"can_publish":              toIntWithDefault(row["can_publish"], 1) != 0,
 			"publish_mode":             normalizeSitePublishMode(row["publish_mode"]),
 			"forbidden_transfer_sites": siteStringListFromAny(row["forbidden_transfer_sites"]),
+			// 允许官组资源回传到本站（sites_data.json:allow_official_backflow），默认 false。
+			"allow_official_backflow": allowBackflowBySite || allowBackflowByNick,
 			"dupe_check_enabled":       toIntWithDefault(row["dupe_check_enabled"], 0) != 0,
 			"tags":                     siteStringListFromAny(row["tags"]),
 			"dupe_size_tolerance_bytes": toInt64WithDefault(

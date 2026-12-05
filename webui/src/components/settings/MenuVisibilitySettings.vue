@@ -68,7 +68,7 @@ interface MenuItem {
 // 顺序与顶部导航一致；settings 只展示不开放开关。
 const menuItems: MenuItem[] = [
   { key: 'home', label: '首页', path: '/' },
-  { key: 'info', label: '流量统计', path: '/info' },
+  { key: 'info', label: '报表展示', path: '/info' },
   { key: 'torrents', label: '一种多站', path: '/torrents' },
   { key: 'reseed', label: '辅种', path: '/reseed' },
   { key: 'scheduled_seeding', label: '定时发种', path: '/scheduled-seeding' },
@@ -93,7 +93,16 @@ const visibleMenuItems = computed(() =>
   menuItems.filter((item) => envFlags.value[item.key] !== false),
 )
 
-const defaultValue = (key: string) => key !== 'auto_seed' && key !== 'settings'
+// 与 App.vue 的 defaultHiddenMenuKeys、后端 settings/menu_visibility.go 的
+// menuVisibilityDefaultHidden 保持一致：这些低频维护入口默认不显示。
+const defaultHiddenMenuKeys = new Set([
+  'auto_seed',
+  'publish_logs',
+  'sites',
+  'resource_info',
+  'bangumi',
+])
+const defaultValue = (key: string) => key === 'settings' || !defaultHiddenMenuKeys.has(key)
 
 const loadVisibility = async () => {
   loading.value = true

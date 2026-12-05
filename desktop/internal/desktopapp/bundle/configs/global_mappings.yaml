@@ -120,13 +120,13 @@ global_standard_keys:
     "偶像": "category.documentaries"
 
     # 短剧相关
-    "短剧": "category.playlet"
-    "ShortDrama/短剧": "category.playlet"
-    "Playlet/短剧": "category.playlet"
-    "Playlet（短剧）": "category.playlet"
-    "Playlet": "category.playlet"
-    "Short Play": "category.playlet"
-    "短剧/ShortDrama": "category.playlet"
+    "短剧": "category.tv_series"
+    "ShortDrama/短剧": "category.tv_series"
+    "Playlet/短剧": "category.tv_series"
+    "Playlet（短剧）": "category.tv_series"
+    "Playlet": "category.tv_series"
+    "Short Play": "category.tv_series"
+    "短剧/ShortDrama": "category.tv_series"
 
     # 游戏相关
     "游戏": "category.game"
@@ -796,6 +796,16 @@ global_standard_keys:
     # 内容相关标签
     "合集": "tag.合集"
     "分集": "tag.分集"
+    # 短剧：源站标签写法各异（短剧 / 微短剧 / ShortDrama / Playlet），统一收成 tag.短剧。
+    # 类型侧不再保留 category.playlet（短剧一律是电视剧 + 本标签）。
+    "短剧": "tag.短剧"
+    "微短剧": "tag.短剧"
+    "ShortDrama": "tag.短剧"
+    "ShortDrama/短剧": "tag.短剧"
+    "Short Play": "tag.短剧"
+    "Playlet": "tag.短剧"
+    "Playlet/短剧": "tag.短剧"
+    "Playlet（短剧）": "tag.短剧"
     "单集": "tag.单集"
     "完结": "tag.完结"
     "原声": "tag.原声"

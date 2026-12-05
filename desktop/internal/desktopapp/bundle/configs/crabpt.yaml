@@ -44,7 +44,7 @@ source_parsers:
     type:
       "电影": "category.movie"
       "电视剧": "category.tv_series"
-      "短剧": "category.playlet"
+      "短剧": "category.tv_series"
       "音乐": "category.music"
       "动漫": "category.animation"
       "MV": "category.mv"

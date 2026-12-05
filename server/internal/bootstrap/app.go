@@ -72,6 +72,10 @@ func NewApp() (*App, error) {
 	authService := service.NewAuthService(cfgManager)
 	settingsService := service.NewSettingsService(cfgManager)
 	statsRepo := repository.NewStatsRepository(store)
+	// 站点发布数汇总表：报表页直接读它，数据由查询时从 publish_logs 结算写入。
+	if err := statsRepo.MigratePublishStatsDaily(); err != nil {
+		return nil, fmt.Errorf("初始化站点发布数统计表失败: %w", err)
+	}
 	statsService := service.NewStatsService(statsRepo, cfgManager)
 	trackerService := service.NewTrackerService(statsRepo, cfgManager)
 	trackerService.Start()
@@ -137,6 +141,8 @@ func NewApp() (*App, error) {
 	autoSeedService := autoseed.NewService(autoSeedRepo, cfgManager)
 	autoSeedService.SetEnqueueFn(migrateService.EnqueuePublishQueueBatch)
 	autoSeedService.SetFetchSeedFn(migrateService.FetchAndStore)
+	// 自动发种日志：进度/截图/mediainfo/ptgen/发种事件统一落 auto_seed_logs，供页面「自动发种日志」页签查询。
+	autoSeedService.SetLogRepository(repository.NewAutoSeedLogRepository(store))
 	// 设置页改「轮询间隔」后立刻唤醒调度器重算，避免要等满上一轮才生效。
 	settingsService.SetAutoSeedSchedulerHook(autoSeedService.Wake)
 	autoSeedService.Start()
@@ -410,6 +416,8 @@ func registerRoutes(
 		api.GET("/traffic_collect_status", statsHandler.CollectStatus)
 		api.GET("/site_stats", statsHandler.SiteStats)
 		api.GET("/group_stats", statsHandler.GroupStats)
+		// 报表展示页「站点发布数」：按站点汇总区间内的成功/已存在/失败数，数据源 publish_stats_daily。
+		api.GET("/publish_stats", statsHandler.PublishStats)
 
 		api.GET("/cross-seed-data/unique-paths", crossSeedHandler.UniquePaths)
 		api.GET("/cross-seed-data", crossSeedHandler.Data)
@@ -516,6 +524,8 @@ func registerRoutes(
 		sitesAPI.DELETE("/tasks/items/config", siteTaskHandler.DeletePlan)
 		sitesAPI.POST("/tasks/items/run", siteTaskHandler.RunPlan)
 		sitesAPI.GET("/tasks/logs", siteTaskHandler.Logs)
+		// 今日任务执行情况：需执行/成功/失败/待执行 + 下一个执行时间（query date=YYYY-MM-DD）。
+		sitesAPI.GET("/tasks/summary", siteTaskHandler.TaskSummary)
 		// 清空执行日志：POST /tasks/logs/clear（body 带筛选条件，全空则清空整表）。
 		sitesAPI.POST("/tasks/logs/clear", siteTaskHandler.ClearLogs)
 		// 每日签到：签到入口由 signin_targets.go 的静态清单决定，不做能力探测。
@@ -579,6 +589,9 @@ func registerRoutes(
 		autoSeedAPI.POST("/items/publish", autoSeedHandler.PublishItems)
 		autoSeedAPI.POST("/items/delete", autoSeedHandler.DeleteItems)
 		autoSeedAPI.GET("/progress", autoSeedHandler.Progress)
+		autoSeedAPI.POST("/progress/sync", autoSeedHandler.SyncProgress)
+		autoSeedAPI.GET("/logs", autoSeedHandler.ListLogs)
+		autoSeedAPI.POST("/logs/clear", autoSeedHandler.ClearLogs)
 	}
 
 	logsAPI := engine.Group("/api/logs")

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 
+	"github.com/pt-nexus/server/internal/config"
 	"gorm.io/gorm"
 )
 
@@ -21,10 +22,17 @@ func (r *MigrateRepository) FindOfficialSiteByGroup(releaseGroup string) (string
 	return r.FindSiteNicknameByGroup(releaseGroup)
 }
 
-// IsTransferForbiddenByOfficialSite 判断官种站是否禁止转种到目标站。
-// 参数/返回：officialSite 为官种站 nickname/site，targetSite 为目标站 nickname/site；命中返回 true 与匹配到的禁转站点。
+// IsTransferForbiddenByOfficialSite 判断官种站是否禁止把该种子发到目标站。
+// 参数/返回：officialSite 为官种站 nickname/site，targetSite 为目标站 nickname/site；
+// 命中返回 true、命中的目标站（官种回传时返回官种站自身）与错误。
+//
+// 两条判据（任一命中即禁止）：
+//  1. 官种回传：目标站就是官种站本身 —— 把官组资源再发回它的首发站属于重复转载，
+//     默认禁止；目标站在 sites_data.json 里声明 allow_official_backflow=true 时放行（白名单）；
+//  2. 转种黑名单：官种站的 forbidden_transfer_sites 里登记了目标站（站点管理页可配）。
+//
 // 失败场景：仓储未初始化或 sites 查询失败时返回错误。
-// 副作用：无副作用，仅读取 sites 表。
+// 副作用：无副作用，仅读取 sites 表与 sites_data.json。
 func (r *MigrateRepository) IsTransferForbiddenByOfficialSite(officialSite, targetSite string) (bool, string, error) {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return false, "", errors.New("migrate repo is nil")
@@ -45,6 +53,19 @@ func (r *MigrateRepository) IsTransferForbiddenByOfficialSite(officialSite, targ
 		targetAliases = map[string]struct{}{strings.ToLower(targetSite): {}}
 	}
 
+	// 判据 1：官种回传。官种站别名与目标站别名有交集即视为同一站。
+	// ⚠️ 这里不能只看「官种站自己的禁转名单」——名单为空是常态，官种回传必须无条件拦。
+	officialAliases := siteAliasesForName(rows, officialSite)
+	if len(officialAliases) == 0 {
+		// 官种站标识没在 sites 表命中（例如传了未登记的别名）时退回裸字符串比较，
+		// 避免因查不到行而漏掉回传拦截。
+		officialAliases = map[string]struct{}{strings.ToLower(officialSite): {}}
+	}
+	if siteAliasesIntersect(officialAliases, targetAliases) &&
+		!config.SiteAllowsOfficialBackflow(targetSite) {
+		return true, officialSite, nil
+	}
+
 	for _, row := range rows {
 		if !siteRowMatchesName(row, officialSite) {
 			continue
@@ -56,6 +77,22 @@ func (r *MigrateRepository) IsTransferForbiddenByOfficialSite(officialSite, targ
 		}
 	}
 	return false, "", nil
+}
+
+// siteAliasesIntersect 判断两组站点别名（nickname/site 小写）是否存在交集，即两个名字指向同一站点。
+func siteAliasesIntersect(left, right map[string]struct{}) bool {
+	if len(left) == 0 || len(right) == 0 {
+		return false
+	}
+	if len(left) > len(right) {
+		left, right = right, left
+	}
+	for alias := range left {
+		if _, exists := right[alias]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 // BackfillOfficialSites 根据已有制作组字段回填 torrents 与 seed_parameters 的官种站。

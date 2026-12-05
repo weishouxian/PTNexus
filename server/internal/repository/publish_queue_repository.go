@@ -78,6 +78,11 @@ type PublishQueueTask struct {
 	// 由服务层按 context_json 里的 Hash 关联 torrents.size 回填，原始单位为字节。
 	Size          int64  `json:"size" gorm:"-"`
 	SizeFormatted string `json:"size_formatted" gorm:"-"`
+
+	// FailureReason 为展示用派生字段（不落库）：失败/被站点拒绝的可读原因。
+	// 由 last_error 抽出站点给出的提示（如「你没有发布种子的权限……」），供进度页「失败原因」列
+	// 直接展示；last_error 本身可能含整段发布日志甚至 HTML，不能直接塞进表格。
+	FailureReason string `json:"failure_reason" gorm:"-"`
 }
 
 func (PublishQueueTask) TableName() string { return "publish_queue_tasks" }
@@ -100,6 +105,7 @@ func (t *PublishQueueTask) AfterFind(tx *gorm.DB) error {
 	// time.Time.String() 出 "2006-01-02 15:04:05 +0800 CST"（带时区后缀）也需归一。
 	t.CreatedAt = normalizeQueueTimeStringValue(t.CreatedAt)
 	t.UpdatedAt = normalizeQueueTimeStringValue(t.UpdatedAt)
+	t.FailureReason = deriveQueueFailureReason(t.LastError)
 	return nil
 }
 
@@ -525,6 +531,61 @@ func (r *PublishQueueRepository) UpdateTaskAfterExists(id int64, result string) 
 			"last_result": strings.TrimSpace(result),
 			"updated_at":  nowText,
 		}).Error
+}
+
+// PromoteNextQueuedTaskInGroup 把同一发布批次（group_id）里排队最靠前的站点任务提前到当前时间。
+//
+// 背景：一次「选择站点发布」会把多个目标站按发布节奏拆成多波（scheduled_at 逐波顺延）。
+// 若其中某个站点返回「种子已存在」，这次发布并没有向站点新增种子、也没有产生上传流量，
+// 不应该占用一整个节奏间隔；把下一个站点直接提到当前时间，让这一批继续往下发。
+//
+// 参数/返回：groupID 为批次标识；downloaderID 用于锁定同一队列桶（按下载器分桶）；
+// excludeTaskID 为刚完成的任务（不参与）；now 为当前时间。返回被提前的站点名，无同类任务时返回空串。
+// 失败场景：groupID 为空、查询或更新失败（返回 error）。
+// 副作用：更新 publish_queue_tasks 的 scheduled_at / next_run_at。
+func (r *PublishQueueRepository) PromoteNextQueuedTaskInGroup(groupID, downloaderID string, excludeTaskID int64, now time.Time) (string, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return "", errors.New("publish queue repo is nil")
+	}
+	groupID = strings.TrimSpace(groupID)
+	if groupID == "" {
+		return "", nil
+	}
+
+	row := struct {
+		ID         int64          `gorm:"column:id"`
+		TargetSite string         `gorm:"column:target_site"`
+		Scheduled  sql.NullString `gorm:"column:scheduled_at"`
+	}{}
+	query := `SELECT id, target_site, scheduled_at
+		 FROM publish_queue_tasks
+		 WHERE status = ?
+		   AND group_id = ?
+		   AND COALESCE(downloader_id, '') = ?
+		   AND id <> ?
+		 ORDER BY ` + publishQueuePendingOrderClause + ` LIMIT 1`
+	if err := r.store.DB.Raw(query, PublishQueueStatusQueued, groupID, strings.TrimSpace(downloaderID), excludeTaskID).Scan(&row).Error; err != nil {
+		return "", err
+	}
+	if row.ID == 0 {
+		return "", nil
+	}
+
+	nowText := now.Format(PublishQueueTimeLayout)
+	// 已经到点（或没有计划时间）的任务本来就会被领取，不需要再改时间。
+	if !row.Scheduled.Valid || strings.TrimSpace(row.Scheduled.String) == "" || strings.TrimSpace(row.Scheduled.String) <= nowText {
+		return strings.TrimSpace(row.TargetSite), nil
+	}
+
+	if err := r.store.DB.Exec(
+		`UPDATE publish_queue_tasks
+		 SET scheduled_at = ?, next_run_at = ?, updated_at = ?
+		 WHERE id = ? AND status = ?`,
+		nowText, nowText, nowText, row.ID, PublishQueueStatusQueued,
+	).Error; err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(row.TargetSite), nil
 }
 
 // FindTaskByID 按主键读取队列任务。

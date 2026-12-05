@@ -49,7 +49,7 @@ source_parsers:
       "Misc/其他": "category.other"
       "Cartoon/少儿动画": "category.cartoon"
       "Ebook/电子书": "category.ebook"
-      "ShortDrama/短剧": "category.playlet"
+      "ShortDrama/短剧": "category.tv_series"
       "Game/游戏": "category.game"
       "APP/软件": "category.software"
       "Education/教育视频": "category.study"

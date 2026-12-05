@@ -175,6 +175,29 @@ func (h *SiteTaskHandler) RunPlan(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "message": "已开始执行"})
 }
 
+// TaskSummary 返回某一天的自动领取任务执行情况（query date=YYYY-MM-DD，缺省为今天）。
+// 参数/返回：返回 {"success":true,"data":{"date":"2026-12-04","total":8,"success":5,"failed":1,
+// "pending":2,"next_run_at":"2026-12-04 13:30:00","next_run_label":"13:30",
+// "text":"今日需执行 8 个任务，成功 5 个，失败 1 个，待执行 2 个，下一个任务 13:30"}}。
+// 失败场景：日期格式非法返回 400，查询失败返回 500。
+// 副作用：无（只读）。
+func (h *SiteTaskHandler) TaskSummary(c *gin.Context) {
+	if h == nil || h.service == nil {
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": sitetask.TaskDaySummary{
+			SuccessTasks: []sitetask.TaskDayBrief{},
+			FailedTasks:  []sitetask.TaskDayBrief{},
+			PendingTasks: []sitetask.TaskDayBrief{},
+		}})
+		return
+	}
+	summary, err := h.service.TaskSummary(c.Query("date"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": summary})
+}
+
 // SigninNow 立即对指定站点执行一次签到（异步，不依赖是否已建计划）。
 // 签到入口来自 signin_targets.go 的静态清单，不再做能力探测。
 // 参数/返回：body {"sites":["hdsky"],"site":"hdsky"}（都为空表示全部已配置站点）；

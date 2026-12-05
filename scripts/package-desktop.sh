@@ -451,6 +451,16 @@ sync_embedded_bundle() {
     cp "$SERVER_ROOT/sites_data.json" "$bundle_dir/sites_data.json"
   fi
 
+  # CHANGELOG.json 必须随包内嵌：桌面端 updater 的 LOCAL_CONFIG_FILE 指向
+  # <resources>/CHANGELOG.json，缺这个文件时 /update/check 的 local_version 会退化成 unknown，
+  # 顶部版本标签就会显示 unknown（2026-12-04 实测）。
+  if [[ ! -f "$CHANGELOG_FILE" ]]; then
+    echo "[desktop] warning: CHANGELOG.json not found at $CHANGELOG_FILE" >&2
+  else
+    mkdir -p "$bundle_dir"
+    cp "$CHANGELOG_FILE" "$bundle_dir/CHANGELOG.json"
+  fi
+
   if [[ ! -d "$SERVER_ROOT/configs" ]]; then
     echo "[desktop] warning: configs directory not found at $SERVER_ROOT/configs" >&2
   else

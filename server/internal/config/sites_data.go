@@ -19,6 +19,9 @@ type SitesDataRow struct {
 	BaseURL   string `json:"base_url"`
 	Allow     bool   `json:"allow_episode_publish"`
 	Migration int    `json:"migration"`
+	// AllowBackflow 允许「官组资源回传到本站」的白名单开关（sites_data.json:allow_official_backflow）。
+	// 默认 false：官种站不接受自己官组的种子再发回本站（见 repository.IsTransferForbiddenByOfficialSite）。
+	AllowBackflow bool `json:"allow_official_backflow"`
 }
 
 // SiteAllowsEpisodePublish 读取站点在 sites_data.json 中声明的分集发布开关。
@@ -83,6 +86,66 @@ func SiteBaseURL(siteCode string) string {
 		}
 	}
 	return ""
+}
+
+// SiteAllowsOfficialBackflow 读取站点在 sites_data.json 中声明的「允许官种回传」开关。
+// 参数/返回：siteCode 为站点标识（大小写不敏感，可传 site 或 nickname）；返回是否允许官组资源回传到本站。
+//
+// 说明：
+//  1. 官种回传（把 LongWeb 这类官组资源发回 longpt）默认禁止，这是发布前的硬性规则，
+//     不依赖站点自己的「禁转站点」黑名单；个别站点确实接受官组回传（补档/官组自转）时，
+//     在该站点的 JSON 条目里写 "allow_official_backflow": true 才放行（fail-closed）；
+//  2. 匹配顺序与 SiteAllowsEpisodePublish 一致：先按 site（统一小写），再按 nickname（原样）；
+//  3. 读文件失败一律按 false 处理 —— 配置不可读时不得放行。
+//
+// 副作用：每次调用读一次 sites_data.json（仅发布/站点状态查询时用，修改 JSON 后无需重启）。
+func SiteAllowsOfficialBackflow(siteCode string) bool {
+	code := strings.TrimSpace(siteCode)
+	if code == "" {
+		return false
+	}
+	rows, err := loadSitesDataRows()
+	if err != nil {
+		return false
+	}
+	lowered := strings.ToLower(code)
+	for _, row := range rows {
+		if strings.ToLower(strings.TrimSpace(row.Site)) == lowered {
+			return row.AllowBackflow
+		}
+	}
+	for _, row := range rows {
+		if strings.TrimSpace(row.Nick) == code {
+			return row.AllowBackflow
+		}
+	}
+	return false
+}
+
+// OfficialBackflowSiteSet 返回允许官种回传的站点标识集合（site 小写 + nickname 原文均入集合）。
+// 参数/返回：无；返回集合，读文件失败时返回空集合（等价于全部禁止回传）。
+//
+// 说明：供站点列表这类批量场景一次读文件使用，避免逐站点重复解析 JSON；
+// 单站判断请直接用 SiteAllowsOfficialBackflow。
+// 副作用：读一次 sites_data.json。
+func OfficialBackflowSiteSet() map[string]struct{} {
+	result := map[string]struct{}{}
+	rows, err := loadSitesDataRows()
+	if err != nil {
+		return result
+	}
+	for _, row := range rows {
+		if !row.AllowBackflow {
+			continue
+		}
+		if site := strings.ToLower(strings.TrimSpace(row.Site)); site != "" {
+			result[site] = struct{}{}
+		}
+		if nick := strings.ToLower(strings.TrimSpace(row.Nick)); nick != "" {
+			result[nick] = struct{}{}
+		}
+	}
+	return result
 }
 
 // loadSitesDataRows 读取 sites_data.json 的全部站点条目。

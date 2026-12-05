@@ -74,6 +74,7 @@ type FetchSeedFn func(payload map[string]any) (map[string]any, int)
 // 副作用：会发起网络请求、写数据库、向下载器添加/删除任务，并启动后台 goroutine。
 type Service struct {
 	repo      *repository.AutoSeedRepository
+	logRepo   *repository.AutoSeedLogRepository
 	cfg       *config.Manager
 	enqueueFn EnqueueFn
 	fetchFn   FetchSeedFn
@@ -239,6 +240,8 @@ func (s *Service) processTick() {
 	}
 	s.SyncProgressAndAutoPublish("")
 	s.cleanupExpiredRetainedSeeds()
+	// 日志表只留最近 2 万条：自动发种每轮都会写日志，长期运行必须自我截断。
+	s.trimLogs()
 }
 
 // pullDueRules 拉取所有「已启用且到期」的规则，返回实际拉取的规则数。
@@ -414,7 +417,14 @@ func (s *Service) SyncProgressAndAutoPublish(downloaderID string) {
 			}
 			if snapshot, ok := matchSnapshot(item, snapshots); ok {
 				downloaded := snapshot.Progress >= 99.9
+				wasDownloaded := item.Downloaded
 				_ = s.repo.UpdateItemProgress(item.ID, snapshot.Progress, downloaded, snapshot.Hash)
+				// 进度首次到达 100% 时记一条日志：这是「可以开始整理+发种」的分界点，
+				// 只在状态翻转时记，避免每轮同步都刷一条。
+				if downloaded && !wasDownloaded {
+					s.appendLog(&item, repository.AutoSeedLogStageProgress, repository.AutoSeedLogStatusSuccess,
+						fmt.Sprintf("%s资源的进度已达100%%", autoSeedResourceLabel(&item)))
+				}
 				if reason := restrictedTagRejectReason(&item); reason != "" {
 					_ = s.repo.MarkItemRejected(item.ID, reason)
 					continue
@@ -487,13 +497,24 @@ func (s *Service) autoOrganizeAndPublish(item repository.AutoSeedItem) {
 		return
 	}
 	siteName := firstNonEmpty(item.SiteName, item.SourceSite, rule.SourceSite)
+	// 发布前补齐 mediainfo / ptgen 并重算标题（每一步都会写「获取成功/失败」日志）。
+	// 放在截图之前：标题重建依赖 mediainfo，ptgen 数据也会被简介正文使用。
+	s.prepareItemForPublish(&item, siteName)
 	if s.shouldRefreshAutoSeedScreenshots(item, siteName) {
 		if err := s.refreshAutoSeedScreenshots(item, siteName); err != nil {
+			s.appendLog(&item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusFailed,
+				autoSeedResourceLabel(&item)+" 资源截图获取失败："+err.Error())
 			reason := "自动发种未执行：截图自动生成失败: " + err.Error()
 			s.markPublishRetry(item, reason)
 			logx.Warnf(moduleAutoSeed, "自动发种随机截图刷新失败 item_id=%d rule_id=%d site=%s err=%v", item.ID, rule.ID, siteName, err)
 			return
 		}
+		s.appendLog(&item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
+			autoSeedResourceLabel(&item)+" 资源截图获取成功")
+	} else if s.autoSeedScreenshotsPresent(item, siteName) {
+		// 已有可用截图、本次不重建时也记一条，避免日志页里「截图」阶段整段缺失。
+		s.appendLog(&item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
+			autoSeedResourceLabel(&item)+" 资源截图获取成功（已入库）")
 	}
 	// recordRetry=false：失败由本函数统一按退避策略记录，避免与 PublishItems 内部重复计数。
 	if _, err := s.publishItems([]int64{item.ID}, targetSites, false); err != nil {
@@ -604,6 +625,28 @@ func (s *Service) shouldRefreshAutoSeedScreenshots(item repository.AutoSeedItem,
 		return false
 	}
 	return needsRefreshAutoSeedScreenshotsFromSeedRow(siteName, row)
+}
+
+// autoSeedScreenshotsPresent 判断种子参数里是否已有截图，用于「截图已入库」日志。
+// 参数/返回：item 为自动发种记录；siteName 为源站名称；返回 true 表示已有截图。
+// 失败场景：仓储未初始化、torrent_id/站点缺失或读取失败时返回 false（不写误导性日志）。
+// 副作用：只读 seed_parameters。
+func (s *Service) autoSeedScreenshotsPresent(item repository.AutoSeedItem, siteName string) bool {
+	if s == nil || s.repo == nil {
+		return false
+	}
+	torrentID := strings.TrimSpace(item.TorrentID)
+	if torrentID == "" {
+		torrentID = inferTorrentID(item)
+	}
+	if torrentID == "" || strings.TrimSpace(siteName) == "" {
+		return false
+	}
+	row, err := s.repo.GetSeedParameter(torrentID, siteName)
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(toString(row["screenshots"], "")) != ""
 }
 
 func needsRefreshAutoSeedScreenshotsFromSeedRow(siteName string, row map[string]any) bool {
@@ -1104,13 +1147,23 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 			itemResults = append(itemResults, entry)
 			if code < 400 && boolFromAny(result["success"]) {
 				queuedTargets++
+				s.appendLog(item, repository.AutoSeedLogStagePublish, repository.AutoSeedLogStatusSuccess,
+					fmt.Sprintf("开始向 %s 站点发种成功（已加入下载器发布队列）", target))
 			} else {
-				failedTargets = append(failedTargets, target+"："+toString(result["message"], fmt.Sprintf("入队失败（HTTP %d）", code)))
+				failure := toString(result["message"], fmt.Sprintf("入队失败（HTTP %d）", code))
+				failedTargets = append(failedTargets, target+"："+failure)
+				s.appendLog(item, repository.AutoSeedLogStagePublish, repository.AutoSeedLogStatusFailed,
+					fmt.Sprintf("开始向 %s 站点发种失败：%s", target, failure))
 			}
 		}
 		encoded, _ := json.Marshal(mergeAutoSeedPublishResults(item.PublishResultsJSON, itemResults))
 		if queuedTargets > 0 {
 			queuedItems++
+			// 全部目标站都已入队：记一条「发种完毕」的收尾日志，方便在日志页按资源过滤确认闭环。
+			if queuedTargets == len(targetSites) {
+				s.appendLog(item, repository.AutoSeedLogStageDone, repository.AutoSeedLogStatusSuccess,
+					fmt.Sprintf("%s 所有站点已全部发布完毕（%s）", autoSeedResourceLabel(item), strings.Join(targetSites, "、")))
+			}
 			// 发布成功后确保下载器 hash 已回写 DB，否则保种清理查不到记录
 			s.ensureItemDownloaderInfo(item)
 			// 标记源站 seed_parameters 为已整理，让种子列表"源站数据状态"显示为绿色
@@ -1285,6 +1338,41 @@ func (s *Service) Progress(downloaderID string) ([]repository.AutoSeedItem, erro
 	s.enrichItemSavePaths(rows)
 	s.enrichItemPublishResults(rows)
 	return rows, nil
+}
+
+// SyncProgress 手动触发一次下载进度同步（页面「获取进度」按钮）。
+//
+// 参数/返回：downloaderID 为空表示全部下载器；返回同步后的统计摘要（总数/已完成/待发布/已发布）。
+// 失败场景：仓储未初始化或查询失败时返回带 message 的结果，不返回 error（按钮场景只需提示）。
+// 副作用：会请求下载器、回写进度、写「进度已达100%」日志，并对完成的记录触发自动发种。
+func (s *Service) SyncProgress(downloaderID string) map[string]any {
+	if s == nil || s.repo == nil {
+		return map[string]any{"success": false, "message": "自动发种仓储未初始化"}
+	}
+	s.SyncProgressAndAutoPublish(downloaderID)
+	rows, err := s.repo.ListProgressItems(downloaderID)
+	if err != nil {
+		return map[string]any{"success": false, "message": err.Error()}
+	}
+	downloaded := 0
+	published := 0
+	for _, row := range rows {
+		if strings.TrimSpace(row.Status) == repository.AutoSeedItemStatusPublished {
+			published++
+			continue
+		}
+		if row.Downloaded || row.Progress >= 99.9 {
+			downloaded++
+		}
+	}
+	return map[string]any{
+		"success":    true,
+		"total":      len(rows),
+		"downloaded": downloaded,
+		"published":  published,
+		"message": fmt.Sprintf("进度已同步：共 %d 条，已完成 %d 条，已发布 %d 条",
+			len(rows), downloaded, published),
+	}
 }
 
 func (s *Service) rootConfig() map[string]any {

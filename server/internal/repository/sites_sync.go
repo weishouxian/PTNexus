@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -10,6 +11,13 @@ import (
 	"gorm.io/gorm"
 )
 
+// siteSeedRow 是 sites_data.json 单条站点记录。
+//
+// 除站点元数据外，本文件还承担「出厂默认配置」的职责：
+// dupe 查重开关/体积容差/按媒介规则、禁转站点名单、多音轨策略都可以写在 JSON 里。
+// 这些字段只在「新增站点」时写入 sites 表；已存在站点一律不覆盖，
+// 因为库里的值代表用户在站点管理页的显式配置，而空值/默认值无法区分
+// 「从未配置」与「用户主动关掉/清空」。
 type siteSeedRow struct {
 	Site                 string   `json:"site"`
 	Nickname             string   `json:"nickname"`
@@ -23,6 +31,17 @@ type siteSeedRow struct {
 	RatioThreshold       *float64 `json:"ratio_threshold"`
 	SeedSpeedLimit       *int     `json:"seed_speed_limit"`
 	AudioTrackPolicy     *int     `json:"audio_track_policy"`
+
+	// ForbiddenTransferSites 为禁转站点名单（站点 nickname 或 site 标识均可，
+	// 匹配时会展开成 nickname/site 别名集合）。nil 表示未配置，写 NULL；
+	// 空数组表示「明确配置为空」。
+	ForbiddenTransferSites *[]string `json:"forbidden_transfer_sites"`
+	// DupeCheckEnabled 为 dupe 查重开关。nil 表示未配置，按默认（关闭）初始化。
+	DupeCheckEnabled *bool `json:"dupe_check_enabled"`
+	// DupeSizeToleranceBytes 为 dupe 体积容差（字节）。0 是合法值（要求体积完全一致）。
+	DupeSizeToleranceBytes *int64 `json:"dupe_size_tolerance_bytes"`
+	// DupeRules 为「媒介键 → 判定维度」规则表，对象或已序列化的 JSON 字符串均可。
+	DupeRules json.RawMessage `json:"dupe_rules"`
 }
 
 type existingSiteRow struct {
@@ -37,6 +56,17 @@ type existingSiteRow struct {
 	SeedSpeedLimit   int     `gorm:"column:seed_speed_limit"`
 	AudioTrackPolicy int     `gorm:"column:audio_track_policy"`
 }
+
+// 站点种子数据的出厂默认值。
+//
+// 口径来源：以站点管理页实际长期使用的配置为准 —— 多音轨策略默认「第一条音轨」(1)，
+// dupe 默认关闭、体积容差 1 GiB，禁转名单默认空。
+// 0 在多音轨策略里表示「未设置」（行为等价取第一条），新站点统一初始化为 1，
+// 让界面上显示的就是真实生效的策略。
+const (
+	defaultSeedAudioTrackPolicy       = 1
+	defaultSeedDupeSizeToleranceBytes = DefaultDupeSizeToleranceBytes
+)
 
 // SyncSitesFromJSON 将 sites_data.json 的站点元数据同步到 sites 表。
 // 参数/返回：jsonPath 为站点 JSON 文件路径；成功返回 nil。
@@ -148,10 +178,14 @@ func (m *SchemaManager) SyncSitesFromJSON(jsonPath string) error {
 				}
 
 				// 多音轨策略：JSON 提供的是「初始化默认值」。库内已是合法值（1/2/3）时保留用户设置，
-				// 仅当库内缺省（0/空）且 JSON 给了合法值时用 JSON 兜底。
+				// 仅当库内缺省（0/空）时兜底 —— 优先用 JSON 里该站的特殊策略，否则用出厂默认「第一条音轨」。
 				finalAudioTrackPolicy := matched.AudioTrackPolicy
-				if (finalAudioTrackPolicy < 1 || finalAudioTrackPolicy > 3) && jsonAudioTrackPolicy >= 1 && jsonAudioTrackPolicy <= 3 {
-					finalAudioTrackPolicy = jsonAudioTrackPolicy
+				if finalAudioTrackPolicy < 1 || finalAudioTrackPolicy > 3 {
+					if jsonAudioTrackPolicy >= 1 && jsonAudioTrackPolicy <= 3 {
+						finalAudioTrackPolicy = jsonAudioTrackPolicy
+					} else {
+						finalAudioTrackPolicy = defaultSeedAudioTrackPolicy
+					}
 				}
 
 				groupColumn := m.store.GroupColumn()
@@ -208,8 +242,9 @@ func (m *SchemaManager) SyncSitesFromJSON(jsonPath string) error {
 			insertSQL := fmt.Sprintf(`
 				INSERT INTO sites (
 					site, nickname, base_url, special_tracker_domain, %s,
-					description, passkey, migration, speed_limit, ratio_threshold, seed_speed_limit, audio_track_policy
-				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+					description, passkey, migration, speed_limit, ratio_threshold, seed_speed_limit, audio_track_policy,
+					forbidden_transfer_sites, dupe_check_enabled, dupe_size_tolerance_bytes, dupe_rules
+				) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			`, groupColumn)
 
 			ratio := jsonRatioThreshold
@@ -221,9 +256,27 @@ func (m *SchemaManager) SyncSitesFromJSON(jsonPath string) error {
 				seedSpeed = 5
 			}
 			audioTrackPolicy := jsonAudioTrackPolicy
-			if audioTrackPolicy < 0 || audioTrackPolicy > 3 {
-				audioTrackPolicy = 0
+			if audioTrackPolicy < 1 || audioTrackPolicy > 3 {
+				audioTrackPolicy = defaultSeedAudioTrackPolicy
 			}
+
+			// 禁转名单：JSON 未写该键 → NULL（未配置）；写了空数组 → "[]"（明确为空）。
+			var forbiddenTransferCell any
+			if item.ForbiddenTransferSites != nil {
+				forbiddenTransferCell = encodeSiteStringList(*item.ForbiddenTransferSites)
+			}
+
+			dupeCheckEnabled := 0
+			if item.DupeCheckEnabled != nil && *item.DupeCheckEnabled {
+				dupeCheckEnabled = 1
+			}
+
+			dupeTolerance := defaultSeedDupeSizeToleranceBytes
+			if item.DupeSizeToleranceBytes != nil && *item.DupeSizeToleranceBytes >= 0 {
+				dupeTolerance = *item.DupeSizeToleranceBytes
+			}
+
+			dupeRules := seedDupeRulesText(item.DupeRules)
 
 			if err := tx.Exec(
 				insertSQL,
@@ -239,6 +292,10 @@ func (m *SchemaManager) SyncSitesFromJSON(jsonPath string) error {
 				ratio,
 				seedSpeed,
 				audioTrackPolicy,
+				forbiddenTransferCell,
+				dupeCheckEnabled,
+				dupeTolerance,
+				nullIfEmpty(dupeRules),
 			).Error; err != nil {
 				return fmt.Errorf("新增站点失败 site=%s err=%w", site, err)
 			}
@@ -255,6 +312,22 @@ func (m *SchemaManager) SyncSitesFromJSON(jsonPath string) error {
 		logx.Infof(schemaLogModule, "站点同步完成 updated=%d added=%d path=%s", updated, added, path)
 		return nil
 	})
+}
+
+// seedDupeRulesText 把 sites_data.json 里的 dupe_rules 归一成写库用的紧凑 JSON 文本。
+// 参数/返回：value 为 JSON 原始片段（可能是对象、JSON 字符串或缺失）；返回规则表文本，无效时返回空串。
+// 说明：先在 JSON 层面解出任意形状，再交给 encodeSiteDupeRules 走同一套归一逻辑，
+// 避免种子文件与前端提交两条链路出现不同的键/维度清洗口径。
+// 副作用：无。
+func seedDupeRulesText(value json.RawMessage) string {
+	if len(bytes.TrimSpace(value)) == 0 {
+		return ""
+	}
+	var parsed any
+	if err := json.Unmarshal(value, &parsed); err != nil {
+		return ""
+	}
+	return encodeSiteDupeRules(parsed)
 }
 
 func derefString(value *string) string {

@@ -173,6 +173,8 @@ func (s *SettingsService) GetTagsConfig() map[string]any {
 	defaults := map[string]any{
 		"category": map[string]any{"enabled": true, "category": ""},
 		"tags":     map[string]any{"enabled": true, "tags": []any{"PT Nexus", "站点/{站点名称}"}},
+		// 发布时检测到「目标站已有该种子」时给下载器任务追加的标签（辅种标识），空串表示不打。
+		"existing_torrent_tag": "辅种",
 	}
 	cfg := s.cfg.Get()
 	return mergeWithDefault(defaults, nestedMap(cfg, "tags_config"))
@@ -187,7 +189,17 @@ func (s *SettingsService) SaveTagsConfig(data map[string]any) error {
 	if !tagsOK {
 		tags = map[string]any{"enabled": true, "tags": []any{"PT Nexus", "站点/{站点名称}"}}
 	}
+	// existing_torrent_tag 是同一块配置里的独立字段：提交了就按提交值保存，
+	// 没提交（旧版前端 / 只改标签列表的调用方）就沿用当前值，避免被整体覆盖清空。
 	cfg := s.cfg.Get()
-	cfg["tags_config"] = map[string]any{"category": category, "tags": tags}
+	existingTag := strings.TrimSpace(toString(nestedMap(cfg, "tags_config")["existing_torrent_tag"], "辅种"))
+	if raw, exists := data["existing_torrent_tag"]; exists {
+		existingTag = strings.TrimSpace(toString(raw, ""))
+	}
+	cfg["tags_config"] = map[string]any{
+		"category":             category,
+		"tags":                 tags,
+		"existing_torrent_tag": existingTag,
+	}
 	return s.cfg.Save(cfg)
 }

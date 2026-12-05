@@ -212,6 +212,11 @@ func extractReviewDataFromHTMLWithSite(pageHTML, fallbackTitle string, siteCode 
 	}
 	mergedExtraTags := append([]string{}, statementTags...)
 	mergedExtraTags = append(mergedExtraTags, extractTagsFromPage(page)...)
+	// 源站类型写着短剧：类型已归到电视剧，这里补一条「短剧」原始标签，
+	// 后续标准化为 tag.短剧（标签是否落到目标站由站点 tag 映射决定）。
+	if basicInfo.Playlet {
+		mergedExtraTags = append(mergedExtraTags, "短剧")
+	}
 	result.Tags = mergeExplicitSourceTags(mergedExtraTags)
 
 	return result

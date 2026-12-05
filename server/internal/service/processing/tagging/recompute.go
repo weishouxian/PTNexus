@@ -10,6 +10,8 @@ import (
 
 // RecomputeStandardTags 根据当前种子文本信息重新计算标准化 tags。
 // 参数/返回：siteCode 用于读取站点 tag 映射；title/subtitle/statement/body/mediainfo/titleComponents 为种子信息；medium 为当前标准媒介（用于校正媒介类标签）；
+// typeValue 为当前标准化类型（category.tv_series 等），用于短剧标签与类型归一；
+// source 为标准化产地（source.china 等），用于华语片「国语/中字」兜底；
 // savePath/torrentNameForPath/downloaderID/rootConfig 用于完结检测；
 // existingTags 会被当作候选来源之一（避免丢失已存在的有效标准标签）。
 // 失败场景：映射配置缺失或媒体文本为空时，会输出更少的标签，但不会返回错误。
@@ -21,6 +23,8 @@ func RecomputeStandardTags(
 	body string,
 	mediainfo string,
 	medium string,
+	typeValue string,
+	source string,
 	titleComponents []any,
 	savePath string,
 	torrentNameForPath string,
@@ -57,6 +61,14 @@ func RecomputeStandardTags(
 	// 以 MediaInfo/BDInfo 的实际 HDR 标准为准，剔除源站误标的 HDR10/HDR10+（当本体实为菁彩HDR 时）。
 	rawTagCandidates = ReconcileHDRTagsWithMediaText(rawTagCandidates, mediainfo, isBDInfo)
 
+	// 华语片兜底：产地为中国（大陆/港台）且媒体文本没标注其他语种时，补「国语 / 中字」。
+	// 必须放在 reconcile 之后：reconcile 负责剔除与音轨矛盾的源站标签，这里负责补缺失。
+	rawTagCandidates = ApplyOriginLanguageTags(rawTagCandidates, mediainfo, isBDInfo, source)
+
+	// 短剧兜底：类型是短剧、或电视剧单集不足 5 分钟时补「短剧」标签。
+	// 放在语种/HDR 校正之后：短剧判定与媒体文本的语种无关，不参与相互覆盖。
+	rawTagCandidates = ApplyPlayletTag(rawTagCandidates, typeValue, mediainfo, isBDInfo)
+
 	contentName := strings.TrimSpace(title)
 	if contentName == "" {
 		contentName = strings.TrimSpace(torrentNameForPath)
@@ -82,6 +94,10 @@ func RecomputeStandardTags(
 	// 简介「类别」行写“纪录/纪录片”时同步纠正类型，保证重算链路与抓取链路口径一致
 	// （未审核种子重算时会回写 seed_parameters.type）。
 	typeOverride := parser.InferTypeFromDescriptionCategory(description)
+	// 短剧不再作为独立类型：存量 category.playlet / category.micro_drama 在这里一并归到电视剧。
+	if normalized := NormalizePlayletCategoryValue(typeValue); normalized != "" && normalized != strings.TrimSpace(typeValue) {
+		typeOverride = normalized
+	}
 	return mappedTags, typeOverride, unmappedTags
 }
 

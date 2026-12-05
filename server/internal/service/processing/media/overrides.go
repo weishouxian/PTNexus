@@ -106,6 +106,17 @@ func buildAudioInfoValue(audio AudioInfo) string {
 	return strings.TrimSpace(audioInfo)
 }
 
+// BuildAudioComponentValue 返回标题「音频编码」组件应展示的文本（编码 + 声道 + Atmos + 音轨数）。
+// 参数/返回：audio 为媒体文本解析出的音频信息；返回空串表示无法判定，调用方不应覆盖标题。
+// 失败场景：编码为空时返回空串。
+// 副作用：无。
+//
+// 导出原因：自动发种重建标题时组件可能原本没有「音频编码」项，
+// ApplyMediaInfoOverrides 只替换已存在的组件，无法补建，需要拿到同一套展示文本自行补。
+func BuildAudioComponentValue(audio AudioInfo) string {
+	return buildAudioInfoValue(audio)
+}
+
 // setComponentValue 把指定 key 的组件值替换为 value；组件列表中不存在该 key 时不做任何事。
 // 参数/返回：components 为标题组件；key 为组件名；value 为新值。
 // 副作用：原地修改 components。

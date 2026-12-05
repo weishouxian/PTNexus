@@ -29,6 +29,7 @@ func (h *TorrentDataHandler) Data(c *gin.Context) {
 		TypeFilters:               stringSliceQuery(c, "type_filters"),
 		MediumFilters:             stringSliceQuery(c, "medium_filters"),
 		SourceFilters:             stringSliceQuery(c, "source_filters"),
+		TagFilters:                stringSliceQuery(c, "tag_filters"),
 		SourceAvailabilityFilters: stringSliceQuery(c, "source_availability_filters"),
 		ExistSiteNames:            stringSliceQuery(c, "existSiteNames"),
 		NotExistSiteNames:         stringSliceQuery(c, "notExistSiteNames"),

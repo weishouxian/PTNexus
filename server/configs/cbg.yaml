@@ -36,7 +36,7 @@ source_parsers:
     type:
       "电影": "category.movie"
       "剧集": "category.tv_series"
-      "短剧": "category.playlet"
+      "短剧": "category.tv_series"
       "动画": "category.anime"
       "动漫": "category.animation"
       "儿童": "category.cartoon"

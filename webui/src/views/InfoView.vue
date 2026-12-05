@@ -1,179 +1,191 @@
 <template>
   <div class="info-view-container" v-loading="areSettingsLoading">
-    <!-- 流量采集设置：是否采集下载器流量 + 拉取频率 -->
-    <div class="collect-bar glass-card glass-rounded">
-      <div class="collect-item">
-        <span class="collect-label">流量采集</span>
-        <el-switch
-          v-model="trafficCollectEnabled"
-          :loading="isSavingCollect"
-          inline-prompt
-          active-text="开"
-          inactive-text="关"
-          @change="saveCollectSettings"
-        />
-      </div>
-      <div class="collect-item">
-        <span class="collect-label">拉取频率</span>
-        <el-input-number
-          v-model="trafficCollectIntervalMinutes"
-          :min="1"
-          :max="1440"
-          :step="1"
-          :disabled="!trafficCollectEnabled"
-          controls-position="right"
-          size="small"
-          class="collect-interval-input"
-          @change="saveCollectSettings"
-        />
-        <span class="collect-unit">分钟</span>
-      </div>
-      <el-tooltip
-        content="关闭后不再请求下载器，图表不再产生新数据；开启后按设定频率拉取一次累计流量与瞬时速率，最小 1 分钟。"
-        placement="bottom"
-        :hide-after="0"
-      >
-        <span class="collect-status" :class="{ off: !trafficCollectEnabled }">
-          {{ collectStatusText }}
-        </span>
-      </el-tooltip>
-    </div>
+    <el-tabs v-model="activeReportTab" class="report-tabs" @tab-change="handleReportTabChange">
+      <!-- 流量统计：原有的采集开关 + 速率 / 数据量图表 -->
+      <el-tab-pane label="流量统计" name="traffic">
+        <div class="report-pane">
+          <!-- 流量采集设置：是否采集下载器流量 + 拉取频率 -->
+          <div class="collect-bar glass-card glass-rounded">
+            <div class="collect-item">
+              <span class="collect-label">流量采集</span>
+              <el-switch
+                v-model="trafficCollectEnabled"
+                :loading="isSavingCollect"
+                inline-prompt
+                active-text="开"
+                inactive-text="关"
+                @change="saveCollectSettings"
+              />
+            </div>
+            <div class="collect-item">
+              <span class="collect-label">拉取频率</span>
+              <el-input-number
+                v-model="trafficCollectIntervalMinutes"
+                :min="1"
+                :max="1440"
+                :step="1"
+                :disabled="!trafficCollectEnabled"
+                controls-position="right"
+                size="small"
+                class="collect-interval-input"
+                @change="saveCollectSettings"
+              />
+              <span class="collect-unit">分钟</span>
+            </div>
+            <el-tooltip
+              content="关闭后不再请求下载器，图表不再产生新数据；开启后按设定频率拉取一次累计流量与瞬时速率，最小 1 分钟。"
+              placement="bottom"
+              :hide-after="0"
+            >
+              <span class="collect-status" :class="{ off: !trafficCollectEnabled }">
+                {{ collectStatusText }}
+              </span>
+            </el-tooltip>
+          </div>
 
-    <!-- 速率图表 -->
-    <div class="chart-card glass-card glass-rounded">
-      <div class="chart-header">
-        <!-- 左侧：时间段筛选 -->
-        <div class="header-left-controls">
-          <div class="button-group date-range-group">
-            <button @click="changeSpeedMode('today')" :class="{ active: speedDisplayMode === 'today' }">
-              今日
-            </button>
-            <button @click="changeSpeedMode('yesterday')" :class="{ active: speedDisplayMode === 'yesterday' }">
-              昨日
-            </button>
-            <button @click="changeSpeedMode('this_week')" :class="{ active: speedDisplayMode === 'this_week' }">
-              本周
-            </button>
-            <button @click="changeSpeedMode('last_week')" :class="{ active: speedDisplayMode === 'last_week' }">
-              上周
-            </button>
-            <button @click="changeSpeedMode('this_month')" :class="{ active: speedDisplayMode === 'this_month' }">
-              本月
-            </button>
-            <button @click="changeSpeedMode('last_month')" :class="{ active: speedDisplayMode === 'last_month' }">
-              上月
-            </button>
-            <button @click="changeSpeedMode('all')" :class="{ active: speedDisplayMode === 'all' }">
-              全部
-            </button>
+          <!-- 速率图表 -->
+          <div class="chart-card glass-card glass-rounded">
+            <div class="chart-header">
+              <!-- 左侧：时间段筛选 -->
+              <div class="header-left-controls">
+                <div class="button-group date-range-group">
+                  <button @click="changeSpeedMode('today')" :class="{ active: speedDisplayMode === 'today' }">
+                    今日
+                  </button>
+                  <button @click="changeSpeedMode('yesterday')" :class="{ active: speedDisplayMode === 'yesterday' }">
+                    昨日
+                  </button>
+                  <button @click="changeSpeedMode('this_week')" :class="{ active: speedDisplayMode === 'this_week' }">
+                    本周
+                  </button>
+                  <button @click="changeSpeedMode('last_week')" :class="{ active: speedDisplayMode === 'last_week' }">
+                    上周
+                  </button>
+                  <button @click="changeSpeedMode('this_month')" :class="{ active: speedDisplayMode === 'this_month' }">
+                    本月
+                  </button>
+                  <button @click="changeSpeedMode('last_month')" :class="{ active: speedDisplayMode === 'last_month' }">
+                    上月
+                  </button>
+                  <button @click="changeSpeedMode('all')" :class="{ active: speedDisplayMode === 'all' }">
+                    全部
+                  </button>
+                </div>
+              </div>
+
+              <!-- 中间：标题 -->
+              <div class="chart-title">速率 {{ speedDisplayModeButtonText }}</div>
+
+              <!-- 右侧：显示切换按钮 -->
+              <div class="header-right-controls">
+                <div class="button-group visibility-group">
+                  <button @click="changeSpeedVisibility('all')" :class="{ active: speedChartVisibilityMode === 'all' }">
+                    全部
+                  </button>
+                  <button @click="changeSpeedVisibility('upload')" :class="{ active: speedChartVisibilityMode === 'upload' }">
+                    仅上传
+                  </button>
+                  <button @click="changeSpeedVisibility('download')"
+                    :class="{ active: speedChartVisibilityMode === 'download' }">
+                    仅下载
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 自定义的可换行图例容器 -->
+            <div class="custom-legend-container">
+              <span v-for="item in speedChartLegendItems" :key="item.fullName" class="legend-item"
+                :class="{ disabled: item.disabled }" @click="toggleSeries(item.fullName)">
+                <span class="legend-color-box" :style="{ backgroundColor: item.color }"></span>
+                <span class="legend-item-content">
+                  <span class="legend-base-name" :title="item.baseName">{{ item.baseName }}{{ item.arrow }}</span>
+                  <span class="legend-speed-info"> {{ item.speed }}</span>
+                </span>
+              </span>
+            </div>
+
+            <div class="chart-scroll-container">
+              <div ref="speedChart" class="chart-body chart-body-inner"></div>
+            </div>
+          </div>
+
+          <!-- 数据量图表 -->
+          <div class="chart-card glass-card glass-rounded">
+            <div class="chart-header">
+              <!-- 左侧：时间段筛选 -->
+              <div class="header-left-controls">
+                <div class="button-group date-range-group">
+                  <button @click="changeTrafficMode('last_7_days')"
+                    :class="{ active: trafficDisplayMode === 'last_7_days' }">
+                    近7日
+                  </button>
+                  <button @click="changeTrafficMode('this_week')" :class="{ active: trafficDisplayMode === 'this_week' }">
+                    本周
+                  </button>
+                  <button @click="changeTrafficMode('last_week')" :class="{ active: trafficDisplayMode === 'last_week' }">
+                    上周
+                  </button>
+                  <button @click="changeTrafficMode('this_month')" :class="{ active: trafficDisplayMode === 'this_month' }">
+                    本月
+                  </button>
+                  <button @click="changeTrafficMode('last_month')" :class="{ active: trafficDisplayMode === 'last_month' }">
+                    上月
+                  </button>
+                  <button @click="changeTrafficMode('this_year')" :class="{ active: trafficDisplayMode === 'this_year' }">
+                    今年
+                  </button>
+                  <button @click="changeTrafficMode('all')" :class="{ active: trafficDisplayMode === 'all' }">
+                    全部
+                  </button>
+                </div>
+              </div>
+
+              <!-- 中间：标题 -->
+              <div class="chart-title">数据量 {{ trafficDisplayModeButtonText }}</div>
+
+              <!-- 右侧：显示切换按钮 -->
+              <div class="header-right-controls">
+                <div class="button-group visibility-group">
+                  <button @click="changeTrafficVisibility('all')" :class="{ active: trafficChartVisibilityMode === 'all' }">
+                    全部
+                  </button>
+                  <button @click="changeTrafficVisibility('upload')"
+                    :class="{ active: trafficChartVisibilityMode === 'upload' }">
+                    仅上传
+                  </button>
+                  <button @click="changeTrafficVisibility('download')"
+                    :class="{ active: trafficChartVisibilityMode === 'download' }">
+                    仅下载
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div class="traffic-legend-container">
+              <span
+                v-for="item in trafficChartLegendItems"
+                :key="item.name"
+                class="traffic-legend-item"
+                :class="{ disabled: item.disabled }"
+                @click="toggleTrafficSeries(item.name)"
+              >
+                <span class="traffic-legend-dot" :style="{ backgroundColor: item.color }"></span>
+                <span class="traffic-legend-name" :title="item.name">{{ item.name }}</span>
+              </span>
+            </div>
+
+            <div class="chart-scroll-container">
+              <div ref="trafficChart" class="chart-body chart-body-inner"></div>
+            </div>
           </div>
         </div>
+      </el-tab-pane>
 
-        <!-- 中间：标题 -->
-        <div class="chart-title">速率 {{ speedDisplayModeButtonText }}</div>
-
-        <!-- 右侧：显示切换按钮 -->
-        <div class="header-right-controls">
-          <div class="button-group visibility-group">
-            <button @click="changeSpeedVisibility('all')" :class="{ active: speedChartVisibilityMode === 'all' }">
-              全部
-            </button>
-            <button @click="changeSpeedVisibility('upload')" :class="{ active: speedChartVisibilityMode === 'upload' }">
-              仅上传
-            </button>
-            <button @click="changeSpeedVisibility('download')"
-              :class="{ active: speedChartVisibilityMode === 'download' }">
-              仅下载
-            </button>
-          </div>
-        </div>
-      </div>
-
-      <!-- 自定义的可换行图例容器 -->
-      <div class="custom-legend-container">
-        <span v-for="item in speedChartLegendItems" :key="item.fullName" class="legend-item"
-          :class="{ disabled: item.disabled }" @click="toggleSeries(item.fullName)">
-          <span class="legend-color-box" :style="{ backgroundColor: item.color }"></span>
-          <span class="legend-item-content">
-            <span class="legend-base-name" :title="item.baseName">{{ item.baseName }}{{ item.arrow }}</span>
-            <span class="legend-speed-info"> {{ item.speed }}</span>
-          </span>
-        </span>
-      </div>
-
-      <div class="chart-scroll-container">
-        <div ref="speedChart" class="chart-body chart-body-inner"></div>
-      </div>
-    </div>
-
-    <!-- 数据量图表 -->
-    <div class="chart-card glass-card glass-rounded">
-      <div class="chart-header">
-        <!-- 左侧：时间段筛选 -->
-        <div class="header-left-controls">
-          <div class="button-group date-range-group">
-            <button @click="changeTrafficMode('last_7_days')"
-              :class="{ active: trafficDisplayMode === 'last_7_days' }">
-              近7日
-            </button>
-            <button @click="changeTrafficMode('this_week')" :class="{ active: trafficDisplayMode === 'this_week' }">
-              本周
-            </button>
-            <button @click="changeTrafficMode('last_week')" :class="{ active: trafficDisplayMode === 'last_week' }">
-              上周
-            </button>
-            <button @click="changeTrafficMode('this_month')" :class="{ active: trafficDisplayMode === 'this_month' }">
-              本月
-            </button>
-            <button @click="changeTrafficMode('last_month')" :class="{ active: trafficDisplayMode === 'last_month' }">
-              上月
-            </button>
-            <button @click="changeTrafficMode('this_year')" :class="{ active: trafficDisplayMode === 'this_year' }">
-              今年
-            </button>
-            <button @click="changeTrafficMode('all')" :class="{ active: trafficDisplayMode === 'all' }">
-              全部
-            </button>
-          </div>
-        </div>
-
-        <!-- 中间：标题 -->
-        <div class="chart-title">数据量 {{ trafficDisplayModeButtonText }}</div>
-
-        <!-- 右侧：显示切换按钮 -->
-        <div class="header-right-controls">
-          <div class="button-group visibility-group">
-            <button @click="changeTrafficVisibility('all')" :class="{ active: trafficChartVisibilityMode === 'all' }">
-              全部
-            </button>
-            <button @click="changeTrafficVisibility('upload')"
-              :class="{ active: trafficChartVisibilityMode === 'upload' }">
-              仅上传
-            </button>
-            <button @click="changeTrafficVisibility('download')"
-              :class="{ active: trafficChartVisibilityMode === 'download' }">
-              仅下载
-            </button>
-          </div>
-        </div>
-      </div>
-      <div class="traffic-legend-container">
-        <span
-          v-for="item in trafficChartLegendItems"
-          :key="item.name"
-          class="traffic-legend-item"
-          :class="{ disabled: item.disabled }"
-          @click="toggleTrafficSeries(item.name)"
-        >
-          <span class="traffic-legend-dot" :style="{ backgroundColor: item.color }"></span>
-          <span class="traffic-legend-name" :title="item.name">{{ item.name }}</span>
-        </span>
-      </div>
-
-      <div class="chart-scroll-container">
-        <div ref="trafficChart" class="chart-body chart-body-inner"></div>
-      </div>
-    </div>
+      <!-- 站点发布数：按天/按月统计各站点成功发布的种子数 -->
+      <el-tab-pane label="站点发布数" name="publish" lazy>
+        <PublishStatsPanel />
+      </el-tab-pane>
+    </el-tabs>
   </div>
 </template>
 
@@ -189,6 +201,11 @@ import type {
 import axios from 'axios'
 import { ElTooltip } from 'element-plus'
 import { ElMessage } from '@/utils/uiNotify'
+import PublishStatsPanel from '@/components/reports/PublishStatsPanel.vue'
+
+// 报表展示页的 Tab：流量统计（原有内容）/ 站点发布数（publish_logs 按天按月统计）
+type ReportTab = 'traffic' | 'publish'
+const activeReportTab = ref<ReportTab>('traffic')
 
 const displayModeTextMap = {
   today: '今日',
@@ -1067,6 +1084,16 @@ const handleWindowResize = () => {
   trafficChartInstance?.resize()
 }
 
+// 切回流量统计 Tab 时容器才恢复可见尺寸，需要重新对齐一次图表（否则会保留隐藏时的 0 宽布局）。
+const handleReportTabChange = () => {
+  if (activeReportTab.value !== 'traffic') return
+  nextTick(() => {
+    syncChartViewportOptions()
+    speedChartInstance?.resize()
+    trafficChartInstance?.resize()
+  })
+}
+
 // --- Lifecycle ---
 onMounted(async () => {
   areSettingsLoading.value = true
@@ -1094,8 +1121,40 @@ onUnmounted(() => {
   padding: 20px;
   display: flex;
   flex-direction: column;
-  gap: 20px;
+  min-height: 0;
   box-sizing: border-box;
+}
+
+/* Tab 撑满剩余高度：header 固定，内容区交给各 Tab 自己布局 */
+.report-tabs {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.report-tabs :deep(.el-tabs__header) {
+  flex-shrink: 0;
+  margin-bottom: 12px;
+}
+
+.report-tabs :deep(.el-tabs__content) {
+  flex: 1 1 0;
+  min-height: 0;
+}
+
+.report-tabs :deep(.el-tab-pane) {
+  height: 100%;
+  box-sizing: border-box;
+}
+
+/* 流量统计 Tab：采集条 + 两张图各占一半高度 */
+.report-pane {
+  height: 100%;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
 
 .collect-bar {
@@ -1349,9 +1408,24 @@ onUnmounted(() => {
 
 @media (max-width: 768px) {
   .info-view-container {
+    height: auto;
+    min-height: 100%;
     padding: 8px;
-    gap: 10px;
     overflow-x: hidden;
+  }
+
+  /* 移动端由页面整体滚动，Tab 内容区不能再裁剪 */
+  .report-tabs :deep(.el-tabs__content) {
+    overflow: visible;
+  }
+
+  .report-tabs :deep(.el-tab-pane) {
+    height: auto;
+  }
+
+  .report-pane {
+    height: auto;
+    gap: 10px;
   }
 
   .chart-card {

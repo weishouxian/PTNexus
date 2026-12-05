@@ -24,12 +24,12 @@
   </div>
 
   <div v-if="!isLoginPage" class="app-nav-wrapper">
-    <div v-if="!showMobileNav" class="desktop-main-nav">
+    <div v-if="!showMobileNav" class="desktop-main-nav glass-nav">
       <el-menu
         :default-active="activeRoute"
-        class="main-nav glass-nav desktop-drag-region"
+        class="main-nav desktop-drag-region"
         mode="horizontal"
-        :ellipsis="false"
+        :ellipsis="true"
         router
         @dblclick="handleDesktopNavDoubleClick"
       >
@@ -279,7 +279,7 @@ const MOBILE_BREAKPOINT = 768
 
 const routeTitleMap: Record<string, string> = {
   '/': '首页',
-  '/info': '流量统计',
+  '/info': '报表展示',
   '/torrents': '一种多站',
   '/reseed': '辅种',
   '/data': '一站多种',
@@ -550,7 +550,7 @@ interface MainMenuItem {
 
 const mainMenuDefinitions: MainMenuItem[] = [
   { key: 'home', path: '/', label: '首页' },
-  { key: 'info', path: '/info', label: '流量统计' },
+  { key: 'info', path: '/info', label: '报表展示' },
   { key: 'torrents', path: '/torrents', label: '一种多站' },
   { key: 'reseed', path: '/reseed', label: '辅种' },
   { key: 'scheduled_seeding', path: '/scheduled-seeding', label: '定时发种' },
@@ -568,14 +568,24 @@ const mainMenuDefinitions: MainMenuItem[] = [
 const menuVisibility = ref<Record<string, boolean>>({})
 let menuVisibilityLoaded = false
 
+// 默认隐藏的菜单项：与后端 settings/menu_visibility.go 的 menuVisibilityDefaultHidden 保持一致。
+// 发种日志、做种检索、资源信息、番组数据属低频维护入口，默认收进「设置 → 菜单显示」里按需打开。
+const defaultHiddenMenuKeys = new Set([
+  'auto_seed',
+  'publish_logs',
+  'sites',
+  'resource_info',
+  'bangumi',
+])
+
 const isMenuVisible = (key: string) => {
   // 设置菜单始终保留，避免把入口藏起来后无法恢复。
   if (key === 'settings') return true
   if (Object.prototype.hasOwnProperty.call(menuVisibility.value, key)) {
     return menuVisibility.value[key] !== false
   }
-  // 配置还没加载时保持原行为：只有自动发种默认隐藏。
-  return key !== 'auto_seed'
+  // 配置还没加载时按默认值渲染，避免菜单先全部展开再收起。
+  return !defaultHiddenMenuKeys.has(key)
 }
 
 const visibleMainMenuItems = computed(() =>
@@ -790,16 +800,29 @@ body {
   position: relative;
   flex-shrink: 0;
   z-index: 1;
+  /* 导航与右侧按钮改成同一行的 flex 布局：窄屏时菜单先收缩，
+     不再让右侧按钮用绝对定位压在菜单项上面（低分辨率下会重叠、文字被切）。 */
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-bottom: solid 1px var(--el-menu-border-color);
 }
 
 .main-nav {
-  border-bottom: solid 1px var(--el-menu-border-color);
-  flex-shrink: 0;
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-shrink: 1;
   height: 40px;
   display: flex;
   align-items: center;
   position: relative;
   z-index: 1;
+  /* 空间不足时由 el-menu 的 ellipsis 折叠成「...」子菜单，
+     这里裁掉溢出部分，避免菜单项继续往右顶出视口。 */
+  overflow: hidden;
+  /* 底部分隔线统一由 .desktop-main-nav 画（要覆盖到右侧按钮下方），
+     去掉 el-menu 自带的，避免菜单区出现 2px 双线。 */
+  border-bottom: none;
 }
 
 .main-nav :deep(.el-menu-item),
@@ -824,17 +847,13 @@ body {
 }
 
 .right-buttons-container {
-  position: absolute;
-  right: 20px;
-  top: 3px;
+  position: relative;
   display: flex;
   align-items: center;
   gap: 10px;
+  flex-shrink: 0;
+  padding-right: 16px;
   z-index: 2;
-}
-
-.right-buttons-container--with-window-controls {
-  right: 150px;
 }
 
 .global-downloader-select {
@@ -846,6 +865,31 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+}
+
+/* 窄屏（≤1280）：右侧按钮组先瘦身，把宽度让给导航菜单，
+   否则菜单项会被挤到折叠区，甚至和按钮重叠。
+   ⚠️ 这个媒体查询必须放在上面几条基础规则之后，否则 display:none /
+   padding 会被后面的基础规则覆盖掉。 */
+@media (max-width: 1280px) {
+  .desktop-link-action {
+    display: none;
+  }
+
+  .global-downloader-select {
+    width: 116px;
+  }
+
+  .right-buttons-container {
+    gap: 8px;
+    padding-right: 12px;
+  }
+}
+
+/* 桌面端导航栏右侧有窗口控制按钮时，给按钮组留出 150px，避免被盖住。
+   放在媒体查询之后，保证窄屏下这条留白不被 12px 覆盖。 */
+.right-buttons-container--with-window-controls {
+  padding-right: 150px;
 }
 
 .version-tag {

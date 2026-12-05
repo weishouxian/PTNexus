@@ -44,7 +44,7 @@ var (
 
 var specialReleaseGroupSuffixes = []string{"mUHD-FRDS", "MNHD-FRDS", "￡cXcY-FRDS", "DMG&VCB-Studio", "VCB-Studio"}
 
-const sourcePlatformAlternatives = `MA|Apple\s?TV\+|ViuTV|MyTVSuper|MyTVS|DNSP|iT|NowE|MyVideo|TWN|LiTV|TVBAnywhere|DMM|iPad|TX|iQIYI|MUBI|TVB|YOUKU|NowPlay|AMZN|Amazon|Netflix|NF|DSNP|MAX|HMAX|HULU|ATVP|iTunes|friDay|USA|EUR|JPN|CEE|FRA|LINETV|PCOK|Hami|GBR|NowPlayer|CR|Crunchyroll|SEEZN|GER|CAN|CHN|Viu|WeTV|meWATCH|CATCHPLAY|AMC\+|TVING|Baha|KKTV|IQ|HKG|ITA|ESP|Disney\+|Disney`
+const sourcePlatformAlternatives = `MA|Apple\s?TV\+|ViuTV|MyTVSuper|MyTVS|DNSP|iT|NowE|MyVideo|TWN|LiTV|TVBAnywhere|DMM|iPad|TX|iQIYI|YK|MUBI|TVB|YOUKU|NowPlay|AMZN|Amazon|Netflix|NF|DSNP|MAX|HMAX|HULU|ATVP|iTunes|friDay|USA|EUR|JPN|CEE|FRA|LINETV|PCOK|Hami|GBR|NowPlayer|CR|Crunchyroll|SEEZN|GER|CAN|CHN|Viu|WeTV|meWATCH|CATCHPLAY|AMC\+|TVING|Baha|KKTV|IQ|HKG|ITA|ESP|Disney\+|Disney`
 
 var (
 	reSourcePlatformBoundary = regexp.MustCompile("(?i)(?:^|[^\\p{L}\\p{N}_])(" + sourcePlatformAlternatives + ")(?:$|[^\\p{L}\\p{N}_])")
@@ -52,6 +52,7 @@ var (
 	reAudioCodecDD           = regexp.MustCompile(`(?i)\bDD\b`)
 	reReleaseGroupSplit      = regexp.MustCompile(`[@\-\s]+`)
 	reHDRTitleToken          = regexp.MustCompile(`(?i)Dolby Vision|DoVi|HDR10\+|HDRVivid|HDR10|HLG|HDR|SDR|DV|Vivid`)
+	reHFRTitleToken          = regexp.MustCompile(`(?i)\bHFR\b`)
 )
 
 // BuildSimpleTitleComponents 构建标题组件（不使用媒体文本纠偏）。
@@ -159,6 +160,10 @@ func BuildSimpleTitleComponentsWithMediaInfo(title string, releaseGroup string, 
 	}
 	if frameRate := extractFrameRateFromTitle(titlePart); frameRate != "" {
 		values["帧率"] = frameRate
+	} else if reHFRTitleToken.MatchString(titlePart) {
+		// 标题只写了 HFR（高帧率）而没有具体帧率数字时，归到「帧率」而不是「无法识别」，
+		// 也不要拼进媒介（见 extractQualityModifierFromTitle）。
+		values["帧率"] = "HFR"
 	}
 	if audio := extractAudioFromTitle(titlePart); audio != "" {
 		values["音频编码"] = audio
@@ -931,6 +936,12 @@ func extractCutVersionAndRemove(title string) (string, string) {
 	return strings.TrimSpace(normalized), updated
 }
 
+// extractQualityModifierFromTitle 提取会与媒介连写成复合媒介的质量修饰符。
+//
+// 只收录真正构成「媒介形态」的修饰：MAXPLUS / MiniBD / Remux（如 BluRay Remux、UHD MiniBD）。
+// ⚠️ 高帧率（HFR）、HQ 属于画质属性而不是媒介来源，**不能拼进媒介**——
+// 否则 "…WEB-DL…HFR…" 会被拼成「WEB-DL HFR」，媒介组件显示错误。
+// HFR 由标签承载（见 tagging：MediaInfo 帧率判定补「高帧率」）。
 func extractQualityModifierFromTitle(title string) string {
 	upper := strings.ToUpper(title)
 	switch {
@@ -940,10 +951,6 @@ func extractQualityModifierFromTitle(title string) string {
 		return "MiniBD"
 	case strings.Contains(upper, "REMUX"):
 		return "Remux"
-	case strings.Contains(upper, "HFR"):
-		return "HFR"
-	case strings.Contains(upper, "HQ"):
-		return "HQ"
 	default:
 		return ""
 	}

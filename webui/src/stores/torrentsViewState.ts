@@ -30,6 +30,7 @@ interface UiSettings {
     typeFilters?: string[]
     mediumFilters?: string[]
     sourceFilters?: string[]
+    tags?: string[]
   }
   visible_columns?: string[]
   /** 列表列结构版本：用于给老设置的 visible_columns 补上新增列（类型/媒介/地区） */
@@ -51,6 +52,7 @@ const cloneUiSettings = (settings: UiSettings): UiSettings => ({
     typeFilters: [...(settings.active_filters?.typeFilters || [])],
     mediumFilters: [...(settings.active_filters?.mediumFilters || [])],
     sourceFilters: [...(settings.active_filters?.sourceFilters || [])],
+    tags: [...(settings.active_filters?.tags || [])],
   },
   visible_columns: settings.visible_columns ? [...settings.visible_columns] : undefined,
   columns_version: settings.columns_version,

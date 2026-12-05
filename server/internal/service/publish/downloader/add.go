@@ -80,6 +80,34 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 		addOptions.Category = configuredCategory
 	}
 
+	// 添加失败但已知 infohash 时的兜底：多半是「下载器里已经有这个任务」（同一份文件已经
+	// 在别的站辅种，infohash 相同）。此时重新添加必然失败，但标签还是得打上 —— 否则
+	// 「发布时种子已存在 → 打辅种标签」这条链路在下载器侧永远走不通。
+	// 判定口径：标签写入成功即说明该任务确实存在，按「已存在并已补标签」上报。
+	recoverExistingTask := func(addErr error) (map[string]any, bool) {
+		if strings.TrimSpace(addedTorrentHash) == "" || len(addOptions.Tags) == 0 {
+			return nil, false
+		}
+		if tagErr := applyTorrentTagsWithRetry(downloader, addedTorrentHash, addOptions.Tags); tagErr != nil {
+			return nil, false
+		}
+		logx.Infof(downloaderTagLogModule, "下载器已有同 hash 任务，跳过添加并补写标签 downloader=%s hash=%s tags=%v addErr=%v", downloader.Name, addedTorrentHash, addOptions.Tags, addErr)
+		return map[string]any{
+			"success":          true,
+			"already_exists":   true,
+			"message":          "下载器里已有该任务，已补写标签",
+			"downloader_id":    downloader.ID,
+			"downloader_name":  downloader.Name,
+			"hash":             addedTorrentHash,
+			"queued_torrent":   queuedTorrent,
+			"site_nickname":    resolvedSiteNickname,
+			"applied_tags":     addOptions.Tags,
+			"tag_apply_error":  "",
+			"applied_category": configuredCategory,
+			"cost_ms":          time.Since(startedAt).Milliseconds(),
+		}, true
+	}
+
 	if strings.HasPrefix(strings.ToLower(rawURL), "file://") {
 		parsed, parseErr := url.Parse(rawURL)
 		if parseErr != nil || strings.TrimSpace(parsed.Path) == "" {
@@ -90,6 +118,9 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 			addedTorrentHash = parseTorrentInfoHash(content)
 		}
 		if err := downloader.AddTorrentFileWithOptions(filePath, savePath, addOptions); err != nil {
+			if result, ok := recoverExistingTask(err); ok {
+				return result, 200
+			}
 			return map[string]any{"success": false, "message": "添加种子文件失败: " + err.Error()}, 500
 		}
 		queuedTorrent = filePath
@@ -99,6 +130,9 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 			addedTorrentHash = parseTorrentInfoHash(content)
 		}
 		if err := downloader.AddTorrentFileWithOptions(rawURL, savePath, addOptions); err != nil {
+			if result, ok := recoverExistingTask(err); ok {
+				return result, 200
+			}
 			return map[string]any{"success": false, "message": "添加种子文件失败: " + err.Error()}, 500
 		}
 		queuedTorrent = rawURL
@@ -120,6 +154,8 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 			if err := downloader.AddTorrentDataWithOptions(torrentBytes, fileName, savePath, addOptions); err == nil {
 					addedByData = true
 					addMessage = "已从详情页下载种子并添加到下载器"
+				} else if result, ok := recoverExistingTask(err); ok {
+					return result, 200
 				} else {
 					downloadByDataErr = fmt.Errorf("下载种子后写入下载器失败: %w", err)
 				}

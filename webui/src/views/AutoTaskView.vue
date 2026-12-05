@@ -4,13 +4,61 @@
       <div class="header-main">
         <div class="header-title">
           <h2 class="page-title">自动领取任务</h2>
-          <span class="header-hint">
-            按站点读取
-            <code>/task.php</code
-            >，可对单个任务设置开始时间、间隔与延后<template v-if="SIGNIN_TAB_ENABLED"
-              >；签到在「签到」页签里按站点执行</template
+          <!-- 今日任务执行情况：需执行 / 成功 / 失败 / 待执行 + 下一个执行时间 -->
+          <div class="today-summary">
+            <span class="today-label">今日任务执行情况</span>
+            <span class="today-stat">
+              需执行 <b>{{ taskSummary?.total ?? 0 }}</b>
+            </span>
+            <span class="today-stat is-ok">
+              成功 <b>{{ taskSummary?.success ?? 0 }}</b>
+            </span>
+            <el-tooltip placement="bottom" :disabled="!taskSummary?.failed_tasks?.length">
+              <template #content>
+                <div
+                  v-for="item in taskSummary?.failed_tasks || []"
+                  :key="`${item.site_code}-${item.task_id}`"
+                  class="tip-line"
+                >
+                  {{ item.nickname }} · {{ item.task_name }}：{{ item.message }}
+                </div>
+              </template>
+              <span class="today-stat is-fail">
+                失败 <b>{{ taskSummary?.failed ?? 0 }}</b>
+              </span>
+            </el-tooltip>
+            <el-tooltip placement="bottom" :disabled="!taskSummary?.pending_tasks?.length">
+              <template #content>
+                <div
+                  v-for="item in taskSummary?.pending_tasks || []"
+                  :key="`${item.site_code}-${item.task_id}`"
+                  class="tip-line"
+                >
+                  {{ item.nickname }} · {{ item.task_name }}：{{ item.next_run_at || '未排期' }}
+                </div>
+              </template>
+              <span class="today-stat is-pending">
+                待执行 <b>{{ taskSummary?.pending ?? 0 }}</b>
+              </span>
+            </el-tooltip>
+            <el-tooltip
+              v-if="taskSummary?.next_run_at"
+              placement="bottom"
+              :content="`下一个任务执行时间：${taskSummary.next_run_at}`"
             >
-          </span>
+              <span class="today-stat is-next">
+                下一任务 <b>{{ taskSummary.next_run_label }}</b>
+              </span>
+            </el-tooltip>
+            <span
+              v-else-if="(taskSummary?.total ?? 0) > 0"
+              class="today-stat is-muted"
+              >今日任务已全部跑完</span
+            >
+            <span v-else class="today-empty">
+              还没有需要执行的任务：到「站点任务」里挑任务设计划
+            </span>
+          </div>
         </div>
         <div class="header-actions">
           <span class="header-stat">
@@ -896,14 +944,26 @@
                 border
                 height="100%"
                 size="small"
+                class="log-table"
+                :row-class-name="logRowClassName"
+                :span-method="logSpanMethod"
               >
                 <template #empty>
                   <el-empty description="没有符合条件的执行日志" :image-size="60" />
                 </template>
 
-                <el-table-column label="时间" width="175" align="center">
+                <!-- 日期列按天合并：同一天只显示一次，且每天的底色与圆点颜色不同 -->
+                <el-table-column label="日期" width="118" align="center">
                   <template #default="scope">
-                    <span class="time-text">{{ scope.row.created_at }}</span>
+                    <span class="log-day" :class="`log-day-tone-${logDayTone(scope.row)}`">
+                      <i class="log-day-dot"></i>{{ logDate(scope.row) }}
+                    </span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column label="时间" width="92" align="center">
+                  <template #default="scope">
+                    <span class="time-text">{{ logClock(scope.row) }}</span>
                   </template>
                 </el-table-column>
 
@@ -953,7 +1013,12 @@
                   description="没有符合条件的执行日志"
                   :image-size="60"
                 />
-                <div v-for="row in logs" :key="row.id" class="mobile-card">
+                <div
+                  v-for="row in logs"
+                  :key="row.id"
+                  class="mobile-card log-mobile-card"
+                  :class="`log-day-tone-${logDayTone(row)}`"
+                >
                   <div class="mobile-card-head">
                     <span class="mobile-card-title">{{ row.task_name || row.task_id }}</span>
                     <el-tag size="small" effect="light" :type="logStatusTagType(row.status)">
@@ -961,6 +1026,9 @@
                     </el-tag>
                   </div>
                   <div class="mobile-meta">
+                    <span class="log-day" :class="`log-day-tone-${logDayTone(row)}`">
+                      <i class="log-day-dot"></i>{{ logDate(row) }}
+                    </span>
                     <span>{{ row.nickname || row.site_code }}</span>
                     <el-tag
                       size="small"
@@ -968,7 +1036,7 @@
                       :type="row.trigger_type === 'manual' ? 'info' : 'primary'"
                       >{{ row.trigger_type === 'manual' ? '手动' : '定时' }}</el-tag
                     >
-                    <span>{{ row.created_at }}</span>
+                    <span class="time-text">{{ row.created_at }}</span>
                   </div>
                   <div v-if="row.message" class="mobile-note">{{ row.message }}</div>
                 </div>
@@ -1379,6 +1447,7 @@ import type {
   SigninDaySummary,
   SiteTaskItem,
   SiteTaskRow,
+  TaskDaySummary,
   TaskLogRow,
   TaskPlanRow,
 } from '@/utils/siteTask'
@@ -1431,6 +1500,8 @@ const refreshing = ref(false)
 const runningAll = ref(false)
 /** 当日签到汇总（成功/失败/待签站点，后端算好直接展示）。 */
 const signinSummary = ref<SigninDaySummary | null>(null)
+/** 今日任务执行情况（需执行/成功/失败/待执行 + 下一个执行时间，后端算好直接展示）。 */
+const taskSummary = ref<TaskDaySummary | null>(null)
 const loadingSummary = ref(false)
 /** 「一键建签到计划」弹窗与提交态。 */
 const batchVisible = ref(false)
@@ -1648,9 +1719,20 @@ const loadSummary = async (silent = false) => {
   }
 }
 
+/** 拉今日任务执行情况；失败只提示不阻塞列表（汇总坏了不该让整页不可用）。 */
+const loadTaskSummary = async (silent = false) => {
+  try {
+    const response = await axios.get('/api/sites/tasks/summary')
+    const data = response.data?.data
+    taskSummary.value = data && typeof data === 'object' ? (data as TaskDaySummary) : null
+  } catch (error) {
+    if (!silent) ElMessage.error(`获取今日任务执行情况失败：${errorReason(error)}`)
+  }
+}
+
 const reloadAll = async () => {
   refreshing.value = true
-  await Promise.all([loadSites(), loadPlans(), loadSummary(true)])
+  await Promise.all([loadSites(), loadPlans(), loadSummary(true), loadTaskSummary(true)])
   refreshing.value = false
 }
 
@@ -1670,7 +1752,7 @@ const startPolling = () => {
   stopPolling()
   pollTimer = window.setInterval(async () => {
     pollTicks += 1
-    await Promise.all([loadSites(true), loadPlans(true), loadSummary(true)])
+    await Promise.all([loadSites(true), loadPlans(true), loadSummary(true), loadTaskSummary(true)])
     const stillRunning =
       sites.value.some((row) => row.running) || plans.value.some((row) => row.running)
     if (!stillRunning || pollTicks >= 90) {
@@ -2099,7 +2181,7 @@ const saveConfig = async () => {
       ElMessage.success(`已保存：${data?.next_run_at || previewRuns.value[0] || ''} 开始按计划执行`)
     }
     configVisible.value = false
-    await Promise.all([loadPlans(true), loadSites(true)])
+    await Promise.all([loadPlans(true), loadSites(true), loadTaskSummary(true)])
     if (immediate) {
       // 立即执行是异步的：稍等再刷一次，让「正在执行 / 最近一次」及时反映出来。
       setTimeout(() => {
@@ -2136,7 +2218,7 @@ const deletePlan = async (row: TaskPlanRow) => {
       params: { site: row.site_code, task_id: row.task_id },
     })
     ElMessage.success('已删除任务计划')
-    await Promise.all([loadPlans(true), loadSites(true)])
+    await Promise.all([loadPlans(true), loadSites(true), loadTaskSummary(true)])
   } catch (error) {
     ElMessage.error(`删除失败：${errorReason(error)}`)
   }
@@ -2164,7 +2246,7 @@ const onTogglePlan = async (row: TaskPlanRow) => {
       retry_max: row.retry_max ?? 3,
     })
     ElMessage.success(row.enabled ? '已启用自动领取' : '已暂停自动领取')
-    await loadPlans(true)
+    await Promise.all([loadPlans(true), loadTaskSummary(true)])
   } catch (error) {
     row.enabled = !row.enabled
     ElMessage.error(`保存失败：${errorReason(error)}`)
@@ -2200,6 +2282,59 @@ const logTaskLabel = computed(() => {
   const found = plans.value.find((plan) => plan.task_id === logQuery.value.task_id)
   return found?.task_name || logQuery.value.task_id
 })
+
+/**
+ * 日志按天配色。
+ *
+ * 口径：一页里出现的日期按先后顺序轮流分配一个色调（5 个色轮换），
+ * 所以相邻两天一定不同色；天数超过 5 天时颜色会重复，但那时中间隔了好几天，
+ * 不会出现「上下挨着同色」的误读。用 computed 而不是给每行存字段：
+ * 换页/换筛选后要重新分配，行数据是后端直出的，不该被前端改。
+ */
+const LOG_DAY_TONE_COUNT = 5
+
+/** 日期部分（YYYY-MM-DD），后端时间串是定长的 "YYYY-MM-DD HH:mm:ss"。 */
+const logDate = (row: TaskLogRow): string => (row.created_at || '').slice(0, 10) || '—'
+
+/** 时分秒部分，日期已经单独成列，时间列只显示钟点。 */
+const logClock = (row: TaskLogRow): string => (row.created_at || '').slice(11) || '—'
+
+const logDayTones = computed(() => {
+  const tones = new Map<string, number>()
+  for (const row of logs.value) {
+    const date = logDate(row)
+    if (!tones.has(date)) tones.set(date, tones.size % LOG_DAY_TONE_COUNT)
+  }
+  return tones
+})
+
+/** 取某条日志所属日期的色调序号（0 ~ LOG_DAY_TONE_COUNT-1）。 */
+const logDayTone = (row: TaskLogRow): number => logDayTones.value.get(logDate(row)) ?? 0
+
+/** 给表格行挂上当天色调类，配合样式里的底色使用。 */
+const logRowClassName = ({ row }: { row: TaskLogRow }): string => `log-day-tone-${logDayTone(row)}`
+
+/**
+ * 合并「日期」列：同一天的日志共用一个单元格，日期只显示一次。
+ *
+ * 只处理第一列（日期）：其余列每行都要显示自己的值，返回 undefined 让表格走默认。
+ */
+const logSpanMethod = ({
+  rowIndex,
+  columnIndex,
+}: {
+  rowIndex: number
+  columnIndex: number
+}): number[] | undefined => {
+  if (columnIndex !== 0) return undefined
+  const rows = logs.value
+  const current = logDate(rows[rowIndex])
+  // 和上一行同一天 → 被上面的单元格合并掉。
+  if (rowIndex > 0 && logDate(rows[rowIndex - 1]) === current) return [0, 0]
+  let span = 1
+  while (rowIndex + span < rows.length && logDate(rows[rowIndex + span]) === current) span += 1
+  return [span, 1]
+}
 
 const loadLogs = async (silent = false) => {
   if (!silent) loadingLogs.value = true
@@ -2316,7 +2451,7 @@ const onTabChange = (name: string | number) => {
 onMounted(async () => {
   syncViewport()
   window.addEventListener('resize', syncViewport)
-  await Promise.all([loadSites(), loadPlans(), loadSummary(true)])
+  await Promise.all([loadSites(), loadPlans(), loadSummary(true), loadTaskSummary(true)])
 })
 
 onBeforeUnmount(() => {
@@ -2365,16 +2500,83 @@ onBeforeUnmount(() => {
   font-weight: 600;
 }
 
-.header-hint {
+/* 今日任务执行情况：一行计数 + 下一个执行时间，窄屏自动换行。 */
+.today-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
   font-size: 12px;
   color: var(--el-text-color-secondary);
 }
 
-.header-hint code {
-  padding: 0 4px;
-  border-radius: 4px;
+.today-label {
+  color: var(--el-text-color-secondary);
+}
+
+.today-stat {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 8px;
+  border-radius: 10px;
   background: var(--el-fill-color-light);
-  font-size: 11px;
+  line-height: 18px;
+  cursor: default;
+}
+
+.today-stat b {
+  color: var(--el-text-color-primary);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.today-stat.is-ok {
+  background: var(--el-color-success-light-9);
+  color: var(--el-color-success-dark-2);
+}
+
+.today-stat.is-ok b {
+  color: var(--el-color-success-dark-2);
+}
+
+.today-stat.is-fail {
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger-dark-2);
+}
+
+.today-stat.is-fail b {
+  color: var(--el-color-danger-dark-2);
+}
+
+.today-stat.is-pending {
+  background: var(--el-color-warning-light-9);
+  color: var(--el-color-warning-dark-2);
+}
+
+.today-stat.is-pending b {
+  color: var(--el-color-warning-dark-2);
+}
+
+.today-stat.is-next {
+  background: var(--el-color-primary-light-9);
+  color: var(--el-color-primary-dark-2);
+}
+
+.today-stat.is-next b {
+  color: var(--el-color-primary-dark-2);
+}
+
+.today-stat.is-muted,
+.today-empty {
+  color: var(--el-text-color-secondary);
+}
+
+/* 悬浮提示里的任务明细：每条一行，长文案自动折行。 */
+.tip-line {
+  max-width: 320px;
+  line-height: 1.5;
+  word-break: break-all;
 }
 
 .header-actions {
@@ -2702,6 +2904,72 @@ onBeforeUnmount(() => {
 .log-message {
   font-size: 12px;
   color: var(--el-text-color-regular);
+}
+
+/* ───────── 执行日志：按天配色 ─────────
+   5 个色调轮换，相邻两天一定不同色。每个色调同时定义「行底色」与「圆点色」，
+   行类与日期标签共用 log-day-tone-N 这个类名，所以只在这里维护一份色板。 */
+:deep(.log-day-tone-0) {
+  --log-day-bg: #e8f1ff;
+  --log-day-color: #409eff;
+}
+
+:deep(.log-day-tone-1) {
+  --log-day-bg: #e6f8ea;
+  --log-day-color: #2fa84f;
+}
+
+:deep(.log-day-tone-2) {
+  --log-day-bg: #ffeed6;
+  --log-day-color: #d98b1c;
+}
+
+:deep(.log-day-tone-3) {
+  --log-day-bg: #efe7ff;
+  --log-day-color: #8b5cf6;
+}
+
+:deep(.log-day-tone-4) {
+  --log-day-bg: #ddf5f4;
+  --log-day-color: #10a8a4;
+}
+
+/* 表格行底色：挂在 td 上（EP 的斑马纹/悬停也是改 td 背景，挂 tr 会被盖掉）。 */
+.log-table :deep(.el-table__row[class*='log-day-tone-'] > td.el-table__cell) {
+  background-color: var(--log-day-bg);
+}
+
+/* 悬停时在同色系上加深一档，既保留当天的颜色，又能看出鼠标在哪一行。 */
+.log-table :deep(.el-table__row[class*='log-day-tone-']:hover > td.el-table__cell) {
+  background-color: color-mix(in srgb, var(--log-day-bg) 82%, var(--log-day-color));
+}
+
+/* 合并后的日期单元格：左侧一条同色竖线，把「这一天的分组」画出来。 */
+.log-table :deep(.el-table__row[class*='log-day-tone-'] > td.el-table__cell:first-child) {
+  border-left: 3px solid var(--log-day-color);
+}
+
+.log-day {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--log-day-color, var(--el-text-color-primary));
+  white-space: nowrap;
+}
+
+.log-day-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--log-day-color, var(--el-color-primary));
+}
+
+/* 移动端卡片：左侧同色竖条 + 日期圆点，滚动时也能看出换了一天。 */
+.log-mobile-card {
+  border-left: 3px solid var(--log-day-color, transparent);
 }
 
 .is-warn {

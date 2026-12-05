@@ -3,6 +3,7 @@ package repository
 import (
 	"crypto/sha1"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"sort"
 	"strings"
@@ -792,12 +793,15 @@ func (r *TorrentDataRepository) SeedParameterSourceStatusByNames() (map[string]S
 	return result, nil
 }
 
-// SeedParameterBasics 描述某个种子名对应的类型/媒介/地区标准值。
+// SeedParameterBasics 描述某个种子名对应的类型/媒介/地区标准值与标签。
 type SeedParameterBasics struct {
 	HasRecord bool
 	Type      string
 	Medium    string
 	Source    string
+	// Tags 是该种子名下所有站点发布参数里出现过的标签并集（去重保序），用于「一种多站」按标签筛选。
+	// 与类型/媒介/地区「择优取一行」不同：同一种子在不同站点可能带不同标签，取并集才不会漏筛。
+	Tags []string
 }
 
 type nameSeedParameterBasics struct {
@@ -805,18 +809,19 @@ type nameSeedParameterBasics struct {
 	Type       *string `gorm:"column:type"`
 	Medium     *string `gorm:"column:medium"`
 	Source     *string `gorm:"column:source"`
+	Tags       *string `gorm:"column:tags"`
 	IsReviewed int     `gorm:"column:is_reviewed"`
 	UpdatedAt  *string `gorm:"column:updated_at"`
 }
 
-// SeedParameterBasicsByNames 汇总每个种子名的类型/媒介/地区标准值，供「一种多站」列表展示与筛选。
-// 参数/返回：返回 name -> SeedParameterBasics；同一名称存在多行（多站点/多 hash）时按 preferSeedParameterBasics 择优。
+// SeedParameterBasicsByNames 汇总每个种子名的类型/媒介/地区标准值与标签，供「一种多站」列表展示与筛选。
+// 参数/返回：返回 name -> SeedParameterBasics；类型/媒介/地区在同一名称存在多行时按 preferSeedParameterBasics 择优。
 // 失败场景：读取 seed_parameters 失败时返回错误，调用方可降级为空 map。
 // 副作用：只读查询，不修改数据。
 func (r *TorrentDataRepository) SeedParameterBasicsByNames() (map[string]SeedParameterBasics, error) {
 	rows := make([]nameSeedParameterBasics, 0)
 	query := `
-		SELECT name, type, medium, source,
+		SELECT name, type, medium, source, tags,
 		       CASE WHEN is_reviewed THEN 1 ELSE 0 END AS is_reviewed,
 		       updated_at
 		FROM seed_parameters
@@ -833,18 +838,61 @@ func (r *TorrentDataRepository) SeedParameterBasicsByNames() (map[string]SeedPar
 		if name == "" {
 			continue
 		}
+		merged := result[name]
+		merged.HasRecord = true
+		merged.Tags = appendUniqueTags(merged.Tags, parseSeedParameterTags(row.Tags)...)
 		if previous, exists := picked[name]; exists && !preferSeedParameterBasics(row, previous) {
+			result[name] = merged
 			continue
 		}
 		picked[name] = row
-		result[name] = SeedParameterBasics{
-			HasRecord: true,
-			Type:      strings.TrimSpace(derefString(row.Type)),
-			Medium:    strings.TrimSpace(derefString(row.Medium)),
-			Source:    strings.TrimSpace(derefString(row.Source)),
-		}
+		merged.Type = strings.TrimSpace(derefString(row.Type))
+		merged.Medium = strings.TrimSpace(derefString(row.Medium))
+		merged.Source = strings.TrimSpace(derefString(row.Source))
+		result[name] = merged
 	}
 	return result, nil
+}
+
+// parseSeedParameterTags 解析 seed_parameters.tags（JSON 数组字符串，如 ["1080p","国语"]）。
+// 参数/返回：raw 为数据库列值；空值或非法 JSON 返回 nil，元素逐个 Trim 后丢弃空串。
+// 失败场景：JSON 解析失败时返回 nil（按无标签处理，不影响其它字段）。
+// 副作用：无。
+func parseSeedParameterTags(raw *string) []string {
+	text := strings.TrimSpace(derefString(raw))
+	if text == "" {
+		return nil
+	}
+	var tags []string
+	if err := json.Unmarshal([]byte(text), &tags); err != nil {
+		return nil
+	}
+	result := make([]string, 0, len(tags))
+	for _, tag := range tags {
+		if trimmed := strings.TrimSpace(tag); trimmed != "" {
+			result = append(result, trimmed)
+		}
+	}
+	return result
+}
+
+// appendUniqueTags 追加标签并去重，保留首次出现顺序。
+func appendUniqueTags(existing []string, incoming ...string) []string {
+	if len(incoming) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, tag := range existing {
+		seen[tag] = struct{}{}
+	}
+	for _, tag := range incoming {
+		if _, ok := seen[tag]; ok {
+			continue
+		}
+		seen[tag] = struct{}{}
+		existing = append(existing, tag)
+	}
+	return existing
 }
 
 // preferSeedParameterBasics 判定候选行是否更适合代表该种子名的类型/媒介/地区。

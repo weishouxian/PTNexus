@@ -16,6 +16,8 @@ import (
 type pageBasicInfo struct {
 	Raw      map[string]string
 	Standard map[string]string
+	// Playlet 标记页面「类型」原文写着短剧：标准类型仍归到电视剧，短剧语义改由 tag.短剧 承载。
+	Playlet bool
 }
 
 type standardFieldMappingEntry struct {
@@ -78,6 +80,12 @@ func extractMappedBasicInfoFromPage(pageHTML string, siteCode string) pageBasicI
 		result.Raw[field] = raw
 		if mapped := mapBasicInfoFieldToStandard(field, raw, siteCode); mapped != "" {
 			result.Standard[field] = mapped
+		}
+		// 短剧不再作为独立类型：页面上写着短剧时类型一律按电视剧归一，
+		// 并记下标记，由上层补 tag.短剧（站点配置里不需要再维护 category.playlet）。
+		if field == "type" && IsPlayletTypeText(raw) {
+			result.Standard[field] = "category.tv_series"
+			result.Playlet = true
 		}
 	}
 

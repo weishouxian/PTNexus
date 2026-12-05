@@ -27,7 +27,7 @@ const (
 	siteBackupDefaultPublishMode            = SitePublishModeUpload
 	siteBackupDefaultDupeCheckEnabled       = 0
 	siteBackupDefaultDupeSizeToleranceBytes = DefaultDupeSizeToleranceBytes
-	siteBackupDefaultAudioTrackPolicy       = 2
+	siteBackupDefaultAudioTrackPolicy       = 1
 	siteBackupDefaultSortOrder              = 0
 )
 
@@ -199,7 +199,7 @@ func normalizeSiteBackupToggle(value any, fallback int) int {
 	return 1
 }
 
-// normalizeSiteBackupAudioTrackPolicy 归一多音轨策略，非法值回落到默认（2）。
+// normalizeSiteBackupAudioTrackPolicy 归一多音轨策略，非法值回落到默认（1=第一条音轨）。
 func normalizeSiteBackupAudioTrackPolicy(value any) int {
 	policy := toIntWithDefault(value, siteBackupDefaultAudioTrackPolicy)
 	if policy < 1 || policy > 3 {

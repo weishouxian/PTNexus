@@ -98,6 +98,12 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 			}
 		}
 	}
+	// 目标站已有该种子（前端仅在开启「更新已有种子信息」时带此标记）：
+	// 此时发出去的是描述/截图更新，不是「把官种再传一次」，因此放行官种回传判定；
+	// 但站点自己配的禁转黑名单仍然生效（那是站点的明确要求，与是否已存在无关）。
+	targetSiteExists := payloadBoolFlag(uploadData, "target_site_exists") ||
+		payloadBoolFlag(input.Payload, "target_site_exists")
+
 	// 禁转限制约束的是「把种子转到该站」，候选申请不提交种子文件，因此对候选模式不适用。
 	if officialSite != "" && !isOfferPublish && deps.IsTransferForbiddenByOfficialSite != nil {
 		forbidden, matchedTarget, checkErr := deps.IsTransferForbiddenByOfficialSite(officialSite, targetNickname)
@@ -107,16 +113,28 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 			if strings.TrimSpace(matchedTarget) == "" {
 				matchedTarget = targetNickname
 			}
-			message := fmt.Sprintf("🚫 发布前禁转站点限制: 官种站 %s 禁止转种到 %s", officialSite, matchedTarget)
-			logx.Infof("发布-禁转站点", "拦截发布 official_site=%s target=%s", officialSite, matchedTarget)
-			return map[string]any{
-				"success":       false,
-				"logs":          message,
-				"message":       message,
-				"limit_reached": true,
-				"pre_check":     true,
-				"url":           nil,
-			}, 200
+			isBackflow := strings.EqualFold(strings.TrimSpace(matchedTarget), strings.TrimSpace(officialSite))
+			if isBackflow && targetSiteExists {
+				logx.Infof("发布-禁转站点", "跳过官种回传拦截（目标站已有该种子，按更新处理） official_site=%s target=%s", officialSite, targetNickname)
+			} else {
+				// isBackflow ⇒ 命中「官种回传」硬规则（官组资源发回它的首发站），与黑名单拦截区分文案，
+				// 否则用户会去站点管理的「禁转站点」里找一个并不存在的配置。
+				message := fmt.Sprintf("🚫 发布前禁转站点限制: 官种站 %s 禁止转种到 %s", officialSite, matchedTarget)
+				logHint := "拦截发布"
+				if isBackflow {
+					message = fmt.Sprintf("🚫 发布前官种回传限制: %s 的官组资源不允许再发回本站（如该站确实接受回传，请在其 sites_data.json 条目里设 allow_official_backflow=true）", officialSite)
+					logHint = "拦截官种回传"
+				}
+				logx.Infof("发布-禁转站点", "%s official_site=%s target=%s", logHint, officialSite, matchedTarget)
+				return map[string]any{
+					"success":       false,
+					"logs":          message,
+					"message":       message,
+					"limit_reached": true,
+					"pre_check":     true,
+					"url":           nil,
+				}, 200
+			}
 		}
 	}
 
@@ -253,6 +271,22 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 		if reason, detail, isPreCheck := publishpublisher.AsPreCheckErrorWithDetail(publishErr); isPreCheck {
 			logx.Infof("发布-预检查限制", "站点级发布前校验拦截 target=%s reason=%s", targetNickname, reason)
 			return buildPreCheckFailureWithMeta(publishErr, reason, detail)
+		}
+		// 站点返回「上传失败」提示页（账号没有发种权限、字段校验不通过、标题格式不符等）属确定性拒绝：
+		// 同样的参数重发必然同样被拒，因此标记 non_retryable，让发布队列直接判失败而不是白重试数轮。
+		if reason, isRejected := publishuploader.AsRejectedError(publishErr); isRejected {
+			logx.Infof("发布-站点拒绝", "站点明确拒绝本次上传 target=%s reason=%s", targetNickname, reason)
+			failureLogs := strings.TrimSpace(logs)
+			if failureLogs == "" {
+				failureLogs = fmt.Sprintf("发布到 %s 失败: %v", targetNickname, publishErr)
+			}
+			return map[string]any{
+				"success":        false,
+				"logs":           failureLogs,
+				"url":            nil,
+				"non_retryable":  true,
+				"failure_reason": reason,
+			}, 200
 		}
 		failureLogs := strings.TrimSpace(logs)
 		if failureLogs == "" {
@@ -449,6 +483,14 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 				"siteNickname": targetNickname,
 				"publishURL":   publishURL,
 			}
+			if isExistingTorrent {
+				// 目标站已有该种子：这次加进下载器的是「辅种」（同一份文件在另一个站做种），
+				// 不是首发，打独立标签便于和本站首发种子区分（IYUU 辅种、按标签筛选都靠它）。
+				// 标签会与设置里的下载器标签合并，不会覆盖「PT Nexus」「站点/xxx」。
+				if tag := resolveExistingTorrentTag(input.RootConfig); tag != "" {
+					addPayload["tags"] = []string{tag}
+				}
+			}
 			if resolvedDownloaderID != "" {
 				addPayload["downloaderId"] = resolvedDownloaderID
 			}
@@ -600,6 +642,26 @@ func mergePreCheckMeta(payload map[string]any, err error) {
 		}
 		payload[trimmedKey] = value
 	}
+}
+
+// defaultExistingTorrentTag 是「目标站已有该种子」时追加到下载器任务的标签。
+// 该场景加进下载器的是辅种（同一份文件在另一个站做种），独立打标便于与首发种子区分。
+const defaultExistingTorrentTag = "辅种"
+
+// resolveExistingTorrentTag 解析「种子已存在」时使用的下载器标签（设置项 tags_config.existing_torrent_tag）。
+// 参数/返回：rootConfig 为全局配置；返回标签名，空串表示不打标签。
+// 失败场景：配置缺失或类型异常时回落默认值「辅种」；显式置空则视为关闭。
+// 副作用：无。
+func resolveExistingTorrentTag(rootConfig map[string]any) string {
+	tagsConfig, ok := rootConfig["tags_config"].(map[string]any)
+	if !ok {
+		return defaultExistingTorrentTag
+	}
+	raw, exists := tagsConfig["existing_torrent_tag"]
+	if !exists {
+		return defaultExistingTorrentTag
+	}
+	return strings.TrimSpace(toStringAny(raw, ""))
 }
 
 // payloadBoolFlag 从请求体/发布参数中读取布尔开关。

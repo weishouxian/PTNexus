@@ -1040,6 +1040,23 @@
               </el-form-item>
             </template>
 
+            <!-- 辅种标签：发布时检测到目标站已有该种子，加入下载器后补写的标签 -->
+            <el-form-item label="辅种标签" class="form-item" style="margin: 0"> </el-form-item>
+            <el-form-item label="" class="form-item">
+              <div style="display: flex; align-items: center; gap: 10px">
+                <el-input
+                  v-model="tagsForm.existingTorrentTag"
+                  placeholder="目标站已有该种子时写入的标签，留空则不打"
+                  size="small"
+                  clearable
+                  style="height: 32px; width: 280px"
+                />
+                <el-button type="primary" size="small" @click="autoSaveTagsSettings">
+                  保存
+                </el-button>
+              </div>
+            </el-form-item>
+
             <template v-if="tagsForm.category.enabled">
               <!-- 第五行：自定义分类文字 -->
               <el-form-item label="自定义分类" class="form-item" style="margin: 0"> </el-form-item>
@@ -1583,6 +1600,8 @@ const tagsForm = reactive({
     enabled: true,
     tags: ['PT Nexus'],
   },
+  // 发布时目标站已存在该种子 → 加入下载器后补写的标签（辅种标识），空串表示不打。
+  existingTorrentTag: '辅种',
 })
 
 // 站点名标签开关（控制是否自动打上 "站点/{站点名称}" 标签）
@@ -1644,6 +1663,7 @@ const autoSaveTagsSettings = async () => {
     const tagsConfig = {
       category: tagsForm.category,
       tags: tagsForm.tags,
+      existing_torrent_tag: tagsForm.existingTorrentTag,
     }
 
     console.log('正在保存标签配置:', tagsConfig)
@@ -1801,6 +1821,10 @@ const fetchSettings = async () => {
       }
       // 根据标签列表中是否包含站点名占位符来设置开关状态
       siteNameTagEnabled.value = tagsForm.tags.tags.includes('站点/{站点名称}')
+      // 辅种标签：后端缺省「辅种」，显式空串表示关闭
+      if (typeof config.tags_config.existing_torrent_tag === 'string') {
+        tagsForm.existingTorrentTag = config.tags_config.existing_torrent_tag
+      }
     }
 
     // 获取下载器列表

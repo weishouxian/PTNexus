@@ -63,6 +63,8 @@ export interface Torrent {
   type?: string
   medium?: string
   source?: string
+  /** 种子发布参数里的标签（seed_parameters.tags，同名种子多站点并集），用于列表「标签」列与标签筛选 */
+  tags?: string[]
   /** 各目标站点的发布状态（按站点聚合，失败优先排序），用于展开行标签着色与内嵌明细表 */
   publish_sites?: PublishSiteStatus[]
   /** 发布状态分组计数，用于列表「发布」列 */

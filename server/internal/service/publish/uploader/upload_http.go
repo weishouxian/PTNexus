@@ -87,6 +87,50 @@ type uploadFormFields struct {
 	Selects map[string][]string
 }
 
+// RejectedError 表示站点已明确拒绝本次上传（HTTP 200/302 + 失败提示页）。
+// 触发原因通常是账号没有发种权限、字段校验不通过、标题格式不符等确定性条件，
+// 用同样的参数重发必然同样被拒，因此上层（发布队列）不应再重试。
+type RejectedError struct {
+	// Reason 为站点给出的可读原因（如「你没有发布种子的权限……」），可直接展示给用户。
+	Reason string
+	// Err 为原始错误，保留 HTTP 状态与响应摘要，便于日志排查。
+	Err error
+}
+
+// Error 实现 error 接口，优先返回站点给出的可读原因。
+func (e *RejectedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if reason := strings.TrimSpace(e.Reason); reason != "" {
+		return reason
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "站点拒绝了本次上传"
+}
+
+// Unwrap 暴露原始错误，便于 errors.Is/As 继续向下匹配。
+func (e *RejectedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// AsRejectedError 判断错误链中是否包含站点确定性拒绝，返回可读原因。
+// 参数/返回：err 为发布返回的错误；命中时返回原因（可能为空串）与 true。
+// 失败场景：无失败场景，未命中返回 "", false。
+// 副作用：无。
+func AsRejectedError(err error) (string, bool) {
+	var rejected *RejectedError
+	if errors.As(err, &rejected) {
+		return strings.TrimSpace(rejected.Reason), true
+	}
+	return "", false
+}
+
 // TryUploadTorrent 执行单次上传尝试，支持重定向 Location 与响应正文解析详情页链接。
 // 参数/返回：uploadURL/baseURL/cookie/fileField 为站点上传所需信息；torrentFile 为种子字节；formFields 为表单字段；
 // 返回发布详情页 URL、是否疑似“种子已存在”、本次尝试日志，以及错误。
@@ -222,7 +266,11 @@ func TryUploadTorrent(uploadURL, baseURL, cookie, fileField string, torrentFile 
 		if looksLikeUploadFormPage(bodyText) {
 			if uploadNotice != "" {
 				// 站点已经给出明确原因（如 stdmsg 里的字段校验提示），提示本身比“返回了表单页”更有价值。
-				err = fmt.Errorf("站点返回上传表单页面: %s", uploadNotice)
+				// 表单校验类提示同样是确定性拒绝，重发同样的表单不会通过。
+				err = &RejectedError{
+					Reason: uploadNotice,
+					Err:    fmt.Errorf("站点返回上传表单页面: %s", uploadNotice),
+				}
 			} else {
 				err = fmt.Errorf("站点返回上传表单页面，可能是字段缺失、校验未通过或会话状态异常")
 				appendUploadRawResponse(&detailLines, bodyText)
@@ -248,7 +296,12 @@ func TryUploadTorrent(uploadURL, baseURL, cookie, fileField string, torrentFile 
 	}
 	if uploadNotice != "" {
 		// 站点已给出明确失败提示，提示本身即全部有效信息，无需再倾倒整页 HTML。
-		err = fmt.Errorf("HTTP %d 上传失败: %s", resp.StatusCode, uploadNotice)
+		// 提示内容属于确定性拒绝（权限不足、字段校验不通过、标题格式不符等），
+		// 用同样的参数重发必然同样被拒，因此标记为 RejectedError 让上层停止重试。
+		err = &RejectedError{
+			Reason: uploadNotice,
+			Err:    fmt.Errorf("HTTP %d 上传失败: %s", resp.StatusCode, uploadNotice),
+		}
 	} else {
 		err = fmt.Errorf("HTTP %d 上传失败: %s", resp.StatusCode, responseDetail)
 		appendUploadRawResponse(&detailLines, bodyText)
@@ -527,7 +580,39 @@ func extractUploadNotice(text string) string {
 	if notice := extractUploadHeadingNotice(trimmed); notice != "" {
 		return notice
 	}
-	return extractUploadStdMsgNotice(trimmed)
+	if notice := extractUploadStdMsgNotice(trimmed); notice != "" {
+		return notice
+	}
+	return extractUploadPermissionNotice(trimmed)
+}
+
+// reUploadPermissionNotice 匹配「账号没有发种权限 / 资格不足」一类的确定性拒绝句式。
+// 这类提示的标题往往只是「对不起...」而不含「失败/错误」关键词，标题锚点法抓不到，
+// 只能直接扫描提示正文（如烧包：<h2>对不起...</h2><td class="text">你没有发布种子的权限……</td>）。
+var reUploadPermissionNotice = regexp.MustCompile(`(没有|无|缺少|未获|不具备)[^。．!！？?\n]{0,12}(权限|资格)|(权限|资格)[^。．!！？?\n]{0,8}(不足|不够|过期)|无权[^。．!！？?\n]{0,10}(发布|上传|发种)|(?i)(no|not|without)[^.\n]{0,20}permission|(?i)permission[^.\n]{0,15}(denied|required|insufficient)`)
+
+// extractUploadPermissionNotice 从页面提示块里捞出「无发种权限」这类可读原因。
+// 参数/返回：trimmed 为响应正文；命中时返回「上传被拒: 原因」，否则返回空串。
+// 失败场景：无对应提示块、正文过长（广告/规则段落）或不含权限句式时返回空串。
+// 副作用：无。
+func extractUploadPermissionNotice(trimmed string) string {
+	for _, blockPattern := range []*regexp.Regexp{reUploadNoticeParagraph, reUploadNoticeTextCell} {
+		for _, match := range blockPattern.FindAllStringSubmatch(trimmed, -1) {
+			if len(match) < 2 {
+				continue
+			}
+			body := cleanUploadNoticeText(match[1])
+			// 站点的规则说明、广告位同样是长段落，只有短提示块才可能是本次上传的拒绝原因。
+			if body == "" || len([]rune(body)) > 300 {
+				continue
+			}
+			if !reUploadPermissionNotice.MatchString(body) {
+				continue
+			}
+			return truncateLogText("上传被拒: "+body, 300)
+		}
+	}
+	return ""
 }
 
 // extractUploadHeadingNotice 处理「错误关键词标题 + 紧随段落」形态的提示页。

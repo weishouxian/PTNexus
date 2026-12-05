@@ -28,7 +28,7 @@
         流量采集已关闭，今日 / 本月 / 累计流量数据停止于
         <b>{{ collectStatus.last_sample_at || '（尚无采样）' }}</b>
       </span>
-      <el-link type="primary" underline="never" @click="goToInfo">前往流量统计页开启</el-link>
+      <el-link type="primary" underline="never" @click="goToInfo">前往报表展示页开启</el-link>
     </div>
 
     <!-- 转种规则说明（下载器卡片上方） -->

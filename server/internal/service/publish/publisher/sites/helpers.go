@@ -6,6 +6,9 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+
+	"github.com/pt-nexus/server/internal/service/processing/tagging"
+	publishmapping "github.com/pt-nexus/server/internal/service/publish/mapping"
 )
 
 func toStringAny(value any, fallback string) string {
@@ -219,6 +222,16 @@ func hasAnimationTag(uploadData map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// hasPlayletTag 判断发布数据是否属于短剧资源（短剧 / 微短剧 / ShortDrama / Playlet）。
+// 参数/返回：uploadData 为标准化发布数据；命中返回 true。
+// 说明：判定口径与标签补全同源——mapping.CollectUploadTags 会在标签缺失时
+// 按「类型是短剧」或「电视剧单集不足 5 分钟」自动补 tag.短剧，因此这里能覆盖存量种子。
+// 失败场景：发布数据为空或非短剧时返回 false。
+// 副作用：无。
+func hasPlayletTag(uploadData map[string]any) bool {
+	return tagging.HasPlayletTag(publishmapping.CollectUploadTags(uploadData))
 }
 
 func parseFlexibleStringArray(value any) []string {

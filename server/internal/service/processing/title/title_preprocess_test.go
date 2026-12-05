@@ -135,3 +135,39 @@ func TestNormalizeTitleForParsingKeepsCodecAndChannelDots(t *testing.T) {
 		}
 	}
 }
+
+// TestBuildSimpleTitleComponentsHFRNotGluedToMedium 确认高帧率/HQ 不会被拼进媒介。
+// 背景：`…2160p.YK.WEB-DL.DV.H.265.10bit.HFR.DDP.5.1-LongWeb` 曾被解析成「WEB-DL HFR」，
+// 但 HFR 是画质属性（由「高帧率」标签承载），不是媒介来源；同一标题里的 YK（优酷）也必须归入片源平台。
+func TestBuildSimpleTitleComponentsHFRNotGluedToMedium(t *testing.T) {
+	components := BuildSimpleTitleComponents("八仙！.All.Wishes.Come.True!.2026.2160p.YK.WEB-DL.DV.H.265.10bit.HFR.DDP.5.1-LongWeb", "")
+
+	if got := titleComponentValue(components, "媒介"); got != "WEB-DL" {
+		t.Errorf("媒介 got %q, want %q", got, "WEB-DL")
+	}
+	if got := titleComponentValue(components, "片源平台"); got != "YK" {
+		t.Errorf("片源平台 got %q, want %q", got, "YK")
+	}
+	if got := titleComponentValue(components, "帧率"); got != "HFR" {
+		t.Errorf("帧率 got %q, want %q（HFR 应归帧率而不是无法识别）", got, "HFR")
+	}
+	if got := titleComponentValue(components, "无法识别"); got != "" {
+		t.Errorf("无法识别 got %q, want 空（HFR/YK 都应被识别）", got)
+	}
+}
+
+// TestBuildSimpleTitleComponentsKeepsRealCompoundMedium 确认真正的复合媒介不受影响。
+func TestBuildSimpleTitleComponentsKeepsRealCompoundMedium(t *testing.T) {
+	cases := []struct {
+		input string
+		want  string
+	}{
+		{"Some Movie 2021 1080p BluRay Remux AVC DTS-HD MA 5.1-GROUP", "BluRay Remux"},
+		{"Some Movie 2021 1080p UHD MiniBD HEVC-GROUP", "UHD MiniBD"},
+	}
+	for _, tc := range cases {
+		if got := titleComponentValue(BuildSimpleTitleComponents(tc.input, ""), "媒介"); got != tc.want {
+			t.Errorf("%q: 媒介 got %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}

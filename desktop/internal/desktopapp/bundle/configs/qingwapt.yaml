@@ -66,7 +66,7 @@ source_parsers:
       "MV": "category.mv"
       "体育": "category.sports"
       "音乐": "category.music"
-      "短剧": "category.playlet"
+      "短剧": "category.tv_series"
       "其他": "category.other"
 
     medium:

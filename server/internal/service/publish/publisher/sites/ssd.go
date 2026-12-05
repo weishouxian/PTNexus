@@ -125,6 +125,12 @@ func normalizeSSDTitle(title string) string {
 // 这三个字段在通用 Public 发布器里只有 media info 会被填进 technical_info，海报与截图不会自动填充，
 // 故在此按站点字段名独立提交。
 func (ssdPublisher) BuildExtraFormFields(input publisher.PublishInput) (map[string]string, error) {
+	// 短剧限制：不可说站点不接收短剧（含微短剧）资源，带「短剧」标签的种子在提交前直接拦下。
+	// 用 PreCheckError 而不是普通错误：上层据此判为「预检查限制跳过」，不会按普通失败重试。
+	if reason := ssdPlayletRestrictionReason(input.UploadData); reason != "" {
+		return nil, publisher.NewPreCheckError(reason)
+	}
+
 	uploadData := input.UploadData
 	siteCfg, _ := publishmapping.LoadSitePublishConfig(strings.TrimSpace(input.SiteCode))
 	resolveFieldName := func(mappingKey string, fallback string) string {
@@ -161,6 +167,19 @@ func (ssdPublisher) BuildExtraFormFields(input publisher.PublishInput) (map[stri
 	}
 
 	return extra, nil
+}
+
+// ssdPlayletRestrictionReason 判断是否为短剧资源并返回拦截原因。
+// 参数/返回：uploadData 为标准化发布数据；命中短剧标签（含自动补全）时返回面向用户的原因。
+// 说明：判定复用 hasPlayletTag（类型/单集时长也会补 tag.短剧），
+// 因此存量种子即使标签里没写「短剧」，只要类型是短剧或单集不足 5 分钟也会被拦下。
+// 失败场景：非短剧资源返回空串。
+// 副作用：无。
+func ssdPlayletRestrictionReason(uploadData map[string]any) string {
+	if !hasPlayletTag(uploadData) {
+		return ""
+	}
+	return "不可说站点不接收短剧资源：该种子带有「短剧」标签，已跳过发布"
 }
 
 // resolveSSDPoster 提取海报字段值（纯 URL，去掉 [img] BBCode 包裹）。

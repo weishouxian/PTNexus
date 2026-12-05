@@ -241,6 +241,26 @@
           </template>
         </el-table-column>
 
+        <el-table-column label="失败原因" min-width="220" show-overflow-tooltip>
+          <template #header>
+            <el-tooltip
+              content="站点返回的失败原因（如账号没有发种权限、字段校验不通过等）。被站点判定为确定性拒绝的任务不会重试，改好配置后重新发布即可；悬停可看完整原因。"
+              placement="top"
+              :hide-after="0"
+            >
+              <span class="header-with-tip">失败原因</span>
+            </el-tooltip>
+          </template>
+          <template #default="scope">
+            <span
+              class="failure-reason"
+              :class="{ 'is-muted': !rowFailureReason(scope.row) }"
+            >
+              {{ rowFailureReason(scope.row) || '—' }}
+            </span>
+          </template>
+        </el-table-column>
+
         <el-table-column label="实际发布时间" width="165" align="center">
           <template #header>
             <el-tooltip
@@ -378,6 +398,8 @@ type QueueTaskRow = {
   finished_at?: string | null
   effective_scheduled_at?: string | null
   last_error?: string | null
+  /** 失败原因（后端从 last_error 抽出的可读原因，如「你没有发布种子的权限…」）；非失败任务为空。 */
+  failure_reason?: string | null
   created_at?: string | null
   updated_at?: string | null
   /** 种子体积（字节）与人类可读文本，由后端按 context_json 的 Hash 关联 torrents.size 得到；0/空表示未取到。 */
@@ -647,6 +669,17 @@ const actualTimeHint = (row: QueueTaskRow) => {
   if (status === 'running') return '进行中…'
   if (status === 'failed' && row.last_error) return '发布失败'
   return ''
+}
+
+// rowFailureReason 取后端算好的可读失败原因（站点原话，如「你没有发布种子的权限…」）。
+// 老接口没有 failure_reason 时回落到 last_error 首行，避免升级后整列空着。
+const rowFailureReason = (row: QueueTaskRow) => {
+  const reason = (row.failure_reason || '').trim()
+  if (reason) return reason
+  if ((row.status || '').trim() !== 'failed') return ''
+  const fallback = (row.last_error || '').trim()
+  if (!fallback) return ''
+  return fallback.split('\n')[0].slice(0, 160)
 }
 
 const fetchTasks = async (options: { silent?: boolean } = {}) => {
@@ -1200,6 +1233,21 @@ watch([autoRefresh, autoRefreshInterval], () => {
 .retry-text {
   font-size: 12px;
   color: #606266;
+}
+
+/* 失败原因列：单行省略，完整内容由表头 show-overflow-tooltip 提供 */
+.failure-reason {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: #f56c6c;
+  text-align: left;
+}
+
+.failure-reason.is-muted {
+  color: #c0c4cc;
 }
 
 .cancel-button-wrap {

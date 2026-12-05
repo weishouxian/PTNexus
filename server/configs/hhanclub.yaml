@@ -33,7 +33,7 @@ source_parsers:
       "纪录片": "category.documentaries"
       "综艺": "category.tv_shows"
       "体育": "category.sports"
-      "短剧": "category.playlet"
+      "短剧": "category.tv_series"
       "其他": "category.other"
 
     source:

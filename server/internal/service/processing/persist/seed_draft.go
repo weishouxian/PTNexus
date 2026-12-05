@@ -362,6 +362,11 @@ func (d *SeedDraft) CompleteAndMapTags(siteIdentifier string, formatIsBDInfo boo
 		return []string{}
 	}
 
+	// 短剧不再作为独立类型：先把类型归一为电视剧，让「分集 / 整季合集」等剧集规则照常生效；
+	// 源站类型里的短剧语义单独留在 rawType 里传给标签补全（补 tag.短剧）。
+	rawType := d.Type
+	d.Type = processingtagging.NormalizePlayletCategoryValue(d.Type)
+
 	descriptionForTags := strings.TrimSpace(strings.Join([]string{d.Statement, d.Body}, "\n"))
 	rawTagCandidates := make([]string, 0, len(d.RawTags)+16)
 	rawTagCandidates = append(rawTagCandidates, d.RawTags...)
@@ -427,6 +432,13 @@ func (d *SeedDraft) CompleteAndMapTags(siteIdentifier string, formatIsBDInfo boo
 
 	// 以 MediaInfo/BDInfo 的实际 HDR 标准为准，剔除源站误标的 HDR10/HDR10+（当本体实为菁彩HDR 时）。
 	rawTagCandidates = processingtagging.ReconcileHDRTagsWithMediaText(rawTagCandidates, d.Mediainfo, formatIsBDInfo)
+
+	// 华语片兜底：产地为中国（大陆/港台）且媒体文本未标注其他语种时，补「国语 / 中字」。
+	// 判定口径与重算/发种链路同源（tagging.DetectOriginLanguageTags）。
+	rawTagCandidates = processingtagging.ApplyOriginLanguageTags(rawTagCandidates, d.Mediainfo, formatIsBDInfo, d.Source)
+
+	// 短剧兜底：源站类型写着短剧、或电视剧单集不足 5 分钟时补「短剧」标签。
+	rawTagCandidates = processingtagging.ApplyPlayletTag(rawTagCandidates, rawType, d.Mediainfo, formatIsBDInfo)
 
 	mappedTags, unmappedTags := processingtagging.MapTagsToStandard(rawTagCandidates, siteIdentifier)
 	// 媒介已被碟结构纠偏收敛为原盘时，剔除随之失效的 Remux 标签（标签是从标题组件推的，不会自动跟随）。
@@ -503,7 +515,7 @@ func (d *SeedDraft) ToSeedParameterRecord() map[string]any {
 		"douban_link":               strings.TrimSpace(d.DoubanLink),
 		"tmdb_link":                 strings.TrimSpace(d.TMDbLink),
 		"bangumi_link":              strings.TrimSpace(d.BangumiLink),
-		"type":                      strings.TrimSpace(d.Type),
+		"type":                      processingtagging.NormalizePlayletCategoryValue(d.Type),
 		"medium":                    strings.TrimSpace(d.Medium),
 		"video_codec":               strings.TrimSpace(d.VideoCodec),
 		"audio_codec":               strings.TrimSpace(d.AudioCodec),

@@ -218,6 +218,7 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 			"type":                     basics.Type,
 			"medium":                   basics.Medium,
 			"source":                   basics.Source,
+			"tags":                     append([]string{}, basics.Tags...),
 		}
 		allItems = append(allItems, item)
 	}
@@ -226,6 +227,7 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 	typeOptions := collectStandardValues(allItems, "type")
 	mediumOptions := collectStandardValues(allItems, "medium")
 	sourceOptions := collectStandardValues(allItems, "source")
+	tagOptions := collectTagValues(allItems)
 
 	filtered := s.applyFilters(allItems, params, siteConfigMap)
 	s.sortData(filtered, params.SortProp, params.SortOrder)
@@ -267,6 +269,7 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 		"unique_types":         typeOptions,
 		"unique_mediums":       mediumOptions,
 		"unique_sources":       sourceOptions,
+		"unique_tags":          tagOptions,
 		"reverse_mappings":     standardReverseMappings(),
 		"all_discovered_sites": allDiscoveredSites,
 		"site_link_rules":      siteLinkRules,
@@ -283,6 +286,25 @@ func collectStandardValues(items []map[string]any, field string) []string {
 			continue
 		}
 		seen[value] = struct{}{}
+	}
+	result := make([]string, 0, len(seen))
+	for value := range seen {
+		result = append(result, value)
+	}
+	sort.Strings(result)
+	return result
+}
+
+// collectTagValues 汇总所有种子出现过的标签（跨站点并集、去重并按字典序排列），用于筛选弹窗的标签候选项。
+func collectTagValues(items []map[string]any) []string {
+	seen := map[string]struct{}{}
+	for _, item := range items {
+		tags, _ := item["tags"].([]string)
+		for _, tag := range tags {
+			if trimmed := strings.TrimSpace(tag); trimmed != "" {
+				seen[trimmed] = struct{}{}
+			}
+		}
 	}
 	result := make([]string, 0, len(seen))
 	for value := range seen {

@@ -141,6 +141,15 @@
           </el-icon>
         </el-tooltip>
         <el-tooltip
+          v-else-if="isOfficialBackflowBlocked(site.name)"
+          content="该种子是本站官组资源（官种），不允许回传到官种站自身"
+          placement="top"
+        >
+          <el-icon style="margin-left: 4px; color: #f56c6c">
+            <InfoFilled />
+          </el-icon>
+        </el-tooltip>
+        <el-tooltip
           v-else-if="isTransferForbidden(site.name)"
           content="该种子的官种站已禁止转种到此站点"
           placement="top"
@@ -184,6 +193,7 @@ const {
   getButtonType,
   isTargetSiteSelectable,
   isTransferForbidden,
+  isOfficialBackflowBlocked,
   toggleSiteSelection,
   isAutoUpdateHighlightSite,
   selectedTargetSites,

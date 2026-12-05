@@ -288,6 +288,9 @@ func defaultConfig() map[string]any {
 		"tags_config": map[string]any{
 			"category": map[string]any{"enabled": true, "category": ""},
 			"tags":     map[string]any{"enabled": true, "tags": []any{"PT Nexus", "\u7ad9\u70b9/{\u7ad9\u70b9\u540d\u79f0}"}},
+			// 发布时检测到「目标站已有该种子」时给下载器任务追加的标签（辅种标识）；
+			// 显式置空表示不打标签。
+			"existing_torrent_tag": "\u8f85\u79cd",
 		},
 	}
 }

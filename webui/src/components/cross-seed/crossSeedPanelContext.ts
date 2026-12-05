@@ -124,6 +124,8 @@ export interface SiteStatus {
   uses_public_publisher?: boolean
   uses_public_extractor?: boolean
   forbidden_transfer_sites?: string[]
+  /** 允许官组资源回传到本站（sites_data.json:allow_official_backflow），默认 false。 */
+  allow_official_backflow?: boolean
 }
 
 export type PublishDisplayStatus =
@@ -286,6 +288,8 @@ export interface CrossSeedPanelContext {
   getButtonType: (site: SiteStatus) => ElButtonType
   isTargetSiteSelectable: (siteName: string) => boolean
   isTransferForbidden: (siteName: string) => boolean
+  /** 官组资源回传到它自己的官种站（被硬规则拦截，非禁转黑名单命中）。 */
+  isOfficialBackflowBlocked: (siteName: string) => boolean
   toggleSiteSelection: (siteName: string) => void
   isAutoUpdateHighlightSite: (site: SiteStatus) => boolean
   isIloliconSite: (site: SiteStatus) => boolean

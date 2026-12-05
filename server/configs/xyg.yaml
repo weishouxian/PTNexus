@@ -36,7 +36,7 @@ source_parsers:
       "音频": "category.music"
       "MV": "category.mv"
       "体育": "category.sports"
-      "短剧": "category.playlet"
+      "短剧": "category.tv_series"
       "纪录片": "category.documentaries"
       "动漫": "category.animation"
       "综艺": "category.tv_shows"

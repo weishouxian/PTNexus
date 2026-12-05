@@ -82,6 +82,8 @@ func RecomputeAndPersistTagsIfNeeded(input RecomputeAndPersistInput) {
 		toStringAny(row["body"], ""),
 		toStringAny(row["mediainfo"], ""),
 		toStringAny(row["medium"], ""),
+		toStringAny(row["type"], ""),
+		toStringAny(row["source"], ""),
 		titleComponents,
 		savePath,
 		torrentNameForPath,

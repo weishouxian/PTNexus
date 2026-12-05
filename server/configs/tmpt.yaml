@@ -38,7 +38,7 @@ source_parsers:
       "音频": "category.audio"
       "音乐": "category.music"
       "其他": "category.other"
-      "短剧": "category.playlet"
+      "短剧": "category.tv_series"
 
     medium:
       "Other": "medium.other"

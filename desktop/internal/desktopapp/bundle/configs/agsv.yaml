@@ -39,7 +39,7 @@ source_parsers:
       "TV Shows(综艺)": "category.tv_shows"
       "Anime(动漫)": "category.animation"
       "Documentaries(纪录片)": "category.documentaries"
-      "Playlet（短剧）": "category.playlet"
+      "Playlet（短剧）": "category.tv_series"
       "Sports(体育)": "category.sports"
       "MV(演唱)": "category.mv"
       "Music(音乐)": "category.music"

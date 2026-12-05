@@ -395,6 +395,24 @@
             formatStandardValue('source', scope.row.source)
           }}</span>
 
+          <div
+            v-else-if="col.prop === 'tags'"
+            class="tags-cell"
+            :title="(scope.row.tags || []).join(' / ') || '无标签'"
+          >
+            <template v-if="scope.row.tags && scope.row.tags.length > 0">
+              <el-tag
+                v-for="tag in scope.row.tags"
+                :key="tag"
+                size="small"
+                type="info"
+                effect="plain"
+                >{{ tag }}</el-tag
+              >
+            </template>
+            <span v-else class="tags-cell-empty">-</span>
+          </div>
+
           <span
             v-else-if="col.prop === 'site_count'"
             style="display: inline-block; width: 100%; text-align: center"
@@ -796,6 +814,31 @@
               {{ status.label }}
             </el-checkbox>
           </el-checkbox-group>
+          <el-divider content-position="left">标签</el-divider>
+          <div style="margin-bottom: 10px">
+            <div v-if="tempFilters.tags.length > 0" style="display: flex; align-items: center">
+              <el-tag type="info" size="default" effect="plain"
+                >标签: {{ tempFilters.tags.length }}</el-tag
+              >
+              <el-button
+                type="danger"
+                link
+                style="padding: 0; margin-left: 5px"
+                @click="clearTagFilter"
+                >清除</el-button
+              >
+            </div>
+          </div>
+          <div v-if="uniqueTags.length > 0" class="tag-checkbox-container">
+            <el-checkbox-group v-model="tempFilters.tags">
+              <el-checkbox v-for="tag in uniqueTags" :key="tag" :label="tag">{{
+                tag
+              }}</el-checkbox>
+            </el-checkbox-group>
+          </div>
+          <div v-else class="tag-empty-hint">
+            暂无可筛选的标签（种子还没有带标签的发种参数）
+          </div>
         </div>
         <div class="filter-card-footer">
           <el-button @click="clearFilters">清除筛选</el-button>
@@ -1234,6 +1277,8 @@ interface ActiveFilters {
   typeFilters: string[]
   mediumFilters: string[]
   sourceFilters: string[]
+  /** 筛选弹窗：按种子发布参数里的标签筛选（多选之间 OR） */
+  tags: string[]
 }
 interface PathNode {
   path: string
@@ -1384,6 +1429,7 @@ const activeFilters = reactive<ActiveFilters>({
   typeFilters: [],
   mediumFilters: [],
   sourceFilters: [],
+  tags: [],
 })
 const tempFilters = reactive<ActiveFilters>({ ...activeFilters })
 
@@ -1417,6 +1463,8 @@ const unique_states = ref<string[]>([])
 const uniqueTypes = ref<string[]>([])
 const uniqueMediums = ref<string[]>([])
 const uniqueSources = ref<string[]>([])
+// 筛选弹窗「标签」候选项：所有种子发布参数里出现过的标签（跨站点并集）
+const uniqueTags = ref<string[]>([])
 // 标准值 -> 中文显示名，由 /api/data 的 reverse_mappings 下发
 const reverseMappings = ref<Record<string, Record<string, string>>>({
   type: {},
@@ -1745,6 +1793,8 @@ const torrentsColumns: ColumnDef[] = [
   { prop: 'type', label: '类型' },
   { prop: 'medium', label: '媒介' },
   { prop: 'source', label: '地区' },
+  // 标签 = 种子发布参数里的标签（seed_parameters.tags，多站点并集）。默认不显示，需在列设置里勾选。
+  { prop: 'tags', label: '标签' },
   { prop: 'site_count', label: '做种数' },
   { prop: 'save_path', label: '保存路径' },
   { prop: 'downloader', label: '下载器' },
@@ -1760,10 +1810,16 @@ const torrentsColumns: ColumnDef[] = [
   { prop: 'target_sites_count', label: '可转种' },
 ]
 
-const defaultTorrentsVisibleColumns = torrentsColumns.map((c) => c.prop)
+// 「标签」列默认隐藏：标签数量不定，默认展示会挤占其它列宽度，需要用户在列设置里手动勾选。
+// 所以默认可见列不能直接用 torrentsColumns.map()，要把这里列出的 prop 排除掉。
+const defaultHiddenColumns = new Set(['tags'])
+const defaultTorrentsVisibleColumns = torrentsColumns
+  .map((c) => c.prop)
+  .filter((prop) => !defaultHiddenColumns.has(prop))
 // 列结构版本：v2 起新增「类型 / 媒介 / 地区」列，老设置升级时补一次默认可见，之后完全由用户控制。
 // v3 起新增「发布」列（各目标站点发布成功/失败/已存在汇总）。
 // v4 起新增「添加时间」列（种子首次收录时间，可排序）。
+// 注：「标签」列默认隐藏，因此刻意不升版本号、也不进老设置的补列列表，只出现在列设置里。
 const TORRENTS_COLUMNS_VERSION = 4
 const visibleColumns = ref<string[]>([...defaultTorrentsVisibleColumns])
 
@@ -1793,6 +1849,8 @@ const columnRenderMeta = (prop: string): ColumnRenderMeta => {
       return { width: 110, align: 'center', headerAlign: 'center' }
     case 'source':
       return { width: 100, align: 'center', headerAlign: 'center' }
+    case 'tags':
+      return { width: 180, align: 'center', headerAlign: 'center' }
     case 'site_count':
       return { width: 95, align: 'center', headerAlign: 'center', sortable: 'custom' }
     case 'save_path':
@@ -1837,6 +1895,7 @@ const buildCurrentUiSettings = () => ({
     typeFilters: [...activeFilters.typeFilters],
     mediumFilters: [...activeFilters.mediumFilters],
     sourceFilters: [...activeFilters.sourceFilters],
+    tags: [...activeFilters.tags],
   },
   visible_columns: [...visibleColumns.value],
   columns_version: TORRENTS_COLUMNS_VERSION,
@@ -1895,6 +1954,10 @@ const loadUiSettings = async (forceRefresh = false) => {
       }
       if (!Array.isArray(activeFilters.sourceFilters)) {
         activeFilters.sourceFilters = []
+      }
+      // 兼容旧设置：早期版本没有「标签」筛选
+      if (!Array.isArray(activeFilters.tags)) {
+        activeFilters.tags = []
       }
       // 兼容旧的数据结构
       // 注意：TypeScript类型检查会报错，因为这些属性已不存在于接口定义中
@@ -2003,6 +2066,7 @@ const fetchDataWithoutLoadingControl = async () => {
       type_filters: JSON.stringify(activeFilters.typeFilters),
       medium_filters: JSON.stringify(activeFilters.mediumFilters),
       source_filters: JSON.stringify(activeFilters.sourceFilters),
+      tag_filters: JSON.stringify(activeFilters.tags),
     })
 
     const response = await axios.get(`/api/data?${params.toString()}`)
@@ -2018,6 +2082,7 @@ const fetchDataWithoutLoadingControl = async () => {
     uniqueTypes.value = result.unique_types || []
     uniqueMediums.value = result.unique_mediums || []
     uniqueSources.value = result.unique_sources || []
+    uniqueTags.value = result.unique_tags || []
     if (result.reverse_mappings) {
       reverseMappings.value = {
         type: result.reverse_mappings.type || {},
@@ -2878,6 +2943,7 @@ const triggerIYUUQueryForFiltered = async () => {
       type_filters: JSON.stringify(activeFilters.typeFilters),
       medium_filters: JSON.stringify(activeFilters.mediumFilters),
       source_filters: JSON.stringify(activeFilters.sourceFilters),
+      tag_filters: JSON.stringify(activeFilters.tags),
     })
 
     const listResp = await axios.get(`/api/data?${params.toString()}`)
@@ -3019,6 +3085,7 @@ const clearFilters = () => {
   tempFilters.sourceDataStatuses = []
   tempFilters.existSiteNames = []
   tempFilters.notExistSiteNames = []
+  tempFilters.tags = []
 
   // 重置站点筛选模式
   siteFilterMode.value = 'exist'
@@ -3068,6 +3135,10 @@ const clearStateFilter = () => {
 
 const clearSourceDataStatusFilter = () => {
   tempFilters.sourceDataStatuses = []
+}
+
+const clearTagFilter = () => {
+  tempFilters.tags = []
 }
 
 const formatBytes = (b: number | null): string => {
@@ -4185,6 +4256,35 @@ watch(visibleColumns, () => {
 
 :deep(.site-checkbox-container .el-checkbox) {
   margin-right: 0 !important;
+}
+
+/* 列表「标签」列：多个标签换行平铺，居中显示 */
+.tags-cell {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+}
+
+.tags-cell-empty {
+  color: #c0c4cc;
+}
+
+/* 筛选弹窗的「标签」候选区：标签可能很多，固定高度内部滚动，避免弹窗被撑高 */
+.tag-checkbox-container {
+  max-height: 140px;
+  overflow-y: auto;
+  border: 1px solid #dcdfe6;
+  border-radius: 4px;
+  padding: 8px 10px;
+  box-sizing: border-box;
+}
+
+.tag-empty-hint {
+  font-size: 13px;
+  color: #909399;
 }
 
 /* 分页器样式已移至 glass-morphism.css */

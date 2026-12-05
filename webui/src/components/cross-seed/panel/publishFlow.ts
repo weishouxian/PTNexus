@@ -270,6 +270,8 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
         upload_data: {
           ...torrentData.value,
           save_path: currentTorrent.save_path,
+          // 目标站已有该种子时走的是「更新已有种子信息」，不属于官种回传，后端据此跳过回传拦截。
+          target_site_exists: Boolean(currentTorrent.sites?.[siteName]),
         },
         targetSite: siteName,
         sourceSite: sourceSite.value,
@@ -600,6 +602,8 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
           upload_data: {
             ...torrentData.value,
             save_path: currentTorrent.save_path, // 添加 save_path
+            // 目标站已有该种子时走的是「更新已有种子信息」，不属于官种回传，后端据此跳过回传拦截。
+            target_site_exists: Boolean(currentTorrent.sites?.[siteName]),
           },
           targetSite: siteName,
           sourceSite: sourceSite.value,

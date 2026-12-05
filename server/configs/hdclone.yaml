@@ -30,7 +30,7 @@ source_parsers:
       "TV Shows/综艺": "category.tv_shows"
       "Documentaries/纪录片": "category.documentaries"
       "Animations/动漫、动画": "category.animation"
-      "Playlet/短剧": "category.playlet"
+      "Playlet/短剧": "category.tv_series"
       "MV/演唱会": "category.mv"
       "Music/音乐": "category.music"
       "Othes/其他": "category.other"

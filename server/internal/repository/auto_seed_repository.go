@@ -726,6 +726,36 @@ func (r *AutoSeedRepository) UpdateSeedParameterScreenshotsByTorrentIDAndSiteNam
 		}).Error
 }
 
+// UpdateSeedParameterFieldsByTorrentIDAndSiteName 按 (torrent_id, site_name) 回写种子参数的指定字段。
+// 参数/返回：updates 为待写入的列值（调用方保证列名合法）；空 updates 直接返回 nil。
+// 失败场景：torrentID/siteName 为空或数据库更新失败时返回错误。
+// 副作用：更新 seed_parameters 指定列，并统一刷新 updated_at。
+//
+// 自动发种在「下载完成 → 发布」之间会重算标题、补 MediaInfo、补 PTGen 数据，
+// 这些回写都只针对当前源站那一行，避免影响同一种子的其他站点记录。
+func (r *AutoSeedRepository) UpdateSeedParameterFieldsByTorrentIDAndSiteName(torrentID, siteName string, updates map[string]any) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("auto seed repo is nil")
+	}
+	torrentID = strings.TrimSpace(torrentID)
+	siteName = strings.TrimSpace(siteName)
+	if torrentID == "" || siteName == "" {
+		return errors.New("torrentID or siteName is empty")
+	}
+	if len(updates) == 0 {
+		return nil
+	}
+	payload := make(map[string]any, len(updates)+1)
+	for key, value := range updates {
+		payload[key] = value
+	}
+	payload["updated_at"] = time.Now().Format(PublishQueueTimeLayout)
+	lowered := strings.ToLower(siteName)
+	return r.store.DB.Table("seed_parameters").
+		Where("torrent_id = ? AND (LOWER(site_name) = ? OR LOWER(nickname) = ?)", torrentID, lowered, lowered).
+		Updates(payload).Error
+}
+
 // MarkItemPublished 写入发布结果并标记为已发布。
 // retentionMinutes 为发布时快照的规则保种时间（分钟），规则被删除后清理逻辑仍可据此执行。
 // 发布成功会清空失败计数与重试时间，避免残留状态影响后续手动重发。

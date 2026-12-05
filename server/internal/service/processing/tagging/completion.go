@@ -463,6 +463,11 @@ func detectLanguageByKeyword(lowerText string) string {
 		strings.HasPrefix(normalized, "zh-"), strings.HasPrefix(normalized, "zh_"):
 		return "国语"
 	}
+	// 两/三字母 ISO 639 代码（`Language : en-US`、`Language : jpn`）：关键词表里只有全称，
+	// 不兜底会把这些音轨当成「没有语种线索」。只做整值精确匹配，不会误伤正文。
+	if lang := detectLanguageByISOCode(normalized); lang != "" {
+		return lang
+	}
 
 	type rule struct {
 		lang     string

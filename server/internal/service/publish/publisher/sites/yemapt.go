@@ -188,6 +188,11 @@ func PublishYemaPT(input publisher.PublishInput) (publisher.PublishResult, error
 	if animationTagged {
 		categorySource = "category.animation"
 	}
+	// 短剧：标准化类型里已没有短剧（统一按电视剧），本站自带短剧分类（categoryId=6）时
+	// 改由「短剧」标签决定，避免短剧被当普通剧集发。
+	if hasPlayletTag(input.UploadData) && hasDistinctYemaPTCategory(cfg.Category, "playlet") {
+		categorySource = "category.playlet"
+	}
 
 	poster := stripYemaPTImageTags(resolveUploadSection(input.UploadData, "poster"))
 	// imdb 参数必须是纯数字：yemapt 的 imdb 字段不接受 tt 前缀、也不接受完整链接
@@ -465,6 +470,22 @@ func mergeYemaPTMap(base, override map[string]string) {
 		}
 		base[trimmedKey] = trimmedValue
 	}
+}
+
+// hasDistinctYemaPTCategory 判断站点分类字典里是否存在与剧集不同的独立分类。
+// 参数/返回：category 为站点分类字典（键为去前缀的标准值）；key 为目标分类键（如 playlet）；
+// 取值存在且与 tv_series 不同时返回 true。
+// 失败场景：字典为空、目标键缺失或与剧集取值相同时返回 false。
+// 副作用：无。
+func hasDistinctYemaPTCategory(category map[string]string, key string) bool {
+	if len(category) == 0 {
+		return false
+	}
+	value := strings.TrimSpace(category[key])
+	if value == "" {
+		return false
+	}
+	return value != strings.TrimSpace(category["tv_series"])
 }
 
 // pickYemaPTValueEx 在映射表中按标准化值查找 yemapt 数字 ID，并返回是否命中映射。

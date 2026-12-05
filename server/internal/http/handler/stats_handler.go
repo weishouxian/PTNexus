@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pt-nexus/server/internal/service"
+	statssvc "github.com/pt-nexus/server/internal/service/stats"
 )
 
 type StatsHandler struct {
@@ -85,6 +87,24 @@ func (h *StatsHandler) GroupStats(c *gin.Context) {
 	result, err := h.service.GetGroupStats(site)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取发布组统计信息失败"})
+		return
+	}
+	c.JSON(http.StatusOK, result)
+}
+
+// PublishStats 返回区间内的发布数（成功 / 已存在 / 失败）。
+// 参数/返回：query 支持 from/to（YYYY-MM-DD，空则默认近 30 天），from=all 表示全部时间。
+// 返回 {"from":…,"sites":[…],"total":…}。
+// 失败场景：参数非法返回 400，查询失败返回 500。
+// 副作用：会触发 publish_logs → publish_stats_daily 的结算（幂等写入）。
+func (h *StatsHandler) PublishStats(c *gin.Context) {
+	result, err := h.service.GetPublishStats(c.Query("from"), c.Query("to"))
+	if err != nil {
+		if errors.Is(err, statssvc.ErrInvalidPublishRange) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "获取站点发布数失败"})
 		return
 	}
 	c.JSON(http.StatusOK, result)

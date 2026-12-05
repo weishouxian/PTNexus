@@ -41,7 +41,10 @@ func ResolveBasicPublishMappings(siteCode string, uploadData map[string]any) map
 		mapped[fieldName] = mappedValue
 	}
 
-	apply("type", "category", strings.TrimSpace(toStringAnyBasic(standardized["type"], "")), "type", false)
+	// 分类：短剧不按源站类型直接发。站点有独立短剧分类时按「短剧」标签决定，
+	// 没有短剧分类时统一按电视剧发（见 playlet_category.go）。
+	categoryType := resolvePublishCategoryType(siteCfg, strings.TrimSpace(toStringAnyBasic(standardized["type"], "")), collectAllTags(uploadData, standardized))
+	apply("type", "category", categoryType, "type", false)
 	applyTypeByTag(siteCfg, mapped, uploadData, standardized)
 	applyAnimationTypeSplit(siteCfg, mapped, uploadData, standardized)
 	apply("medium", "medium", strings.TrimSpace(toStringAnyBasic(standardized["medium"], "")), "medium", false)
@@ -433,7 +436,54 @@ func collectAllTags(uploadData map[string]any, standardized map[string]any) []st
 			appendTags(sourceParams["标签"])
 		}
 	}
-	return reconcileTagsWithMediaText(result, uploadData)
+	result = reconcileTagsWithMediaText(result, uploadData)
+	result = applyOriginLanguageTags(result, uploadData, standardized)
+	return applyPlayletTag(result, uploadData, standardized)
+}
+
+// applyOriginLanguageTags 按产地补「国语 / 中字」兜底标签。
+//
+// 背景：华语片的 MediaInfo 经常不写音轨 Language/Title，也不写字幕语种，
+// 导致源站标签与媒体解析都产不出「国语 / 中字」。规则（仅产地属华语区时生效）：
+//  1. 音频段存在但没有任何语种线索 → 补国语（标了外语则不补）；
+//  2. 没有标注其他语种 → 补中字（没有字幕轨也补，已标外语字幕则不补）。
+//
+// 判定口径统一收在 tagging.DetectOriginLanguageTags，避免与重算链路漂移。
+// 参数/返回：tags 为汇总后的标签列表；uploadData 提供 mediainfo；standardized 提供标准化产地；返回补充后的标签列表。
+// 失败场景：uploadData/standardized 缺失、无 mediainfo、产地非华语区或无需补标时原样返回。
+// 副作用：无。
+func applyOriginLanguageTags(tags []string, uploadData map[string]any, standardized map[string]any) []string {
+	if uploadData == nil || standardized == nil {
+		return tags
+	}
+	mediainfo := strings.TrimSpace(toStringAnyBasic(uploadData["mediainfo"], ""))
+	if mediainfo == "" {
+		return tags
+	}
+	source := strings.TrimSpace(toStringAnyBasic(standardized["source"], ""))
+	if source == "" {
+		return tags
+	}
+	_, isBDInfo, _ := processingmedia.ValidateMediaInfoFormat(mediainfo)
+	detected := tagging.DetectOriginLanguageTags(mediainfo, isBDInfo, source)
+	if len(detected) == 0 {
+		return tags
+	}
+
+	seen := make(map[string]struct{}, len(tags)+len(detected))
+	for _, tag := range tags {
+		seen[normalizeTagKeyForRequire(tag)] = struct{}{}
+	}
+	result := tags
+	for _, bare := range detected {
+		key := normalizeTagKeyForRequire(bare)
+		if _, exists := seen[key]; exists {
+			continue
+		}
+		seen[key] = struct{}{}
+		result = append(result, "tag."+bare)
+	}
+	return result
 }
 
 // reconcileTagsWithMediaText 以 uploadData 里的 MediaInfo/BDInfo 实际音轨语种为准，

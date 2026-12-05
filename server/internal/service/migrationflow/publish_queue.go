@@ -1433,6 +1433,8 @@ func (s *MigrateService) executePublishQueueTask(cfg publishQueueConfig, taskRec
 			if err := s.queueRepo.UpdateTaskAfterExists(taskID, resultText); err != nil {
 				logx.Warnf(publishQueueLogModule, "标记任务已存在失败 id=%d err=%v", taskID, err)
 			}
+			// 已存在不产生上传流量，不该占用一个发布节奏间隔：把同一批次的下一站点提前到现在发。
+			s.promoteNextQueuedSiteInGroup(taskRecord)
 			s.notifyScheduledSeedContinue(taskRecord, "目标站点已存在", true)
 		}
 		logx.Infof(publishQueueLogModule, "队列任务完成 id=%d success=true status=%d", taskID, status)
@@ -1448,6 +1450,25 @@ func (s *MigrateService) executePublishQueueTask(cfg publishQueueConfig, taskRec
 		// 定时发种场景下预检查限制为确定性失败：此时尚未向站点提交上传请求，站点上不会新增种子，
 		// 因此同样通知调度器立即继续处理下一个种子，并把已计入的「已发布」改判为「跳过」。
 		s.notifyScheduledSeedContinue(taskRecord, "预检查限制: "+strings.TrimSpace(logText), true)
+		return
+	}
+
+	// 站点明确拒绝（HTTP 200 + 「上传失败」提示页：账号没有发种权限、字段校验不通过、标题格式不符等）
+	// 属确定性失败：同样的参数重发必然同样被拒，因此直接判失败并把站点给出的原因落库，
+	// 不再白跑 MaxRetries 轮重试（每轮还要占一个发种间隔）。
+	if processingshared.ToBool(result["non_retryable"]) {
+		reason := strings.TrimSpace(processingshared.ToString(result["failure_reason"], ""))
+		if reason == "" {
+			reason = "站点拒绝了本次上传"
+		}
+		reason = "站点拒绝上传: " + reason
+		_ = s.queueRepo.UpdateTaskAfterFailure(taskID, taskRecord.AttemptCount+1, nil, reason, resultText)
+		if s.publishLogRepo != nil {
+			_ = s.publishLogRepo.UpdateStatusAndLogsByQueueTaskID(taskID, "failed", logText)
+		}
+		logx.Warnf(publishQueueLogModule, "队列任务失败（站点拒绝，不可重试） id=%d reason=%s", taskID, truncateProgressText(reason, 200))
+		// 站点没有接收种子，本次入队计入的「已发布」应改判为「跳过」，并让调度器立即处理下一个种子。
+		s.notifyScheduledSeedContinue(taskRecord, reason, true)
 		return
 	}
 
@@ -1564,6 +1585,42 @@ func (s *MigrateService) hydrateQueuePublishLogContext(taskRecord repository.Pub
 	}
 
 	return execTaskID
+}
+
+// promoteNextQueuedSiteInGroup 目标站点「已存在」时，把同一发布批次的下一个站点任务提前到当前时间。
+// 参数/返回：task 为刚判定已存在的队列任务；无返回值。
+// 失败场景：任务无 group_id、仓储未初始化或更新失败时只记日志，不影响当前任务收尾。
+// 副作用：更新下一站点任务的 scheduled_at / next_run_at，并唤醒队列线程立即扫描。
+//
+// 背景：多站点发布按「并发数分波 + 波次间隔」错开 scheduled_at，避免同时向多个站发种。
+// 但「已存在」这次并没有真的发种，白等一个间隔没有意义——把下一站点提到现在，
+// 节奏只在真正发出去的站点之间生效。
+func (s *MigrateService) promoteNextQueuedSiteInGroup(task repository.PublishQueueTask) {
+	if s == nil || s.queueRepo == nil {
+		return
+	}
+	groupID := strings.TrimSpace(task.GroupID)
+	if groupID == "" {
+		return
+	}
+
+	nextSite, err := s.queueRepo.PromoteNextQueuedTaskInGroup(groupID, strings.TrimSpace(task.DownloaderID), task.ID, time.Now())
+	if err != nil {
+		logx.Warnf(publishQueueLogModule, "提前下一站点任务失败 queue_task_id=%d group_id=%s err=%v", task.ID, groupID, err)
+		return
+	}
+	if strings.TrimSpace(nextSite) == "" {
+		return
+	}
+	logx.Infof(
+		publishQueueLogModule,
+		"目标站点已存在，下一站点任务提前到当前时间 queue_task_id=%d group_id=%s next_target=%s torrent_id=%s",
+		task.ID,
+		groupID,
+		nextSite,
+		strings.TrimSpace(task.TorrentID),
+	)
+	s.wakePublishQueue()
 }
 
 // notifyScheduledSeedContinue 通知定时发种调度器当前种子无需继续等待，立即处理下一个种子。

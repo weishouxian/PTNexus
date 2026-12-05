@@ -161,11 +161,11 @@ func (h *AutoSeedHandler) PublishItems(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
-// PushItems 灏嗕竴涓垨澶氫釜鏈帹閫佺殑鑷姩鍙戠璁板綍鎶撳彇璇︽儏骞舵帹閫佸埌涓嬭浇鍣ㄣ€?
+// PushItems 将一个或多个未推送的自动发种记录抓取详情并推送到下载器。
 func (h *AutoSeedHandler) PushItems(c *gin.Context) {
 	payload := map[string]any{}
 	if err := c.ShouldBindJSON(&payload); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "璇锋眰鍙傛暟鏃犳晥: " + err.Error()})
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请求参数无效: " + err.Error()})
 		return
 	}
 	ids := autoSeedInt64Slice(payload["ids"])
@@ -206,6 +206,44 @@ func (h *AutoSeedHandler) Progress(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": rows})
+}
+
+// SyncProgress 手动同步一次下载进度，并返回同步摘要（供「获取进度」按钮使用）。
+func (h *AutoSeedHandler) SyncProgress(c *gin.Context) {
+	result := h.service.SyncProgress(strings.TrimSpace(c.Query("downloader_id")))
+	status := http.StatusOK
+	if success, _ := result["success"].(bool); !success {
+		status = http.StatusInternalServerError
+	}
+	c.JSON(status, result)
+}
+
+// ListLogs 分页查询自动发种日志。
+func (h *AutoSeedHandler) ListLogs(c *gin.Context) {
+	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
+	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
+	rows, total, err := h.service.ListLogs(repository.AutoSeedLogQuery{
+		Page:     page,
+		PageSize: pageSize,
+		Stage:    strings.TrimSpace(c.Query("stage")),
+		Status:   strings.TrimSpace(c.Query("status")),
+		Search:   strings.TrimSpace(c.Query("search")),
+	})
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": rows, "total": total})
+}
+
+// ClearLogs 清空自动发种日志。
+func (h *AutoSeedHandler) ClearLogs(c *gin.Context) {
+	deleted, err := h.service.ClearLogs()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "日志已清空", "deleted": deleted})
 }
 
 func autoSeedString(value any) string {

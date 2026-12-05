@@ -42,7 +42,7 @@ source_parsers:
       "TV Series/电视剧": "category.tv_series"
       "Record Education/纪录教育": "category.documentaries"
       "HQ Audio/音乐": "category.music"
-      "Playlet/短剧": "category.playlet"
+      "Playlet/短剧": "category.tv_series"
       "Animations/动漫": "category.animation"
       "Study/学习": "category.study"
       "Sports/体育运动": "category.sports"

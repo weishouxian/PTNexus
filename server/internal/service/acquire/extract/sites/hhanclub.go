@@ -290,6 +290,12 @@ func applyHHanClubBasicInfo(data *SeedData, info map[string]string, runtime Runt
 		if mapped := mapHHanClubType(rawType); mapped != "" {
 			data.Type = mapped
 		}
+		// 短剧：类型按电视剧归一（短剧不再是独立类型），语义下推到标签，
+		// 与 YAML 驱动站点（source_parsers → category.tv_series + tag.短剧）保持同一口径。
+		if strings.Contains(rawType, "短剧") {
+			data.Type = "category.tv_series"
+			data.Tags = appendHHanClubUniqueTag(data.Tags, "短剧")
+		}
 	}
 	if rawMedium := strings.TrimSpace(info["媒介"]); rawMedium != "" {
 		hints = appendHHanClubNonEmpty(hints, rawMedium)
@@ -358,7 +364,8 @@ func mapHHanClubType(raw string) string {
 	case strings.Contains(value, "体育"):
 		return "category.sports"
 	case strings.Contains(value, "短剧"):
-		return "category.playlet"
+		// 短剧不是独立类型：按电视剧归一，短剧语义由 tag.短剧 承载。
+		return "category.tv_series"
 	case strings.Contains(value, "其他"):
 		return "category.other"
 	case strings.Contains(value, "电影"):
@@ -634,6 +641,20 @@ func appendHHanClubNonEmpty(values []string, raw string) []string {
 		return values
 	}
 	return append(values, value)
+}
+
+// appendHHanClubUniqueTag 追加标签并去重（忽略大小写），避免同一标签被重复写入。
+func appendHHanClubUniqueTag(values []string, tag string) []string {
+	target := strings.TrimSpace(tag)
+	if target == "" {
+		return values
+	}
+	for _, item := range values {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return values
+		}
+	}
+	return append(values, target)
 }
 
 func normalizeHHanClubText(raw string) string {

@@ -72,6 +72,11 @@ func (m *SchemaManager) EnsureSchema() error {
 		}
 	}
 
+	// 自动发种日志表（三方言通用，GORM 推导列结构）。
+	if err := NewAutoSeedLogRepository(m.store).Migrate(); err != nil {
+		return fmt.Errorf("创建自动发种日志表失败: %w", err)
+	}
+
 	// 站点健康检测提醒表（sqlite/mysql 通用，GORM 推导列结构）。
 	if err := NewSiteAlertRepository(m.store).Migrate(); err != nil {
 		return fmt.Errorf("创建站点提醒表失败: %w", err)

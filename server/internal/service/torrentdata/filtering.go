@@ -58,6 +58,20 @@ func (s *TorrentDataService) applyFilters(data []map[string]any, params Torrents
 		filtered = filterStandardField(filtered, "source", params.SourceFilters)
 	}
 
+	// 标签筛选：命中任一勾选标签即保留（与定时做种的 tag_filters 口径一致）。
+	if len(params.TagFilters) > 0 {
+		allowed := toStringSet(params.TagFilters)
+		filtered = filterData(filtered, func(item map[string]any) bool {
+			tags, _ := item["tags"].([]string)
+			for _, tag := range tags {
+				if _, ok := allowed[strings.TrimSpace(tag)]; ok {
+					return true
+				}
+			}
+			return false
+		})
+	}
+
 	if len(params.DownloaderFilters) > 0 {
 		allowed := toStringSet(params.DownloaderFilters)
 		filtered = filterData(filtered, func(item map[string]any) bool {

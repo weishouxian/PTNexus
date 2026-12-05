@@ -37,7 +37,7 @@ source_parsers:
       "音乐": "category.music"
       "书籍": "category.books"
       "其他": "category.other"
-      "短剧": "category.micro_drama"
+      "短剧": "category.tv_series"
 
     medium:
       "Track": "medium.track"

@@ -17,9 +17,11 @@ type TorrentsDataParams struct {
 	SourceDataStatusFilters []string
 	DownloaderFilters       []string
 	// TypeFilters/MediumFilters/SourceFilters 按源站抽取的类型/媒介/地区标准值筛选（如 category.movie、medium.remux、source.china）。
+	// TagFilters 按种子发布参数里的标签筛选（seed_parameters.tags，多选之间 OR）。
 	TypeFilters               []string
 	MediumFilters             []string
 	SourceFilters             []string
+	TagFilters                []string
 	SourceAvailabilityFilters []string
 	ExistSiteNames            []string
 	NotExistSiteNames         []string

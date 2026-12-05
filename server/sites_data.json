@@ -42,7 +42,11 @@
     "group": "-HDSky,-HDSWEB,-HDS,-HDSTV,-HDSPad",
     "description": "HDSky",
     "migration": 1,
-    "speed_limit": 495
+    "speed_limit": 495,
+    "forbidden_transfer_sites": [
+      "UBits",
+      "不可说"
+    ]
   },
   {
     "site": "tjupt",
@@ -75,7 +79,10 @@
     "group": "-HDHome,-HDH,-HDHTV,-HDHPad,-HDHWEB,-SHMA",
     "description": "HDHome",
     "migration": 3,
-    "speed_limit": 50
+    "speed_limit": 50,
+    "forbidden_transfer_sites": [
+      "不可说"
+    ]
   },
   {
     "site": "btschool",
@@ -97,7 +104,17 @@
     "group": "-OurBits,-OurTV",
     "description": "OurBits",
     "migration": 3,
-    "speed_limit": 45
+    "speed_limit": 45,
+    "dupe_check_enabled": true,
+    "dupe_size_tolerance_bytes": 1073741824,
+    "dupe_rules": {
+      "medium.webdl": [
+        "medium",
+        "resolution",
+        "audio_codec",
+        "video_codec"
+      ]
+    }
   },
   {
     "site": "torrentccf",
@@ -181,7 +198,16 @@
     "group": "-CMCT,-CMCTV,-CMCTA,￡CMCT,-Oldboys",
     "description": "CMCT",
     "migration": 3,
-    "speed_limit": 120
+    "speed_limit": 120,
+    "dupe_check_enabled": true,
+    "dupe_size_tolerance_bytes": 1073741824,
+    "dupe_rules": {
+      "*": [
+        "medium",
+        "resolution",
+        "video_codec"
+      ]
+    }
   },
   {
     "site": "soulvoice",
@@ -456,7 +482,25 @@
     "group": "-ADE,-Audies,-ADWeb,-ADEbook,-ADAudio",
     "description": "Audiences",
     "migration": 3,
-    "speed_limit": 80
+    "speed_limit": 80,
+    "dupe_check_enabled": true,
+    "dupe_size_tolerance_bytes": 1073741824,
+    "dupe_rules": {
+      "*": [
+        "team",
+        "medium",
+        "resolution",
+        "video_codec",
+        "audio_codec",
+        "size"
+      ],
+      "medium.webdl": [
+        "medium",
+        "resolution",
+        "video_codec",
+        "audio_codec"
+      ]
+    }
   },
   {
     "site": "piggo",
@@ -583,7 +627,10 @@
     "group": "-UBits,-UBWEB,-UBTV",
     "description": "UBits",
     "migration": 3,
-    "speed_limit": 500
+    "speed_limit": 500,
+    "forbidden_transfer_sites": [
+      "不可说"
+    ]
   },
   {
     "site": "pandapt",
@@ -659,7 +706,7 @@
     "description": "QingWa",
     "migration": 3,
     "speed_limit": 80,
-    "audio_track_policy": 3
+    "audio_track_policy": 1
   },
   {
     "site": "xingtan",
@@ -690,7 +737,17 @@
     "special_tracker_domain": null,
     "group": null,
     "migration": 2,
-    "speed_limit": 50
+    "speed_limit": 50,
+    "dupe_check_enabled": true,
+    "dupe_size_tolerance_bytes": 1073741824,
+    "dupe_rules": {
+      "*": [
+        "size",
+        "medium",
+        "resolution",
+        "video_codec"
+      ]
+    }
   },
   {
     "site": "gtkpw",
@@ -1177,7 +1234,8 @@
     "group": "-LongPT,-LongWeb",
     "description": "LongPT",
     "migration": 3,
-    "speed_limit": 50
+    "speed_limit": 50,
+    "audio_track_policy": 2
   },
   {
     "site": "aling",
@@ -1273,13 +1331,13 @@
     "speed_limit": 50
   },
   {
-    "site": "ying",
+    "site": "yinghua",
     "allow_episode_publish": false,
     "nickname": "樱花",
-    "base_url": "pt.ying.us.kg",
+    "base_url": "pt.yinghuapt.top",
     "special_tracker_domain": null,
     "group": null,
-    "migration": 0,
+    "migration": 2,
     "speed_limit": 50
   },
   {
@@ -1423,7 +1481,10 @@
     "group": "-DStudio,-DS,-DepWeb",
     "description": "DStudio",
     "migration": 1,
-    "speed_limit": 50
+    "speed_limit": 50,
+    "forbidden_transfer_sites": [
+      "家园"
+    ]
   },
   {
     "site": "xdypt",

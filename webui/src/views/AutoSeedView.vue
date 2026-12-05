@@ -22,6 +22,7 @@
             class="search"
           />
           <el-button @click="fetchItems">筛选</el-button>
+          <el-button :loading="progressSyncing" @click="syncProgress">获取进度</el-button>
           <div class="spacer" />
           <el-button
             :disabled="selectedRows.length === 0"
@@ -299,6 +300,89 @@
             </template>
           </el-table-column>
         </el-table>
+      </el-tab-pane>
+
+      <el-tab-pane label="自动发种日志" name="logs">
+        <div class="toolbar glass-table">
+          <el-select v-model="logFilters.stage" placeholder="阶段" clearable class="filter">
+            <el-option
+              v-for="item in logStageOptions"
+              :key="item.value"
+              :label="item.label"
+              :value="item.value"
+            />
+          </el-select>
+          <el-select v-model="logFilters.status" placeholder="结果" clearable class="filter">
+            <el-option label="成功" value="success" />
+            <el-option label="失败" value="failed" />
+            <el-option label="提示" value="info" />
+          </el-select>
+          <el-input
+            v-model="logFilters.search"
+            placeholder="搜索资源名 / 种子 ID / 日志内容"
+            clearable
+            class="search"
+            @keyup.enter="searchLogs"
+          />
+          <el-button @click="searchLogs">筛选</el-button>
+          <div class="spacer" />
+          <el-button :loading="logsLoading" @click="fetchLogs">刷新</el-button>
+          <el-button type="danger" plain @click="clearLogs">清空日志</el-button>
+        </div>
+        <el-table
+          :data="logs"
+          row-key="id"
+          border
+          class="glass-table table"
+          height="100%"
+          v-loading="logsLoading"
+        >
+          <template #empty>
+            <el-empty description="暂无自动发种日志" :image-size="60" />
+          </template>
+          <el-table-column label="时间" width="170">
+            <template #default="{ row }">
+              <span class="time-text">{{ row.created_at }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column label="阶段" width="110">
+            <template #default="{ row }">
+              <el-tag size="small" effect="light" :type="logStageTagType(row.stage)">
+                {{ logStageText(row.stage) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column label="结果" width="90">
+            <template #default="{ row }">
+              <el-tag size="small" effect="light" :type="logStatusTagType(row.status)">
+                {{ logStatusText(row.status) }}
+              </el-tag>
+            </template>
+          </el-table-column>
+          <el-table-column prop="name" label="资源" min-width="240" show-overflow-tooltip>
+            <template #default="{ row }">
+              <span>{{ row.name || row.torrent_id || '-' }}</span>
+            </template>
+          </el-table-column>
+          <el-table-column
+            prop="message"
+            label="内容"
+            min-width="380"
+            show-overflow-tooltip
+          />
+        </el-table>
+        <div class="pager">
+          <el-pagination
+            v-model:current-page="logPage"
+            v-model:page-size="logPageSize"
+            :total="logTotal"
+            :page-sizes="[50, 100, 200]"
+            layout="total, sizes, prev, pager, next"
+            background
+            @current-change="fetchLogs"
+            @size-change="handleLogSizeChange"
+          />
+        </div>
       </el-tab-pane>
     </el-tabs>
 
@@ -627,10 +711,31 @@ type Item = {
   site_name: string
 }
 
+// 自动发种日志（后端 auto_seed_logs）：一条事件一行，按阶段/结果着色。
+type SeedLog = {
+  id: number
+  item_id: number
+  torrent_id: string
+  name: string
+  source_site: string
+  stage: string
+  status: string
+  message: string
+  created_at: string
+}
+
 const activeTab = ref('items')
 const loading = ref(false)
 const rulesLoading = ref(false)
 const progressLoading = ref(false)
+// 「获取进度」按钮：手动触发一次下载器进度同步（同步完成后后端会写「进度已达100%」等日志）。
+const progressSyncing = ref(false)
+const logsLoading = ref(false)
+const logs = ref<SeedLog[]>([])
+const logPage = ref(1)
+const logPageSize = ref(50)
+const logTotal = ref(0)
+const logFilters = ref({ stage: '', status: '', search: '' })
 // 调度轮询间隔（分钟）：由设置页保存到 ui_settings.auto_seed_scheduler，最低 1 分钟。
 const tickIntervalMinutes = ref(1)
 const schedulerSaving = ref(false)
@@ -711,6 +816,38 @@ const crossSeedPanelKey = ref(0)
 const organizingRow = ref<Item | null>(null)
 
 const mediumOptions = ['Blu-ray', 'Remux', 'WEB-DL', 'WEBRip', 'HDTV', 'DVD', 'UHD']
+// 自动发种日志的阶段选项与文案：与后端 repository.AutoSeedLogStage* 一一对应。
+const logStageOptions = [
+  { value: 'progress', label: '进度同步' },
+  { value: 'screenshot', label: '资源截图' },
+  { value: 'mediainfo', label: 'MediaInfo' },
+  { value: 'ptgen', label: 'PTGen' },
+  { value: 'publish', label: '站点发种' },
+  { value: 'done', label: '发种完毕' },
+]
+const logStageText = (stage: string) =>
+  logStageOptions.find((item) => item.value === (stage || '').trim())?.label || stage || '-'
+const logStageTagType = (stage: string) =>
+  ({
+    progress: 'primary',
+    screenshot: 'warning',
+    mediainfo: 'info',
+    ptgen: 'info',
+    publish: 'success',
+    done: 'success',
+  })[(stage || '').trim()] || 'info'
+const logStatusText = (status: string) =>
+  ({
+    success: '成功',
+    failed: '失败',
+    info: '提示',
+  })[(status || '').trim()] || status || '-'
+const logStatusTagType = (status: string) =>
+  ({
+    success: 'success',
+    failed: 'danger',
+    info: 'info',
+  })[(status || '').trim()] || 'info'
 const typeDisplayMap: Record<string, string> = {
   'category.movie': '电影',
   'category.tv_series': '电视剧',
@@ -897,6 +1034,57 @@ const fetchProgress = async () => {
   } finally {
     progressLoading.value = false
   }
+}
+
+// syncProgress 手动同步一次下载器进度：后端会回写进度、对完成项触发自动发种，并写发种日志。
+// 同步完刷新「自动发种列表」和「下载器进度」两个页签，避免用户看到过期状态。
+const syncProgress = async () => {
+  progressSyncing.value = true
+  try {
+    const response = await axios.post('/api/auto-seed/progress/sync', null, {
+      params: { downloader_id: progressDownloader.value },
+    })
+    const message = String(response.data?.message || '进度已同步')
+    if (response.data?.success === false) ElMessage.warning(message)
+    else ElMessage.success(message)
+    await Promise.all([fetchItems(), fetchProgress(), fetchLogs()])
+  } catch (error: unknown) {
+    const message = (error as { response?: { data?: { message?: string } } })?.response?.data?.message
+    ElMessage.error(message || '获取进度失败')
+  } finally {
+    progressSyncing.value = false
+  }
+}
+
+const fetchLogs = async () => {
+  logsLoading.value = true
+  try {
+    const response = await axios.get('/api/auto-seed/logs', {
+      params: { page: logPage.value, page_size: logPageSize.value, ...logFilters.value },
+    })
+    logs.value = response.data?.data || []
+    logTotal.value = Number(response.data?.total || 0)
+  } finally {
+    logsLoading.value = false
+  }
+}
+
+const searchLogs = () => {
+  logPage.value = 1
+  fetchLogs()
+}
+
+const handleLogSizeChange = () => {
+  logPage.value = 1
+  fetchLogs()
+}
+
+const clearLogs = async () => {
+  await ElMessageBox.confirm('确定清空全部自动发种日志吗？', '清空日志')
+  await axios.post('/api/auto-seed/logs/clear')
+  ElMessage.success('日志已清空')
+  logPage.value = 1
+  await fetchLogs()
 }
 
 const handleSizeChange = () => {
@@ -1181,6 +1369,8 @@ const formatElapsedTime = (value?: string): string => elapsedSince(value) || '-'
 watch(activeTab, (tab) => {
   if (tab === 'rules') fetchRules()
   if (tab === 'progress') fetchProgress()
+  // 日志页签按需拉取：切过去时重新查一次，保证看到的是最新事件。
+  if (tab === 'logs') fetchLogs()
 })
 
 // loadGlobalDownloaderSelection 读取顶部全局下载器选择（首次请求服务端，之后走内存缓存）。

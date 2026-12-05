@@ -139,6 +139,45 @@ export type TaskPlanRow = {
   running: boolean
 }
 
+/**
+ * 今日任务执行情况里的一条任务记录。
+ *
+ * status 三档由后端归一（success 含「站点显示已领取」的跳过 / failed / pending），
+ * 前端不再自己判断什么算成功。
+ */
+export type TaskDayBrief = {
+  site_code: string
+  nickname: string
+  task_id: string
+  task_name: string
+  status: 'success' | 'failed' | 'pending'
+  message: string
+  /** 今天最后一次执行时间（待执行时为空）。 */
+  at: string
+  /** 该计划的下次执行时间。 */
+  next_run_at: string
+}
+
+/** 今日任务执行情况（页面顶部横条直接消费，数字与文案都由后端算好）。 */
+export type TaskDaySummary = {
+  date: string
+  /** 今日需执行 = success + failed + pending。 */
+  total: number
+  success: number
+  failed: number
+  pending: number
+  success_tasks: TaskDayBrief[]
+  failed_tasks: TaskDayBrief[]
+  pending_tasks: TaskDayBrief[]
+  /** 全部已启用计划里最早的下次执行时间。 */
+  next_run_at: string
+  /** 横条上直接显示的时间：今天只显示 HH:mm，跨天带日期。 */
+  next_run_label: string
+  /** 直出的一句话：今日需执行 8 个任务，成功 5 个，失败 1 个，待执行 2 个，下一个任务 13:30 */
+  text: string
+  generated_at: string
+}
+
 /** 执行日志行。 */
 export type TaskLogRow = {
   id: number
