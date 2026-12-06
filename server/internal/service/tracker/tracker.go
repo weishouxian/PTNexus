@@ -17,13 +17,6 @@ const (
 	trackerModule                 = "流量采集"
 	defaultAggregationIntervalSec = 21600
 	defaultRetentionHours         = 48
-
-	// collectCheckIntervalSec 是调度节拍：每 5 秒探测一次采集开关与间隔，到点才真正请求下载器。
-	collectCheckIntervalSec = 5
-	// 拉取频率默认 30 分钟，最小 1 分钟（低于 1 分钟对累计流量统计没有意义，只会徒增下载器负载）。
-	defaultCollectIntervalMinutes = 30
-	minCollectIntervalMinutes     = 1
-	maxCollectIntervalMinutes     = 1440
 )
 
 type downloaderConfig struct {
@@ -38,23 +31,25 @@ type downloaderConfig struct {
 	ProxyPort int
 }
 
-// Service 负责周期性采集下载器速度与累计流量，并批量写入 traffic_stats。
+// Service 负责采集下载器速度与累计流量，并批量写入 traffic_stats。
 // 参数/返回：由配置管理器提供下载器列表，由仓储层落库并执行小时聚合。
-// 失败场景：下载器连接失败、代理不可达或数据库写入异常时仅记录日志，不中断主循环。
-// 副作用：持续发起下载器/代理网络请求并写入数据库表 traffic_stats、traffic_stats_hourly。
+// 失败场景：下载器连接失败、代理不可达或数据库写入异常时仅记录日志。
+// 副作用：每次 CollectOnce 向下载器/代理发起网络请求并写入 traffic_stats、traffic_stats_hourly。
+// 说明：采集节拍由「种子数据同步」循环驱动（间隔取自报表展示页的流量采集设置），
+// 本服务不再自建定时器，避免同一次全量数据被两条线程重复拉取。
 type Service struct {
 	repo *repository.StatsRepository
 	cfg  *config.Manager
 
 	startOnce sync.Once
 	stopOnce  sync.Once
-	stopCh    chan struct{}
-	doneCh    chan struct{}
 
 	stateMu        sync.Mutex
 	started        bool
 	trafficBuffer  []repository.TrafficStatRecord
 	lastCumulative map[string]repository.CumulativeSnapshot
+	// lastAggregateAt 记录上次小时聚合时间：采集节拍由种子同步驱动，聚合仍按固定 6 小时窗口判断。
+	lastAggregateAt time.Time
 }
 
 // New 创建流量采集服务实例。
@@ -65,30 +60,28 @@ func New(repo *repository.StatsRepository, cfg *config.Manager) *Service {
 	return &Service{
 		repo:           repo,
 		cfg:            cfg,
-		stopCh:         make(chan struct{}),
-		doneCh:         make(chan struct{}),
 		trafficBuffer:  make([]repository.TrafficStatRecord, 0),
 		lastCumulative: map[string]repository.CumulativeSnapshot{},
 	}
 }
 
-// Start 启动后台采集循环，重复调用只会生效一次。
+// Start 初始化流量表并加载累计流量基线，重复调用只会生效一次。
 // 参数/返回：无参数无返回。
-// 失败场景：建表或初始快照加载失败时会记录日志并继续运行。
-// 副作用：启动 goroutine，开始定时网络采集与数据库写入。
+// 失败场景：建表或初始快照加载失败时仅记录日志。
+// 副作用：写库建表；不启动 goroutine（采集节拍已并入种子数据同步循环）。
 func (s *Service) Start() {
 	s.startOnce.Do(func() {
 		s.stateMu.Lock()
 		s.started = true
 		s.stateMu.Unlock()
-		go s.run()
+		s.ensureReady()
 	})
 }
 
-// Stop 停止后台采集循环并在退出前刷新缓冲区。
+// Stop 停止采集并在退出前刷新缓冲区。
 // 参数/返回：无参数无返回。
 // 失败场景：未启动时直接返回。
-// 副作用：关闭停止信号并等待 goroutine 退出。
+// 副作用：把内存中未落库的采集记录写入数据库。
 func (s *Service) Stop() {
 	s.stateMu.Lock()
 	started := s.started
@@ -98,14 +91,15 @@ func (s *Service) Stop() {
 	}
 
 	s.stopOnce.Do(func() {
-		close(s.stopCh)
+		s.flushBuffer("停止前刷新")
 	})
-	<-s.doneCh
 }
 
-func (s *Service) run() {
-	defer close(s.doneCh)
-
+// ensureReady 建表并加载累计流量基线。
+// 参数/返回：无参数无返回。
+// 失败场景：建表失败时记录日志并放弃后续采集（基线缺失会导致增量计算错误）。
+// 副作用：写库建表、读取数据库。
+func (s *Service) ensureReady() {
 	if err := s.repo.EnsureTrafficStatsTables(); err != nil {
 		logx.Errorf(trackerModule, "初始化流量表失败 err=%v", err)
 		return
@@ -114,101 +108,96 @@ func (s *Service) run() {
 	initialSnapshots, err := s.repo.QueryLatestCumulativeByDownloader()
 	if err != nil {
 		logx.Warnf(trackerModule, "加载累计流量快照失败 err=%v", err)
-	} else {
-		s.stateMu.Lock()
-		s.lastCumulative = initialSnapshots
+		return
+	}
+	s.stateMu.Lock()
+	s.lastCumulative = initialSnapshots
+	s.stateMu.Unlock()
+}
+
+// CollectOnce 采集一轮全部下载器流量并写库，保留给「一次性采全部」的场景使用。
+// 参数/返回：返回本轮写入的记录数。
+// 失败场景：单个下载器不可达时跳过该台并记录日志，不影响其它下载器。
+// 副作用：向下载器发起网络请求并写入 traffic_stats；到点顺带执行小时聚合。
+func (s *Service) CollectOnce() int {
+	return s.collectFor("")
+}
+
+// CollectOnceFor 只采集指定下载器的流量，供按下载器独立频率的定时任务调用。
+// 参数/返回：downloaderID 为目标下载器 ID，为空时等同 CollectOnce；返回本轮写入的记录数。
+// 失败场景：下载器不可达时跳过并记录日志。
+// 副作用：向该下载器发起网络请求并写入 traffic_stats；到点顺带执行小时聚合。
+func (s *Service) CollectOnceFor(downloaderID string) int {
+	return s.collectFor(strings.TrimSpace(downloaderID))
+}
+
+// collectFor 执行一轮采集，downloaderID 非空时只采该台。
+func (s *Service) collectFor(downloaderID string) int {
+	if s == nil || s.repo == nil {
+		return 0
+	}
+
+	records := s.collectTrafficRecords(downloaderID)
+	if len(records) > 0 {
+		s.appendRecords(records)
+		s.flushBuffer("采集完成")
+	}
+	s.maybeAggregate()
+	return len(records)
+}
+
+// maybeAggregate 到点执行小时聚合与过期清理（固定 6 小时窗口）。
+// 参数/返回：无参数无返回。
+// 失败场景：聚合失败只记录日志。
+// 副作用：写库聚合 traffic_stats_hourly 并删除超出保留期的原始记录。
+func (s *Service) maybeAggregate() {
+	now := time.Now()
+	s.stateMu.Lock()
+	last := s.lastAggregateAt
+	if last.IsZero() {
+		// 首次采集不聚合：基线刚加载，先攒够一个窗口再说。
+		s.lastAggregateAt = now
 		s.stateMu.Unlock()
+		return
 	}
+	if now.Sub(last) < time.Duration(defaultAggregationIntervalSec)*time.Second {
+		s.stateMu.Unlock()
+		return
+	}
+	s.lastAggregateAt = now
+	s.stateMu.Unlock()
 
-	intervalSeconds := collectCheckIntervalSec
-	// logx.Infof(
-	// 	trackerModule,
-	// 	"采集线程已启动 check_interval=%ds aggregation_interval=%ds",
-	// 	intervalSeconds,
-	// 	defaultAggregationIntervalSec,
-	// )
-
-	ticker := time.NewTicker(time.Duration(intervalSeconds) * time.Second)
-	defer ticker.Stop()
-
-	// 采集开关/间隔由设置页控制：关闭时不请求任何下载器；开启后到点采集一次。
-	enabledPrev := false
-	var lastCollectAt time.Time
-	lastAggregateAt := time.Now()
-
-	for {
-		select {
-		case <-s.stopCh:
-			s.flushBuffer("停止前刷新")
-			logx.Infof(trackerModule, "采集线程已停止")
-			return
-		case now := <-ticker.C:
-			enabled, intervalMinutes := s.resolveCollectConfig()
-			if !enabled {
-				if enabledPrev {
-					s.flushBuffer("流量采集已关闭")
-					logx.Infof(trackerModule, "流量采集已关闭，暂停拉取下载器数据")
-				}
-				enabledPrev = false
-				lastCollectAt = time.Time{}
-				continue
-			}
-
-			if !enabledPrev {
-				enabledPrev = true
-				lastCollectAt = time.Time{}
-				logx.Infof(trackerModule, "流量采集已开启 interval=%dm", intervalMinutes)
-			}
-
-			// 刚开启时立即采一次，之后按设置间隔（最小 1 分钟）采集。
-			if !lastCollectAt.IsZero() && now.Sub(lastCollectAt) < time.Duration(intervalMinutes)*time.Minute {
-				continue
-			}
-			lastCollectAt = now
-
-			records := s.collectTrafficRecords()
-			if len(records) > 0 {
-				s.appendRecords(records)
-				s.flushBuffer("采集完成")
-			}
-
-			if now.Sub(lastAggregateAt) >= time.Duration(defaultAggregationIntervalSec)*time.Second {
-				lastAggregateAt = now
-				aggregated, deleted, aggErr := s.repo.AggregateHourlyTraffic(defaultRetentionHours)
-				if aggErr != nil {
-					logx.Warnf(trackerModule, "小时聚合失败 err=%v", aggErr)
-				} else if aggregated > 0 || deleted > 0 {
-					logx.Infof(trackerModule, "小时聚合完成 aggregated=%d deleted=%d", aggregated, deleted)
-				}
-			}
-		}
+	aggregated, deleted, err := s.repo.AggregateHourlyTraffic(defaultRetentionHours)
+	if err != nil {
+		logx.Warnf(trackerModule, "小时聚合失败 err=%v", err)
+		return
+	}
+	if aggregated > 0 || deleted > 0 {
+		logx.Infof(trackerModule, "小时聚合完成 aggregated=%d deleted=%d", aggregated, deleted)
 	}
 }
 
-// resolveCollectConfig 返回流量采集是否开启，以及拉取间隔（分钟，已按上下限收敛）。
-// 参数/返回：无参数；关闭时返回 (false, 0)，开启时返回 (true, 1~1440)。
-// 失败场景：设置为空或类型异常时回落默认值（关闭 / 5 分钟）。
-// 副作用：无，仅读取配置。
-func (s *Service) resolveCollectConfig() (bool, int) {
-	settings := s.cfg.Get()
-	if !toBool(settings["traffic_collect_enabled"], true) {
-		return false, 0
-	}
-	minutes := toInt(settings["traffic_collect_interval_minutes"], defaultCollectIntervalMinutes)
-	if minutes < minCollectIntervalMinutes {
-		minutes = minCollectIntervalMinutes
-	}
-	if minutes > maxCollectIntervalMinutes {
-		minutes = maxCollectIntervalMinutes
-	}
-	return true, minutes
-}
-
-func (s *Service) collectTrafficRecords() []repository.TrafficStatRecord {
+// collectTrafficRecords 采集一轮流量记录；downloaderID 非空时只采该台下载器。
+// 参数/返回：返回本轮可写入的流量记录。
+// 失败场景：单台不可达或累计值回退时跳过该台。
+// 副作用：会向下载器发起网络请求。
+func (s *Service) collectTrafficRecords(downloaderID string) []repository.TrafficStatRecord {
 	settings := s.cfg.Get()
 	downloaders := parseEnabledDownloaders(settings)
 	if len(downloaders) == 0 {
 		return []repository.TrafficStatRecord{}
+	}
+	if downloaderID != "" {
+		filtered := make([]downloaderConfig, 0, 1)
+		for _, item := range downloaders {
+			if item.ID == downloaderID {
+				filtered = append(filtered, item)
+			}
+		}
+		downloaders = filtered
+		if len(downloaders) == 0 {
+			return []repository.TrafficStatRecord{}
+		}
 	}
 
 	currentTime := time.Now()

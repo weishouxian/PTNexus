@@ -647,3 +647,53 @@ func TestBilingualLevelTableDedupeAndGap(t *testing.T) {
 		t.Errorf("标题与表格间距超过 400 字节时应取中文条件表，实际 %q", got)
 	}
 }
+
+// TestBuildUserLevelsFromTraditionalFAQ 验证繁体站的「提升和降級」表能解析出门槛。
+// 皇后 opencd 的 FAQ 全繁体，旧标题正则只列简体「提升和降级」，整张门槛表被漏掉，
+// 表现是等级名与保号线都对、requirements 全空，前端因此算不出「下一等级进度」。
+func TestBuildUserLevelsFromTraditionalFAQ(t *testing.T) {
+	faqHTML := `<html><body>
+<span id="id22"><b>不同的用戶等級代表了什么含義？</b></span><br /><br />
+<table cellspacing="3" cellpadding="0">
+<tr><td class="embedded" width="200" valign="top">&nbsp; <b class="Peasant_Name">宮女-無品(Peasant)</b></td><td class="embedded" width="5">&nbsp;</td><td class="embedded" valign="top">被降級的用戶，他們有15天時間來提升分享率。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="User_Name">採女-正八品(User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">新用戶的默認級別；可以查看NFO/LOG文檔。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="PowerUser_Name">常在-正七品(Power User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">得到一個邀請名額；可以查看排行榜。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="EliteUser_Name">貴人-正六品(Elite User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">貴人-正六品(Elite User)及以上用戶封存賬號後規定時間內不會被刪除。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="VeteranUser_Name">貴嬪-正三品(Veteran User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">貴嬪-正三品(Veteran User)及以上用戶會永遠保留賬號。</td></tr>
+</table>
+<span id="id23"><b>提升和降級又是怎樣被執行的呢？</b></span><br /><br />
+<table cellspacing="3" cellpadding="0">
+<tr><td class="embedded" width="200" valign="top">&nbsp; <b class="Peasant_Name">Peasant</b></td><td class="embedded" width="5">&nbsp;</td><td class="embedded" valign="top">當以下情況時將被自動降至本級：1.如果你已經下載了超過10GB，你應該有大於0.5的分享率。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="PowerUser_Name">常在-正七品(Power User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">必須註冊至少5週，分享率大於1.5，並且下載至少20G或者發布5個種子。 <br /> 當條件符合時將被自動提升。注意，無論何時，如果你的分享率低於1.00，你將自動降級。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="EliteUser_Name">貴人-正六品(Elite User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">必須註冊至少10週，分享率大於2.0，並且下載至少60G或者發布20個種子。</td></tr>
+<tr><td class="embedded" valign="top">&nbsp; <b class="VeteranUser_Name">貴嬪-正三品(Veteran User)</b></td><td class="embedded">&nbsp;</td><td class="embedded" valign="top">必須註冊至少25週，分享率大於3.5，並且下載至少600G或者發布200個種子。</td></tr>
+</table>
+</body></html>`
+
+	levels := buildUserLevelsFromFAQ(faqHTML, "")
+	if len(levels) != 5 {
+		t.Fatalf("应解析出 5 个等级，实际 %d", len(levels))
+	}
+	byName := map[string]UserLevel{}
+	for _, level := range levels {
+		byName[level.Name] = level
+	}
+	power, ok := byName["常在-正七品(Power User)"]
+	if !ok {
+		t.Fatalf("Power User 等级名不对: %v", byName)
+	}
+	// 门槛必须来自第二张表：繁体标题认不出时这里是空的（前端就没有下一等级进度）。
+	if !strings.Contains(power.Requirements, "5週") || !strings.Contains(power.Requirements, "1.5") {
+		t.Errorf("繁體「提升和降級」表未解析到门槛: %q", power.Requirements)
+	}
+	if !strings.Contains(power.Privileges, "邀請名額") {
+		t.Errorf("权限列被门槛覆盖了: %q", power.Privileges)
+	}
+	// 保号：只认 Veteran 那句「永遠保留賬號」，Elite 的「封存賬號後…不會被刪除」不算。
+	if !byName["貴嬪-正三品(Veteran User)"].KeepAlive {
+		t.Error("Veteran User 应为保号等级（永遠保留賬號）")
+	}
+	if byName["貴人-正六品(Elite User)"].KeepAlive {
+		t.Error("Elite 的封存豁免不等于保号，不应标记")
+	}
+}

@@ -11,9 +11,9 @@ import (
 	"github.com/pt-nexus/server/internal/platform/logx"
 	"github.com/pt-nexus/server/internal/repository"
 	acquirefetch "github.com/pt-nexus/server/internal/service/acquire/fetch"
+	"github.com/pt-nexus/server/internal/service/downloaderclient"
 	processingpersist "github.com/pt-nexus/server/internal/service/processing/persist"
 	processingshared "github.com/pt-nexus/server/internal/service/processing/shared"
-	publishguard "github.com/pt-nexus/server/internal/service/publish/guard"
 	publishworkflow "github.com/pt-nexus/server/internal/service/publish/workflow"
 	"gorm.io/gorm"
 )
@@ -23,6 +23,12 @@ const (
 	queueAutoAddNotRunJSON = `{"success": false, "message": "未执行"}`
 	// publishQueueWakeMaxRounds 限制单次手动唤醒最多连续消费的轮数，避免积压时长期占住队列线程。
 	publishQueueWakeMaxRounds = 50
+
+	// 发布节奏「最近新增做种数」的统计口径，与原发布前预检查保持一致：
+	// 只统计最近 24 小时内新增、连接种子数少于 5、分享率不超过 1.2 且有实际上传速度的做种。
+	recentSeedWindowSeconds = int64(86400)
+	recentSeedMinLeechers   = int64(5)
+	recentSeedRatioIgnore   = 1.2
 )
 
 type publishQueueConfig struct {
@@ -223,6 +229,13 @@ func (s *MigrateService) EnqueuePublishQueue(payload map[string]any) (map[string
 	// 因此这里必须按站点管理的排序序号重排，否则队列会按勾选顺序发种。
 	targetSites = s.sortPublishTargetsBySiteOrder(targetSites)
 
+	// 站点管理里关掉「可发种站」的站点不再入队：多站一次入队时只跳过这些站点、其余照发。
+	// 前端选择站点时已按 can_publish 过滤，这里兜住页面状态过期（关站点前打开的页面）与接口直调。
+	targetSites, closedTargetSites := s.splitClosedPublishTargets(targetSites)
+	if len(targetSites) == 0 {
+		return map[string]any{"success": false, "message": "目标站点均已关闭「可发种站」：" + strings.Join(closedTargetSites, "、")}, 400
+	}
+
 	if cfg.MaxQueueSize > 0 {
 		active, err := s.queueRepo.CountActiveTasks()
 		if err != nil {
@@ -384,12 +397,17 @@ func (s *MigrateService) EnqueuePublishQueue(payload map[string]any) (map[string
 	s.insertQueuedPublishLogs(createdTasks)
 
 	logx.Infof(publishQueueLogModule, "已入队 group_id=%s task_id=%s torrent_id=%s sites=%d", groupID, taskID, torrentID, len(queueTasks))
-	return map[string]any{
+	response := map[string]any{
 		"success":  true,
 		"message":  fmt.Sprintf("已加入下载器发布队列（%d 个站点，下载器：%s）", len(queueTasks), firstNonEmptyString(downloaderID, "默认")),
 		"group_id": groupID,
 		"count":    len(queueTasks),
-	}, 200
+	}
+	if len(closedTargetSites) > 0 {
+		response["message"] = fmt.Sprintf("%s；已跳过关闭「可发种站」的站点：%s", response["message"], strings.Join(closedTargetSites, "、"))
+		response["skipped_sites"] = closedTargetSites
+	}
+	return response, 200
 }
 
 // EnqueuePublishQueueBatch 将"一站多种"批量转种请求批量写入发布队列。
@@ -412,6 +430,10 @@ func (s *MigrateService) EnqueuePublishQueueBatch(payload map[string]any) (map[s
 	targetSite := strings.TrimSpace(processingshared.ToString(payload["target_site_name"], processingshared.ToString(payload["targetSite"], processingshared.ToString(payload["target_site"], ""))))
 	if targetSite == "" {
 		return map[string]any{"success": false, "message": "缺少 target_site_name 参数"}, 400
+	}
+	// 目标站已关闭「可发种站」：整批直接拒绝，不生成注定会被执行期拦下的队列任务。
+	if _, closedSites := s.splitClosedPublishTargets([]string{targetSite}); len(closedSites) > 0 {
+		return map[string]any{"success": false, "message": fmt.Sprintf("目标站点 '%s' 已关闭「可发种站」，本次未入队", targetSite)}, 400
 	}
 
 	rawSeeds, ok := payload["seeds"].([]any)
@@ -728,6 +750,10 @@ func (s *MigrateService) EnqueuePublishQueueBatchByNames(payload map[string]any)
 	targetSite := strings.TrimSpace(processingshared.ToString(payload["target_site_name"], ""))
 	if targetSite == "" {
 		return map[string]any{"success": false, "message": "缺少 target_site_name 参数"}, 400
+	}
+	// 同上：站点管理里关掉「可发种站」的目标站不再入队。
+	if _, closedSites := s.splitClosedPublishTargets([]string{targetSite}); len(closedSites) > 0 {
+		return map[string]any{"success": false, "message": fmt.Sprintf("目标站点 '%s' 已关闭「可发种站」，本次未入队", targetSite)}, 400
 	}
 
 	rawNames, ok := payload["torrent_names"].([]any)
@@ -1164,6 +1190,40 @@ func (s *MigrateService) insertBatchQueueSkipLog(input ExternalPublishLogInput) 
 	}
 }
 
+// splitClosedPublishTargets 把目标站列表拆成「可继续入队」与「已关闭可发种站」两组。
+// 参数/返回：names 为站点标识或昵称（保留调用方写法）；返回 kept 与 closed。
+// 失败场景：仓储未初始化、站点查询不到时一律按「可发」处理 —— 站点不存在等真实问题留给发布期报错，
+// 这里只负责「用户明确关掉了可发种开关」这一种确定性拒绝。
+// 副作用：无（只读 sites 表）。
+func (s *MigrateService) splitClosedPublishTargets(names []string) ([]string, []string) {
+	if len(names) == 0 {
+		return nil, nil
+	}
+	kept := make([]string, 0, len(names))
+	closed := make([]string, 0, len(names))
+	if s == nil || s.repo == nil {
+		return names, nil
+	}
+	for _, name := range names {
+		trimmed := strings.TrimSpace(name)
+		if trimmed == "" {
+			continue
+		}
+		info, err := s.repo.GetSiteByName(trimmed)
+		if err != nil || len(info) == 0 {
+			kept = append(kept, trimmed)
+			continue
+		}
+		// 开关列缺失（老库）或为 NULL 时按「可发」处理，与站点列表接口的默认值保持一致。
+		if raw, exists := info["can_publish"]; exists && raw != nil && !processingshared.ToBool(raw) {
+			closed = append(closed, trimmed)
+			continue
+		}
+		kept = append(kept, trimmed)
+	}
+	return kept, closed
+}
+
 // drainPublishQueueOnce 按下载器逐桶领取并执行可运行的队列任务，返回本轮实际执行的任务数。
 // 参数/返回：cfg 为全局队列配置；返回本轮实际执行的任务数。
 // 失败场景：列出下载器或领取任务失败时记录日志；单个下载器失败只跳过该桶，不影响其它下载器。
@@ -1301,41 +1361,12 @@ func (s *MigrateService) executePublishQueueTask(cfg publishQueueConfig, taskRec
 
 	downloaderID := s.resolveQueueTaskDownloaderID(taskRecord, payload, ctx)
 	if strings.TrimSpace(downloaderID) != "" {
-		rootConfig := map[string]any{}
-		if s.cfg != nil {
-			rootConfig = s.cfg.Get()
-		}
-		stats, err := publishguard.CheckDownloaderGateStats(downloaderID, rootConfig)
-		if err != nil {
-			nextRunAt := time.Now().Add(time.Duration(clampInt(cfg.MonitorIntervalSec, 5, 3600)) * time.Second)
-			reason := "预检查统计失败: " + err.Error()
-			_ = s.queueRepo.UpdateTaskAfterRequeue(taskID, nextRunAt, reason, "")
-			if s.publishLogRepo != nil {
-				_ = s.publishLogRepo.UpdateStatusAndLogsByQueueTaskID(taskID, "queued", reason)
-			}
-			logx.Warnf(publishQueueLogModule, "队列任务等待预检查恢复 id=%d downloader_id=%s err=%v", taskID, downloaderID, err)
-			return
-		}
-		if !stats.CanContinue {
-			// 注意：网段并发上限（同网段最多 15 个在上传种子）已移除，stats.CanContinue 恒为 true；
-			// 保留该分支仅为兼容旧数据/旧配置，正常不会再进入。
-			nextRunAt := time.Now().Add(time.Duration(clampInt(cfg.MonitorIntervalSec, 5, 3600)) * time.Second)
-			reason := strings.TrimSpace(stats.Message)
-			if reason == "" {
-				reason = "已触发限制"
-			}
-			waitMessage := "发布前限制: " + reason
-			_ = s.queueRepo.UpdateTaskAfterRequeue(taskID, nextRunAt, waitMessage, "")
-			if s.publishLogRepo != nil {
-				_ = s.publishLogRepo.UpdateStatusAndLogsByQueueTaskID(taskID, "queued", waitMessage)
-			}
-			logx.Infof(publishQueueLogModule, "队列任务等待限制解除 id=%d downloader_id=%s next_run_at=%s", taskID, downloaderID, nextRunAt.Format(time.RFC3339))
-			return
-		}
-
-		recentOK := false
+		// 发布节奏触发条件：只读定时同步留下的共享快照，不再为每 30 秒一次的轮询登录下载器。
+		recentOK := true
 		if cfg.TriggerRecentCountBelow > 0 {
-			recentOK = stats.RecentCount < cfg.TriggerRecentCountBelow
+			recentCount, known := s.countRecentActiveSeeds(downloaderID)
+			// 快照缺失（同步未覆盖该下载器）时按「不限制」放行，绝不因统计不可得而卡住发布。
+			recentOK = !known || recentCount < cfg.TriggerRecentCountBelow
 		}
 
 		speedOK := false
@@ -1800,4 +1831,44 @@ func firstNonEmptyString(items ...string) string {
 		}
 	}
 	return ""
+}
+
+// countRecentActiveSeeds 统计指定下载器「最近 24 小时内的活跃做种数」，用于发布节奏触发条件。
+// 参数/返回：downloaderID 为下载器 ID；返回统计值与「数据是否可用」。
+// 失败场景：下载器配置缺失或快照缓存未命中时返回 known=false。
+// 副作用：无，只读内存中的共享快照，不发起任何下载器请求。
+// 说明：数据来自定时同步刚拉到的全量快照，因此统计粒度等于同步间隔（默认 30 分钟），
+// 而不是过去每 30 秒登录一次下载器重新统计。
+func (s *MigrateService) countRecentActiveSeeds(downloaderID string) (int, bool) {
+	rootConfig := map[string]any{}
+	if s.cfg != nil {
+		rootConfig = s.cfg.Get()
+	}
+	downloader, err := downloaderclient.FromConfig(rootConfig, downloaderID)
+	if err != nil {
+		return 0, false
+	}
+	snapshots, ok := downloaderclient.PeekTorrentSnapshots(downloader)
+	if !ok {
+		return 0, false
+	}
+
+	threshold := time.Now().Unix() - recentSeedWindowSeconds
+	count := 0
+	for _, snapshot := range snapshots {
+		if snapshot.NumComplete >= recentSeedMinLeechers {
+			continue
+		}
+		if snapshot.Ratio > recentSeedRatioIgnore {
+			continue
+		}
+		if snapshot.UpSpeed <= 0 {
+			continue
+		}
+		if snapshot.AddedOn <= 0 || snapshot.AddedOn < threshold {
+			continue
+		}
+		count++
+	}
+	return count, true
 }

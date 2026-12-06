@@ -823,21 +823,31 @@
               <span>当前进度</span>
             </div>
             <template v-if="activePath.items.length">
-              <div v-for="item in activePath.items" :key="item.key" class="requirement-row">
-                <span class="requirement-item">
-                  <el-icon>
-                    <component :is="metricIcons[item.icon] || Document" />
-                  </el-icon>
-                  {{ item.label }}
-                </span>
-                <span class="requirement-target">{{ item.targetText }}</span>
-                <span
-                  class="requirement-current"
-                  :class="{ 'is-met': item.met === true, 'is-unknown': item.met === null }"
+              <template v-for="(item, index) in activePath.items" :key="item.key">
+                <div
+                  v-if="index > 0 && item.group && item.group === activePath.items[index - 1]?.group"
+                  class="requirement-or"
                 >
-                  {{ item.currentText }}
-                </span>
-              </div>
+                  <span class="requirement-or-line" />
+                  <span class="requirement-or-text">或 · 满足其一即可</span>
+                  <span class="requirement-or-line" />
+                </div>
+                <div class="requirement-row" :class="{ 'is-alternative': Boolean(item.group) }">
+                  <span class="requirement-item">
+                    <el-icon>
+                      <component :is="metricIcons[item.icon] || Document" />
+                    </el-icon>
+                    {{ item.label }}
+                  </span>
+                  <span class="requirement-target">{{ item.targetText }}</span>
+                  <span
+                    class="requirement-current"
+                    :class="{ 'is-met': item.met === true, 'is-unknown': item.met === null }"
+                  >
+                    {{ item.currentText }}
+                  </span>
+                </div>
+              </template>
             </template>
             <div v-else class="requirement-empty">
               站点没有给出可结构化的升级条件，原文：{{ activeLevel.requirements || '—' }}
@@ -3609,6 +3619,31 @@ onBeforeUnmount(() => {
   padding: 8px 12px;
   border-bottom: 1px solid var(--el-border-color-lighter);
   font-size: 13px;
+}
+
+/* 二选一项（「下载量 或 发布种子数」）：整组淡底色 + 行间「或」分隔，一眼看出是一个条件 */
+.requirement-row.is-alternative {
+  background: var(--el-fill-color-lighter);
+}
+
+.requirement-or {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 3px 12px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  background: var(--el-fill-color-lighter);
+}
+
+.requirement-or-line {
+  flex: 1;
+  height: 1px;
+  background: var(--el-border-color);
+}
+
+.requirement-or-text {
+  white-space: nowrap;
 }
 
 .requirement-item {

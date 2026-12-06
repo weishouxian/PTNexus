@@ -84,6 +84,10 @@ func NewApp() (*App, error) {
 	trafficDailyService.Start()
 	torrentDataRepo := repository.NewTorrentDataRepository(store)
 	torrentDataService := service.NewTorrentDataService(torrentDataRepo, cfgManager)
+	// 流量采集并入种子同步节拍：每轮同步结束后顺手采一次，不再单独跑一条下载器轮询线程。
+	torrentDataService.SetTrafficCollector(trackerService)
+	// 每轮同步的时间与各下载器磁盘余量落库，供「一种多站」头部展示（重启后仍可见）。
+	torrentDataService.SetAppSettingsRepository(repository.NewAppSettingsRepository(store))
 	torrentDataService.SetIYUULogger(func(level string, message string) {
 		settingsService.AppendIYUULog(level, message)
 	})
@@ -391,6 +395,7 @@ func registerRoutes(
 
 		api.GET("/data", torrentDataHandler.Data)
 		api.POST("/refresh_data", torrentDataHandler.RefreshData)
+		api.GET("/downloader_sync_meta", torrentDataHandler.SyncMeta)
 		api.GET("/cached_sites", torrentDataHandler.CachedSites)
 		api.POST("/data/delete_cached_site", torrentDataHandler.DeleteCachedSite)
 		api.POST("/data/delete_site_link", torrentDataHandler.DeleteSiteLink)

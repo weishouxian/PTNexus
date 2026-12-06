@@ -207,7 +207,10 @@ var (
 	// 只认完整短语而不是裸「用户类别」：裸词会命中其它站点「捐赠用户类别」之类的附属表格。
 	reFAQPrivilegeHeading = regexp.MustCompile(`(?is)(?:what are the different user classes|different user classes|用户等级代表了什么|不同的用户等级|用户等级的含义|用户等级规则|账号等级规则|等級規則|账号等级|用戶等級|等级规则|有哪些不同的等级|有哪些等级|用户等级有哪些|用戶等級有哪些|有哪些不同的用户类别|有哪些不同的用戶類別|有哪些用户类别|有哪些用戶類別)`)
 	// FAQ 升级条件表标题（第二张表，逐级写「必须注册至少 N 周…」，是站点真实门槛）。
-	reFAQPromotionHeading = regexp.MustCompile(`(?is)(?:how do i get promoted|promotion and demotion|提升和降级|升级和降级|如何升级|等級的升降|升(?:级|級)(?:与|和)降(?:级|級))`)
+	// 繁简都要认：繁体站（皇后 opencd）写的是「提升和降級又是怎樣被執行的呢？」，
+	// 只列简体「提升和降级」会把整张门槛表漏掉，结果等级有名字、requirements 全空，
+	// 前端因此算不出「下一等级进度」。用 [和與与] / [级級] 这类字符类一次覆盖繁简。
+	reFAQPromotionHeading = regexp.MustCompile(`(?is)(?:how do i get promoted|promotion and demotion|(?:提升|升級|升级|升)[和與与](?:降級|降级)|如何(?:升级|升級)|等級的升降|等级(?:的)?升降|升降(?:級|级)(?:规则|規則))`)
 	// 等级表格的一行。
 	reTableRow = regexp.MustCompile(`(?is)<tr\b[^>]*>(.*?)</tr>`)
 	// 等级名：NexusPHP 标准 FAQ 给每级一个 `<b class="PowerUser_Name">跑龙套(Power User)</b>`。
@@ -1206,7 +1209,10 @@ func truncateText(value string, limit int) string {
 // 版本 17 起：青蛙补权限列与 Veteran 保号；我的PT mypt 改内置 10 级门槛（FAQ 只能回落标准表）；
 // 龙PT longpt 补「恐龙」别名；躺平 tangpt 默认保号为 User；可乐 colapt 改内置 7 级「罐子」体系。
 // 旧缓存里这些站的等级名/门槛/保号都是错的，必须重抓。
-const levelsSchemaVersion = 17
+// 版本 18 起「提升和降级」标题按繁简兼容匹配：繁体站（皇后 opencd）写的是「提升和降級又是怎樣
+// 被執行的呢？」，旧正则只列简体「提升和降级」，整张门槛表被漏掉 —— 表现为等级名和保号线都对、
+// requirements 全空，前端因此算不出「下一等级进度」。旧缓存必须重抓。
+const levelsSchemaVersion = 18
 
 // levelsCache 是落库的等级体系 JSON 结构。
 type levelsCache struct {

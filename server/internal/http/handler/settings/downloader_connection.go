@@ -134,7 +134,7 @@ func (h *Handler) AllDownloaders(c *gin.Context) {
 // DownloaderInfo 返回首页下载器状态与流量统计，语义对齐 Python 版本。
 // 参数/返回：无请求体，返回每个下载器的状态、版本和今日/累计流量信息。
 // 失败场景：DB 查询失败时流量字段回退为 0；连接探测失败时状态为“连接失败”并附错误信息。
-// 副作用：会对启用下载器发起网络探测（直连或代理）以获取连接状态和版本号。
+// 副作用：可能对启用下载器发起网络探测；探测结果按采集间隔缓存，页面刷新不会反复登录下载器。
 func (h *Handler) DownloaderInfo(c *gin.Context) {
 	totals, err := h.torrents.TrafficTotals()
 	if err != nil {
@@ -163,6 +163,9 @@ func (h *Handler) DownloaderInfo(c *gin.Context) {
 		configByID[id] = cfg
 	}
 
+	// 探测节奏与报表展示页的采集间隔一致：同一份结果在一个采集周期内复用。
+	probeTTL := time.Duration(h.settings.TrafficCollectIntervalMinutes()) * time.Minute
+
 	for _, item := range result {
 		details := ensureDetailsMap(item["details"])
 		item["details"] = details
@@ -183,11 +186,17 @@ func (h *Handler) DownloaderInfo(c *gin.Context) {
 			continue
 		}
 
-		version, detectErr := resolveDownloaderVersion(cfg)
-		if detectErr != nil {
+		version, probeErr := h.probe.resolve(downloaderProbeKey(cfg), probeTTL, func() (string, error) {
+			version, err := resolveDownloaderVersion(cfg)
+			if err != nil {
+				logx.Warnf(downloaderInfoModule, "连接探测失败 id=%s name=%s err=%v", downloaderID, downloaderName, err)
+				return "", err
+			}
+			return version, nil
+		})
+		if probeErr != "" {
 			item["status"] = "连接失败"
-			details["错误信息"] = detectErr.Error()
-			logx.Warnf(downloaderInfoModule, "连接探测失败 id=%s name=%s err=%v", downloaderID, downloaderName, detectErr)
+			details["错误信息"] = probeErr
 			continue
 		}
 

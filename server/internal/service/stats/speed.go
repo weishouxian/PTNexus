@@ -8,28 +8,76 @@ import (
 	"github.com/pt-nexus/server/internal/repository"
 )
 
-// GetCollectStatus 返回流量采集开关、拉取频率与最近一次采样时间。
-// 参数/返回：无参数；返回 enabled / interval_minutes / last_sample_at。
+// GetCollectStatus 返回自动同步开关、拉取频率与最近一次采样时间。
+// 参数/返回：无参数；返回 enabled / interval_minutes / last_sample_at，以及每台下载器的采集状态 downloaders。
 // 失败场景：采样时间查询失败时 last_sample_at 返回空字符串，不影响开关信息。
 // 副作用：无副作用，仅读取配置与数据库。
+// 说明：开关与频率现在按下载器独立配置，顶层字段是「至少一台开启 / 最小间隔」的汇总值，
+// 仅为兼容旧前端保留；页面应使用 downloaders 明细。
 func (s *Service) GetCollectStatus() map[string]any {
 	cfg := s.cfg.Get()
-	minutes := toInt(cfg["traffic_collect_interval_minutes"], 30)
-	if minutes < 1 {
-		minutes = 1
-	}
-	if minutes > 1440 {
-		minutes = 1440
-	}
+	// 采集开关与频率按下载器独立配置，缺省为「开启 + 30 分钟」，不再继承全局 traffic_collect_*。
+	globalMinutes := clampCollectMinutes(30)
+
 	lastSampleAt, err := s.repo.QueryLatestSampleTime()
 	if err != nil {
 		lastSampleAt = ""
 	}
-	return map[string]any{
-		"enabled":          toBool(cfg["traffic_collect_enabled"], true),
-		"interval_minutes": minutes,
-		"last_sample_at":   lastSampleAt,
+	lastByDownloader, err := s.repo.QueryLatestSampleTimeByDownloader()
+	if err != nil {
+		lastByDownloader = map[string]string{}
 	}
+
+	rawDownloaders := toSlice(cfg["downloaders"])
+	details := make([]map[string]any, 0, len(rawDownloaders))
+	anyEnabled := false
+	minMinutes := 0
+	for _, raw := range rawDownloaders {
+		item, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strings.TrimSpace(toString(item["id"], ""))
+		if id == "" || !toBool(item["enabled"], true) {
+			continue
+		}
+		enabled := toBool(item["traffic_collect_enabled"], true)
+		minutes := clampCollectMinutes(toInt(item["traffic_collect_interval_minutes"], globalMinutes))
+		if enabled {
+			anyEnabled = true
+			if minMinutes == 0 || minutes < minMinutes {
+				minMinutes = minutes
+			}
+		}
+		details = append(details, map[string]any{
+			"id":               id,
+			"name":             toString(item["name"], id),
+			"enabled":          enabled,
+			"interval_minutes": minutes,
+			"last_sample_at":   lastByDownloader[id],
+		})
+	}
+	if minMinutes == 0 {
+		minMinutes = globalMinutes
+	}
+
+	return map[string]any{
+		"enabled":          anyEnabled,
+		"interval_minutes": minMinutes,
+		"last_sample_at":   lastSampleAt,
+		"downloaders":      details,
+	}
+}
+
+// clampCollectMinutes 把采集间隔钳制到允许区间（5~1440 分钟）。
+func clampCollectMinutes(minutes int) int {
+	if minutes < 5 {
+		return 5
+	}
+	if minutes > 1440 {
+		return 1440
+	}
+	return minutes
 }
 
 func (s *Service) GetSpeedData() (map[string]any, error) {

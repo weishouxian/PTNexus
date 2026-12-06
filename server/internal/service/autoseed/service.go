@@ -27,8 +27,8 @@ import (
 )
 
 const (
-	moduleAutoSeed         = "自动发种"
-	minDownloaderFreeBytes = int64(10 * 1024 * 1024 * 1024)
+	moduleAutoSeed = "自动发种"
+	bytesPerGB     = int64(1024 * 1024 * 1024)
 )
 
 // rewriteTorrentCommentIfNeeded 在本地 .torrent 文件存在时，把详情页地址写入其 comment 字段，
@@ -290,16 +290,30 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 		return
 	}
 
-	freeBytes, freeErr := downloader.FetchFreeSpaceBytes()
-	if freeErr == nil && freeBytes > 0 && freeBytes < minDownloaderFreeBytes {
-		reason := "下载器空间已满，可用空间不足 10GB"
-		enabled := rule.Enabled
-		if rule.AutoPause {
-			enabled = false
+	// 最低剩余空间按下载器独立配置（min_free_space_gb，0 表示不限制）。
+	// 空间不足时本轮直接跳过：不拉 RSS、不抓详情、不往下载器加种，避免把盘写满。
+	spaceThreshold := downloader.MinFreeSpaceBytes()
+	freeBytes := int64(-1) // -1 表示未知，未知时不做累减判断
+	if spaceThreshold > 0 {
+		probed, freeErr := downloader.FetchFreeSpaceBytes()
+		switch {
+		case freeErr != nil:
+			logx.Warnf(moduleAutoSeed, "查询下载器剩余空间失败，本轮跳过空间校验 rule_id=%d downloader_id=%s err=%v", rule.ID, downloader.ID, freeErr)
+		case probed <= 0:
+			logx.Warnf(moduleAutoSeed, "下载器未返回有效剩余空间，本轮跳过空间校验 rule_id=%d downloader_id=%s", rule.ID, downloader.ID)
+		default:
+			freeBytes = probed
 		}
-		_ = s.repo.MarkRulePulled(rule.ID, next, reason, enabled)
-		logx.Warnf(moduleAutoSeed, "规则暂停 rule_id=%d reason=%s free_bytes=%d", rule.ID, reason, freeBytes)
-		return
+		if freeBytes >= 0 && freeBytes < spaceThreshold {
+			reason := fmt.Sprintf("下载器剩余空间不足（%.1fGB < 最低 %dGB），本轮未拉取", float64(freeBytes)/float64(bytesPerGB), downloader.MinFreeSpaceGB)
+			enabled := rule.Enabled
+			if rule.AutoPause {
+				enabled = false
+			}
+			_ = s.repo.MarkRulePulled(rule.ID, next, reason, enabled)
+			logx.Warnf(moduleAutoSeed, "规则跳过 rule_id=%d reason=%s free_bytes=%d threshold_bytes=%d", rule.ID, reason, freeBytes, spaceThreshold)
+			return
+		}
 	}
 
 	entries, err := fetchRSS(rule.RSSURL)
@@ -309,6 +323,8 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 		return
 	}
 
+	// spaceStopReason 非空表示本轮因空间跌破下限提前收工，需要写回规则状态供界面展示。
+	spaceStopReason := ""
 	for _, entry := range entries {
 		item := s.buildItemFromEntry(rule, entry)
 		reason := rejectReason(rule, item)
@@ -371,9 +387,20 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 		}
 		hash := firstNonEmpty(toString(fetchResult["hash"], ""), s.findDownloaderHash(downloader, created.Name))
 		_ = s.repo.MarkItemPushed(created.ID, firstNonEmpty(created.DownloaderID, item.DownloaderID), hash, "")
+
+		// 一轮可能连续添加多条，按 RSS 给出的体积估算扣减，避免一口气吃到阈值以下。
+		// 体积未知（0）时无法估算，只能依赖下一轮开始时重新探测。
+		if freeBytes >= 0 && spaceThreshold > 0 && created.SizeBytes > 0 {
+			freeBytes -= created.SizeBytes
+			if freeBytes < spaceThreshold {
+				spaceStopReason = fmt.Sprintf("下载器剩余空间将低于最低 %dGB，本轮已停止继续添加", downloader.MinFreeSpaceGB)
+				logx.Warnf(moduleAutoSeed, "剩余空间低于下限，停止本轮添加 rule_id=%d downloader_id=%s est_free_bytes=%d threshold_bytes=%d", rule.ID, downloader.ID, freeBytes, spaceThreshold)
+				break
+			}
+		}
 	}
 
-	_ = s.repo.MarkRulePulled(rule.ID, next, "", rule.Enabled)
+	_ = s.repo.MarkRulePulled(rule.ID, next, spaceStopReason, rule.Enabled)
 }
 
 // SyncProgressAndAutoPublish 同步下载器进度，并对已完成记录执行自动整理和发布。
@@ -870,6 +897,10 @@ func (s *Service) AddManualURL(torrentURL, downloaderID, sourceSite string) erro
 		_ = s.repo.MarkItemRejected(item.ID, "未获取到下载器: "+err.Error())
 		return nil
 	}
+	if reason := checkDownloaderFreeSpace(d); reason != "" {
+		_ = s.repo.MarkItemRejected(item.ID, reason)
+		return errors.New(reason)
+	}
 	addErr := error(nil)
 	manualOptions := newAutoSeedAddTorrentOptions(false, []string{"PT Nexus", "自动发种"}, 0)
 	torrentPath := toString(fetchResult["torrent_path"], "")
@@ -1011,6 +1042,26 @@ func (s *Service) resolveAutoSeedPushSettings(item *repository.AutoSeedItem) (st
 	return downloaderID, newAutoSeedAddTorrentOptions(paused, tags, uploadLimit), nil
 }
 
+// checkDownloaderFreeSpace 校验下载器剩余空间是否满足该下载器配置的最低要求。
+// 参数/返回：d 为目标下载器；返回空字符串表示可以继续添加，否则返回可直接展示的原因。
+// 失败场景：空间查询失败或下载器未返回有效数值时返回空字符串（探测失败不阻断发种）。
+// 副作用：会向下载器发起一次只读的空间查询。
+func checkDownloaderFreeSpace(d downloaderclient.Downloader) string {
+	threshold := d.MinFreeSpaceBytes()
+	if threshold <= 0 {
+		return ""
+	}
+	freeBytes, err := d.FetchFreeSpaceBytes()
+	if err != nil || freeBytes <= 0 {
+		logx.Warnf(moduleAutoSeed, "查询下载器剩余空间失败，跳过空间校验 downloader_id=%s name=%s err=%v", d.ID, d.Name, err)
+		return ""
+	}
+	if freeBytes < threshold {
+		return fmt.Sprintf("下载器剩余空间不足（%.1fGB < 最低 %dGB），已跳过添加", float64(freeBytes)/float64(bytesPerGB), d.MinFreeSpaceGB)
+	}
+	return ""
+}
+
 // pushFetchedItemToDownloader 将已经抓取到详情页信息的自动发种记录推送到下载器。
 // 参数/返回：item 为待推送记录，fetchResult 为详情抓取结果，downloader 为目标下载器。
 // 失败场景：种子路径/URL 无法添加、下载器调用失败、写回推送状态失败。
@@ -1018,6 +1069,10 @@ func (s *Service) resolveAutoSeedPushSettings(item *repository.AutoSeedItem) (st
 func (s *Service) pushFetchedItemToDownloader(item *repository.AutoSeedItem, fetchResult map[string]any, downloader downloaderclient.Downloader, options downloaderclient.AddTorrentOptions) error {
 	if s == nil || s.repo == nil || item == nil {
 		return errors.New("自动发种仓储未初始化")
+	}
+	// 手动推送同样遵守该下载器的最低剩余空间设置，避免绕开自动拉取的限流把盘写满。
+	if reason := checkDownloaderFreeSpace(downloader); reason != "" {
+		return errors.New(reason)
 	}
 	torrentPath := strings.TrimSpace(toString(fetchResult["torrent_path"], ""))
 	var addErr error

@@ -87,6 +87,10 @@ func (m *Manager) UseStore(store SettingsStore) error {
 		// 旧版本用 realtime_speed_enabled（每秒采集）控制流量采集，现已由
 		// traffic_collect_enabled + traffic_collect_interval_minutes 取代，加载时清掉残留 key。
 		delete(merged, "realtime_speed_enabled")
+		// 定时刷新种子的间隔已并入「报表展示 → 流量统计」的采集设置，
+		// 这两个 key 不再生效，加载时一并清掉，避免老配置里留着「设了却没用」的项。
+		delete(merged, "torrent_refresh_enabled")
+		delete(merged, "torrent_refresh_interval_minutes")
 		m.config = merged
 	} else {
 		m.config = deepCopyMap(m.config)
@@ -190,11 +194,10 @@ func (m *Manager) ensureAuthBootstrapLocked() {
 func defaultConfig() map[string]any {
 	return map[string]any{
 		"downloaders": []any{},
-		// 流量统计采集：关闭则完全不请求下载器；开启后按 interval 分钟拉取一次（最小 1 分钟）。
+		// 流量统计采集：关闭则完全不请求下载器；开启后按 interval 分钟拉取一次（最小 5 分钟）。
+		// 同一节拍同时驱动「种子数据同步」，两者共用这一次下载器全量拉取。
 		"traffic_collect_enabled":          true,
 		"traffic_collect_interval_minutes": 30,
-		"torrent_refresh_enabled":          true,
-		"torrent_refresh_interval_minutes": 30,
 		"downloader_queue": map[string]any{
 			"enabled":                         true,
 			"max_queue_size":                  1000,

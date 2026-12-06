@@ -65,6 +65,8 @@ type ServerStats struct {
 	TotalDownload int64  `json:"total_download"`
 	TotalUpload   int64  `json:"total_upload"`
 	Version       string `json:"version,omitempty"`
+	// FreeSpace 是 qBittorrent 默认下载目录所在磁盘的剩余字节数，供主程序展示与磁盘保护判断。
+	FreeSpace int64 `json:"free_space,omitempty"`
 }
 
 type FlexibleTracker struct {
@@ -81,6 +83,11 @@ type qbHTTPClient struct {
 	Client     *http.Client
 	BaseURL    string
 	IsLoggedIn bool
+	// sessionKey 为会话池中的键（规范化 BaseURL + 用户名），会话失效时据此清理缓存。
+	sessionKey string
+	// username/password 仅保存在内存中，用于会话过期后自动重登；不会写日志或返回给调用方。
+	username string
+	password string
 }
 
 type ScreenshotRequest struct {

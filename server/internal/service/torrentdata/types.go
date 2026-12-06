@@ -25,11 +25,19 @@ type TorrentsDataParams struct {
 	SourceAvailabilityFilters []string
 	ExistSiteNames            []string
 	NotExistSiteNames         []string
-	NameSearch                string
-	SortProp                  string
-	SortOrder                 string
-	ExcludeExisting           bool
-	OnlyCompleted             bool
+	// MinSiteCount/MaxSiteCount 按聚合行的「做种数」（已做种站点数）筛选，负数表示该端不限。
+	MinSiteCount int
+	MaxSiteCount int
+	// LastPublishFrom/LastPublishTo 按「最后发种时间」筛选（闭区间，空串表示该端不限）。
+	// LastPublishNever 为 true 时只看从未发种的种子，并忽略上面的时间区间。
+	LastPublishFrom  string
+	LastPublishTo    string
+	LastPublishNever bool
+	NameSearch       string
+	SortProp         string
+	SortOrder        string
+	ExcludeExisting  bool
+	OnlyCompleted    bool
 }
 
 type siteSummary struct {
@@ -67,6 +75,10 @@ type TorrentDataService struct {
 	publishLogRepo *repository.PublishLogRepository
 	// queueRepo 用于「一种多站」删除种子后取消该种子在发布队列中的待发布任务，可缺省（为 nil 时跳过取消）。
 	queueRepo *repository.PublishQueueRepository
+	// trafficCollector 用于定时刷新每台下载器同步结束后顺带采集该台流量，可缺省（为 nil 时跳过采集）。
+	trafficCollector TrafficCollector
+	// appSettingsRepo 用于持久化「最近一次获取下载器数据」的时间与各下载器剩余空间，可缺省。
+	appSettingsRepo *repository.AppSettingsRepository
 
 	refreshMu      sync.Mutex
 	refreshRunning bool
@@ -127,6 +139,28 @@ func (s *TorrentDataService) SetPublishQueueRepository(repo *repository.PublishQ
 		return
 	}
 	s.queueRepo = repo
+}
+
+// SetTrafficCollector 注入流量采集器，使定时刷新每台下载器同步结束后顺带采集该台流量。
+// 参数/返回：collector 需实现 CollectOnceFor(downloaderID string) int；传 nil 表示关闭该联动。
+// 失败场景：无。
+// 副作用：无，仅保存引用。
+func (s *TorrentDataService) SetTrafficCollector(collector TrafficCollector) {
+	if s == nil {
+		return
+	}
+	s.trafficCollector = collector
+}
+
+// SetAppSettingsRepository 注入 app_settings 仓储，用于持久化下载器同步快照（同步时间 + 磁盘余量）。
+// 参数/返回：repo 为 app_settings 仓储实例；无返回值。
+// 失败场景：无。
+// 副作用：后续每轮同步结束都会覆盖 downloader_sync_meta。
+func (s *TorrentDataService) SetAppSettingsRepository(repo *repository.AppSettingsRepository) {
+	if s == nil {
+		return
+	}
+	s.appSettingsRepo = repo
 }
 
 // SetIYUULogger 设置 IYUU 查询过程的日志回调，便于在设置页展示进度信息。

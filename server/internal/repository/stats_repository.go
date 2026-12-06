@@ -966,8 +966,56 @@ func (r *StatsRepository) QueryLatestSampleTime() (string, error) {
 	return strings.TrimSpace(*rows[0].Latest), nil
 }
 
-func (r *StatsRepository) QuerySiteStats() ([]SiteStatRow, error) {
-	query := `
+// QueryLatestSampleTimeByDownloader 返回每台下载器最近一条流量采样的时间。
+// 参数/返回：返回 downloader_id → 时间文本（YYYY-MM-DD HH:MM:SS）的映射；表为空或不存在时返回空映射。
+// 失败场景：查询语法或连接异常时返回错误。
+// 副作用：无副作用，仅读取 traffic_stats 与 traffic_stats_hourly。
+// 说明：按下载器独立频率采集后，各台的「最后采样时间」不再一致，报表页需要分开展示。
+func (r *StatsRepository) QueryLatestSampleTimeByDownloader() (map[string]string, error) {
+	result := map[string]string{}
+	expr := "strftime('%Y-%m-%d %H:%M:%S', MAX(stat_datetime))"
+	switch r.store.DBType {
+	case "mysql":
+		expr = "DATE_FORMAT(MAX(stat_datetime), '%Y-%m-%d %H:%i:%s')"
+	case "postgresql":
+		expr = "to_char(MAX(stat_datetime), 'YYYY-MM-DD HH24:MI:SS')"
+	}
+	var rows []struct {
+		DownloaderID *string `gorm:"column:downloader_id"`
+		Latest       *string `gorm:"column:latest"`
+	}
+	combined := "SELECT downloader_id, " + expr + " AS latest FROM (" +
+		"SELECT downloader_id, stat_datetime FROM traffic_stats UNION ALL " +
+		"SELECT downloader_id, stat_datetime FROM traffic_stats_hourly" +
+		") combined GROUP BY downloader_id"
+	if err := r.store.DB.Raw(combined).Scan(&rows).Error; err != nil {
+		if !isMissingTableError(err) {
+			return result, err
+		}
+		// 小时表尚未建立时退回原始表。
+		rows = rows[:0]
+		fallback := "SELECT downloader_id, " + expr + " AS latest FROM traffic_stats GROUP BY downloader_id"
+		if retryErr := r.store.DB.Raw(fallback).Scan(&rows).Error; retryErr != nil {
+			if isMissingTableError(retryErr) {
+				return result, nil
+			}
+			return result, retryErr
+		}
+	}
+	for _, row := range rows {
+		if row.DownloaderID == nil || row.Latest == nil {
+			continue
+		}
+		id := strings.TrimSpace(*row.DownloaderID)
+		if id == "" {
+			continue
+		}
+		result[id] = strings.TrimSpace(*row.Latest)
+	}
+	return result, nil
+}
+
+func (r *StatsRepository) QuerySiteStats() ([]SiteStatRow, error) {	query := `
 		SELECT sites AS site_name,
 		       SUM(size) AS total_size,
 		       COUNT(name) AS torrent_count

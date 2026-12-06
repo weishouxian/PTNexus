@@ -7,34 +7,6 @@
       <el-icon><Select /></el-icon>
       保存所有设置
     </el-button>
-    <div class="realtime-switch-container">
-      <el-tooltip
-        content="开启后按设定间隔自动调用“刷新种子信息”，从下载器同步最新种子状态；关闭后需手动刷新。"
-        placement="bottom"
-        :hide-after="0"
-      >
-        <el-form-item label="定时刷新种子" class="switch-form-item">
-          <el-switch
-            v-model="settings.torrent_refresh_enabled"
-            size="large"
-            inline-prompt
-            active-text="是"
-            inactive-text="否"
-          />
-        </el-form-item>
-      </el-tooltip>
-      <el-form-item label="间隔(分钟)" class="switch-form-item">
-        <el-input-number
-          v-model="settings.torrent_refresh_interval_minutes"
-          :min="5"
-          :max="1440"
-          :step="5"
-          :disabled="!settings.torrent_refresh_enabled"
-          size="large"
-          controls-position="right"
-        />
-      </el-form-item>
-    </div>
   </div>
   <div class="settings-view" v-loading="isLoading">
     <div class="downloader-grid">
@@ -205,6 +177,53 @@
               <span class="fetch-copies-hint">开启后每次删除会多读取一次本下载器种子列表，种子较多时删除耗时更长</span>
             </div>
           </el-form-item>
+          <el-form-item label="定时采集">
+            <div class="min-free-space-row">
+              <el-tooltip
+                content="关闭后这台下载器不再定时拉取种子与流量（手动点「刷新」仍可用）；开启后按下面的频率同步，种子数据与流量统计共用同一次拉取。"
+                placement="top"
+                :hide-after="0"
+              >
+                <el-switch
+                  v-model="downloader.traffic_collect_enabled"
+                  inline-prompt
+                  active-text="开"
+                  inactive-text="关"
+                />
+              </el-tooltip>
+              <el-input-number
+                v-model="downloader.traffic_collect_interval_minutes"
+                :min="5"
+                :max="1440"
+                :step="5"
+                :disabled="!downloader.traffic_collect_enabled"
+                controls-position="right"
+                class="min-free-space-input"
+              />
+              <span class="min-free-space-unit">分钟</span>
+              <span class="min-free-space-hint">每台下载器可单独设置，最小 5 分钟</span>
+            </div>
+          </el-form-item>
+          <el-form-item label="最低剩余空间">
+            <div class="min-free-space-row">
+              <el-tooltip
+                content="自动发种在拉取种子前会先查这台下载器的剩余空间，低于该值则本轮不拉取、不添加种子；手动推送同样会被拦下。填 0 表示不限制。"
+                placement="top"
+                :hide-after="0"
+              >
+                <el-input-number
+                  v-model="downloader.min_free_space_gb"
+                  :min="0"
+                  :max="102400"
+                  :step="10"
+                  controls-position="right"
+                  class="min-free-space-input"
+                />
+              </el-tooltip>
+              <span class="min-free-space-unit">GB</span>
+              <span class="min-free-space-hint">0 = 不限制，默认 10GB</span>
+            </div>
+          </el-form-item>
           <el-form-item label="主机地址">
             <el-input
               v-model="downloader.host"
@@ -370,6 +389,9 @@ type DownloaderConfig = {
   common_paths: string[]
   enable_ratio_limiter: boolean
   fetch_copies_before_delete: boolean
+  min_free_space_gb: number
+  traffic_collect_enabled: boolean
+  traffic_collect_interval_minutes: number
   publish_interval_minutes: number
   publish_concurrency: number
   [key: string]: unknown
@@ -377,8 +399,6 @@ type DownloaderConfig = {
 
 type SettingsState = {
   downloaders: DownloaderConfig[]
-  torrent_refresh_enabled: boolean
-  torrent_refresh_interval_minutes: number
   [key: string]: unknown
 }
 
@@ -399,10 +419,19 @@ const parseCommonPaths = (raw: unknown): string[] => {
   return result
 }
 
+const DEFAULT_MIN_FREE_SPACE_GB = 10
+const DEFAULT_COLLECT_INTERVAL_MINUTES = 30
+
+// 解析下载器最低剩余空间（GB）：显式 0 表示不限制，缺省或非法值回落到默认 10GB。
+const parseMinFreeSpaceGB = (raw: unknown): number => {
+  if (raw === null || raw === undefined || raw === '') return DEFAULT_MIN_FREE_SPACE_GB
+  const value = Number(raw)
+  if (!Number.isFinite(value)) return DEFAULT_MIN_FREE_SPACE_GB
+  return Math.max(0, Math.round(value))
+}
+
 const settings = ref<SettingsState>({
   downloaders: [],
-  torrent_refresh_enabled: true,
-  torrent_refresh_interval_minutes: 30,
 })
 const isLoading = ref(true)
 const isSaving = ref(false)
@@ -535,6 +564,18 @@ const fetchSettings = async () => {
           typeof record.fetch_copies_before_delete === 'boolean'
             ? record.fetch_copies_before_delete
             : false,
+        // 最低剩余空间：显式 0 表示不限制，缺省或非法值回落到默认 10GB。
+        min_free_space_gb: parseMinFreeSpaceGB(record.min_free_space_gb),
+        // 定时采集：每台独立配置，未配置时默认开启 + 30 分钟（与后端 FromConfig 口径一致）。
+        traffic_collect_enabled:
+          typeof record.traffic_collect_enabled === 'boolean'
+            ? record.traffic_collect_enabled
+            : true,
+        traffic_collect_interval_minutes: clampInt(
+          Number(record.traffic_collect_interval_minutes) || DEFAULT_COLLECT_INTERVAL_MINUTES,
+          5,
+          1440,
+        ),
         publish_interval_minutes:
           typeof record.publish_interval_minutes === 'number'
             ? record.publish_interval_minutes
@@ -549,13 +590,6 @@ const fetchSettings = async () => {
     settings.value = {
       ...raw,
       downloaders,
-      torrent_refresh_enabled:
-        typeof raw.torrent_refresh_enabled === 'boolean' ? raw.torrent_refresh_enabled : true,
-      torrent_refresh_interval_minutes:
-        typeof raw.torrent_refresh_interval_minutes === 'number' &&
-        raw.torrent_refresh_interval_minutes > 0
-          ? raw.torrent_refresh_interval_minutes
-          : 30,
     }
   } catch (error) {
     ElMessage.error('加载设置失败！')
@@ -599,6 +633,9 @@ const addDownloader = () => {
     common_paths: [], // 常用保存路径
     enable_ratio_limiter: false, // 默认关闭出种限速
     fetch_copies_before_delete: false, // 默认直接删除，不读取下载器副本
+    min_free_space_gb: DEFAULT_MIN_FREE_SPACE_GB, // 自动发种拉取前的最低剩余空间
+    traffic_collect_enabled: true, // 定时同步种子 + 流量
+    traffic_collect_interval_minutes: DEFAULT_COLLECT_INTERVAL_MINUTES,
     publish_interval_minutes: 0,
     publish_concurrency: 1,
   })
@@ -923,6 +960,29 @@ const savePathMappings = async () => {
 }
 
 .fetch-copies-hint {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* 「最低剩余空间」：数字输入 + 单位 + 说明 */
+.min-free-space-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.min-free-space-input {
+  width: 140px;
+}
+
+.min-free-space-unit {
+  color: #606266;
+  font-size: 13px;
+}
+
+.min-free-space-hint {
   color: #909399;
   font-size: 12px;
   line-height: 1.4;

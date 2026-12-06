@@ -20,6 +20,9 @@ func main() {
 	}
 
 	http.HandleFunc("/api/torrents/all", allTorrentsHandler)
+	http.HandleFunc("/api/torrents/add", addTorrentHandler)
+	http.HandleFunc("/api/torrents/add-tags", addTagsHandler)
+	http.HandleFunc("/api/torrents/set-location", setLocationHandler)
 	http.HandleFunc("/api/torrents/delete", deleteTorrentsHandler)
 	http.HandleFunc("/api/stats/server", statsHandler)
 	http.HandleFunc("/api/torrents/upload-limit/batch", uploadLimitBatchHandler)

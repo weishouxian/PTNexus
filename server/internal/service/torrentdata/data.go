@@ -68,9 +68,25 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 		basicsMap = map[string]repository.SeedParameterBasics{}
 	}
 
+	// 下载器在元数据未就绪时会把大小报成 0（qBittorrent metaDL 的 size=0、Transmission 无 totalSize），
+	// 这类记录若按「名称+大小」单独成键，会和同名正常记录在列表里拆成两行（同一内容两条数据）。
+	// 因此先记下每个名称已知的有效大小，大小为 0 的记录一律归并到同名有效大小的分组。
+	sizeByName := map[string]int64{}
+	for _, row := range torrentRows {
+		if row.Size > 0 && sizeByName[row.Name] < row.Size {
+			sizeByName[row.Name] = row.Size
+		}
+	}
+
 	aggregated := map[string]*torrentSummary{}
 	for _, row := range torrentRows {
-		key := fmt.Sprintf("%s\x00%d", row.Name, row.Size)
+		size := row.Size
+		if size <= 0 {
+			if known, ok := sizeByName[row.Name]; ok {
+				size = known
+			}
+		}
+		key := fmt.Sprintf("%s\x00%d", row.Name, size)
 		item, exists := aggregated[key]
 		if !exists {
 			item = &torrentSummary{
@@ -78,7 +94,7 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 				Hashes:        []string{},
 				Name:          row.Name,
 				SavePath:      row.SavePath,
-				Size:          row.Size,
+				Size:          size,
 				Progress:      row.Progress,
 				StateSet:      map[string]struct{}{},
 				Sites:         map[string]*siteSummary{},

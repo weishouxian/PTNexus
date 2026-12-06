@@ -134,15 +134,24 @@
               <el-button size="small" :disabled="isRetained(row.status)" @click="openOrganizeDialog(row)"
                 >整理</el-button
               >
-              <el-button
-                size="small"
-                type="primary"
-                :icon="Upload"
-                :disabled="isWorkflowStarted(row.status)"
-                @click="pushItems([row])"
+              <!-- 已推送/已整理/已发布的记录按钮置灰：外面套一层 tooltip，点不动时也能看到原因 -->
+              <el-tooltip
+                :disabled="!isWorkflowStarted(row.status)"
+                :content="`当前状态：${statusText(row)}，无需重复推送`"
+                placement="top"
               >
-                {{ isRetained(row.status) ? '重新推送' : '推送' }}
-              </el-button>
+                <span class="push-action-wrap">
+                  <el-button
+                    size="small"
+                    type="primary"
+                    :icon="Upload"
+                    :disabled="isWorkflowStarted(row.status)"
+                    @click="pushItems([row])"
+                  >
+                    {{ isRetained(row.status) ? '重新推送' : '推送' }}
+                  </el-button>
+                </span>
+              </el-tooltip>
               <el-button
                 size="small"
                 type="success"
@@ -1192,13 +1201,18 @@ const openOrganizeDialog = (row: Item) => {
 
 const saveOrganize = async () => {
   if (!organizeForm.value.id) return
-  await axios.put(`/api/auto-seed/items/${organizeForm.value.id}/organize`, {
-    ...organizeForm.value,
-    tags: splitText(organizeTagsText.value),
-  })
-  ElMessage.success('已整理')
-  organizeDialogVisible.value = false
-  await fetchItems()
+  try {
+    await axios.put(`/api/auto-seed/items/${organizeForm.value.id}/organize`, {
+      ...organizeForm.value,
+      tags: splitText(organizeTagsText.value),
+    })
+    ElMessage.success('已整理')
+    organizeDialogVisible.value = false
+  } catch (error) {
+    ElMessage.error(`保存整理失败：${apiErrorMessage(error, '请求未完成，请稍后重试')}`)
+  } finally {
+    await Promise.allSettled([fetchItems()])
+  }
 }
 
 const handleCrossSeedSeedInfoUpdated = async () => {
@@ -1226,6 +1240,23 @@ const openPublishDialog = (rows: Item[]) => {
   publishDialogVisible.value = true
 }
 
+// ElMessageBox 的「取消 / 关闭」是以 reject 字符串的形式抛出的，不能当成接口失败弹错误。
+const isDialogCancel = (error: unknown) => error === 'cancel' || error === 'close'
+
+// 从接口错误里取可读原因：推送/发布失败时后端返回 HTTP 4xx，
+// 正文形如 {success:false, message, data:{results:[{message}]}}，逐条原因比外层 message 更有用。
+const apiErrorMessage = (error: unknown, fallback: string): string => {
+  if (axios.isAxiosError(error)) {
+    const payload = error.response?.data as
+      | { message?: string; error?: string; data?: { results?: Array<{ message?: string }> } }
+      | undefined
+    const firstResult = payload?.data?.results?.find((item) => item?.message)?.message
+    return firstResult || payload?.message || payload?.error || error.message || fallback
+  }
+  if (error instanceof Error && error.message) return error.message
+  return fallback
+}
+
 const pushItems = async (rows: Item[]) => {
   const candidates = rows.filter((row) => !isWorkflowStarted(row.status))
   if (!candidates.length) {
@@ -1236,38 +1267,74 @@ const pushItems = async (rows: Item[]) => {
   const hint = retainedCount
     ? `其中 ${retainedCount} 条是已清理的记录，会重新抓取种子并再次下载。`
     : ''
-  await ElMessageBox.confirm(
-    `确定将 ${candidates.length} 条记录推送到下载器并进入后续流程吗？${hint}`,
-    '推送种子',
-  )
-  await axios.post('/api/auto-seed/items/push', {
-    ids: candidates.map((row) => row.id),
-  })
-  ElMessage.success(`已推送 ${candidates.length} 条`)
-  await fetchItems()
-  await fetchProgress()
+  try {
+    await ElMessageBox.confirm(
+      `确定将 ${candidates.length} 条记录推送到下载器并进入后续流程吗？${hint}`,
+      '推送种子',
+    )
+  } catch (error) {
+    // 取消确认：静默返回，不弹任何提示。
+    if (isDialogCancel(error)) return
+    throw error
+  }
+
+  try {
+    const response = await axios.post('/api/auto-seed/items/push', {
+      ids: candidates.map((row) => row.id),
+    })
+    const results = (response.data?.results || []) as Array<{ success?: boolean; message?: string }>
+    const pushedCount =
+      Number(response.data?.pushed_count ?? 0) || results.filter((item) => item?.success).length
+    const failed = results.filter((item) => item && item.success === false)
+    if (failed.length > 0) {
+      // 部分成功：说清成功/失败条数并给出第一条原因，其余可在「未推送原因」列查看。
+      ElMessage.warning(
+        `已推送 ${pushedCount} 条，${failed.length} 条失败：${failed[0].message || '原因未知'}`,
+      )
+    } else {
+      ElMessage.success(`已推送 ${pushedCount} 条`)
+    }
+  } catch (error) {
+    ElMessage.error(`推送失败：${apiErrorMessage(error, '请求未完成，请查看自动发种日志')}`)
+  } finally {
+    // 无论成功失败都刷新：失败原因会写进「未推送原因」列，刷新后立刻能看到。
+    await Promise.allSettled([fetchItems(), fetchProgress()])
+  }
 }
 
 const publishSelected = async () => {
-  await axios.post('/api/auto-seed/items/publish', {
-    ids: publishRows.value.map((row) => row.id),
-    target_sites: publishTargetSites.value,
-  })
-  ElMessage.success('已加入下载器发布队列')
-  publishDialogVisible.value = false
-  await fetchItems()
-  await fetchProgress()
+  try {
+    await axios.post('/api/auto-seed/items/publish', {
+      ids: publishRows.value.map((row) => row.id),
+      target_sites: publishTargetSites.value,
+    })
+    ElMessage.success('已加入下载器发布队列')
+    publishDialogVisible.value = false
+  } catch (error) {
+    ElMessage.error(`加入发布队列失败：${apiErrorMessage(error, '请求未完成，请查看发布日志')}`)
+  } finally {
+    await Promise.allSettled([fetchItems(), fetchProgress()])
+  }
 }
 
 const deleteItems = async (rows: Item[]) => {
-  await ElMessageBox.confirm('确定删除记录，并删除下载器里的种子和文件吗？', '删除种子')
-  await axios.post('/api/auto-seed/items/delete', {
-    ids: rows.map((row) => row.id),
-    delete_files: true,
-  })
-  ElMessage.success('已删除')
-  await fetchItems()
-  await fetchProgress()
+  try {
+    await ElMessageBox.confirm('确定删除记录，并删除下载器里的种子和文件吗？', '删除种子')
+  } catch (error) {
+    if (isDialogCancel(error)) return
+    throw error
+  }
+  try {
+    await axios.post('/api/auto-seed/items/delete', {
+      ids: rows.map((row) => row.id),
+      delete_files: true,
+    })
+    ElMessage.success('已删除')
+  } catch (error) {
+    ElMessage.error(`删除失败：${apiErrorMessage(error, '请求未完成，请稍后重试')}`)
+  } finally {
+    await Promise.allSettled([fetchItems(), fetchProgress()])
+  }
 }
 
 const openLogs = (row: Item) => {
@@ -1506,6 +1573,11 @@ onMounted(async () => {
 }
 .publish-result {
   font-size: 12px;
+}
+/* 「推送」按钮外面套了 tooltip 容器，这里补回 el-button + el-button 的左右间距 */
+.push-action-wrap {
+  display: inline-block;
+  margin: 0 12px;
 }
 .inline-fields {
   display: flex;

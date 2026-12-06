@@ -9,6 +9,11 @@ export type RequirementMetric = {
   percent: number
   threshold: number | null
   remainingText: string
+  /**
+   * 二选一（OR）组 id。同组指标满足其中一个即可，例如皇后的
+   * 「下載至少20G或者發布5個種子」：下载量与发布数是一个条件，不是两个。
+   */
+  group?: string
 }
 
 export type UpgradePath = {
@@ -279,7 +284,8 @@ export const cleanRequirementText = (text: string): string =>
       '',
     )
     .replace(
-      /[，,；;。]?\s*(?:如果)?[^。；;]{0,10}?低于\s*[\d.]+[^。；;]{0,10}?(?:自动|自動)?降[级級][^。；;]*[。；;]?\s*$/g,
+      // 「低於」是繁体站（皇后 opencd）的写法，只认「低于」会漏删，留下「分享率上限」假指标。
+      /[，,；;。]?\s*(?:如果)?[^。；;]{0,10}?[低][于於]\s*[\d.]+[^。；;]{0,10}?(?:自动|自動)?[降][级級][^。；;]*[。；;]?\s*$/g,
       '',
     )
     .trim()
@@ -325,6 +331,10 @@ type ParsedItem = {
    * 这种就优先用资料页的实时值，站点等级页里的数字只是抓取那一刻的快照。
    */
   tracked?: boolean
+  /** 在所属分句里的起始位置，用来判断「A 或 B」里哪一项参与二选一。 */
+  at?: number
+  /** 二选一组 id，由 applyAlternativeGroups 填写。 */
+  group?: string
 }
 
 const parseClause = (clause: string): ParsedItem[] => {
@@ -335,9 +345,13 @@ const parseClause = (clause: string): ParsedItem[] => {
     let match: RegExpExecArray | null
     const thresholds: number[] = []
     const rawTargets: string[] = []
+    // 记录首次命中的位置：判断「A 或者 B」里谁是二选一的成员要靠原文顺序，
+    // 而 metricDefs 的遍历顺序和文本顺序无关（下载量排在分享率、注册时间前面）。
+    let at: number | undefined
     while ((match = def.pattern.exec(remaining)) !== null) {
       const threshold = parseRequirementNumber(match[1])
       if (threshold === null) continue
+      if (at === undefined) at = match.index
       thresholds.push(threshold)
       rawTargets.push(match[1].trim())
     }
@@ -350,18 +364,73 @@ const parseClause = (clause: string): ParsedItem[] => {
       thresholds,
       rawTargets,
       inverse: def.inverse,
+      at,
     })
     // 「月均下载量超过 5 GB」里的「下载量」会被 downloaded 的正则再命中一次，
     // 变成「下载量 ≥ 5 GB」的假门槛：月均这项匹配完就从文本里删掉。
+    // 用等长空格替换，保证后续 match.index 仍与 clause 对齐（OR 分组依赖位置）。
     if (def.key === 'monthly_downloaded') {
-      remaining = remaining.replace(def.pattern, ' ')
+      remaining = remaining.replace(def.pattern, (text) => ' '.repeat(text.length))
       def.pattern.lastIndex = 0
     }
   }
   return items
 }
 
-const metricFromParsed = (item: ParsedItem, profile: RequirementProfile): RequirementMetric => {
+/** 「或者 / 或是 / 或」，排除「或者」里单字「或」被重复命中。 */
+const alternativeConnector = /或者|或是|或(?![者是])/g
+
+let alternativeGroupSeq = 0
+
+/**
+ * 「A 或者 B」的二选一：把并列指标归到同一个 group。
+ *
+ * 皇后 opencd 的原文是「必須註冊至少5週，分享率大於1.5，並且下載至少20G或者發布5個種子」——
+ * 注册周数与分享率是公共条件，下载量与发布数是「满足其一」的二选一。
+ * 判定规则：按连接词切分，左侧片段里「文本位置最靠后」的指标加入 OR 组（前面的算公共条件），
+ * 右侧片段的全部指标加入同一组。
+ *
+ * 反例（不能吃）：TTG 的「下载量大于 500 GB 或 真实下载量大于 2048 GB」两项都是 downloaded，
+ * 已经在 parseClause 里合并成同一个指标的 thresholds，不会走到这里。
+ */
+const applyAlternativeGroups = (clause: string, items: ParsedItem[]): void => {
+  if (items.length < 2) return
+  alternativeConnector.lastIndex = 0
+  const first = alternativeConnector.exec(clause)
+  if (!first) return
+  const leftLimit = first.index
+  const rightStart = first.index + first[0].length
+  // 「或」右侧只到下一个分隔符（逗号/顿号/分号/并且…）为止：TTG 的
+  // 「下載量大於 500 GB 或 真實下載量大於 2048 GB，分享率大於 1.0」里，
+  // 分享率只是紧跟在后面的公共条件，不是二选一的另一端，不能拉进组里。
+  const tail = clause.slice(rightStart)
+  const cut = /[，,、；;]|并且|並且|而且|同时|同時/.exec(tail)
+  const rightEnd = cut ? rightStart + cut.index : clause.length
+
+  const located = items.filter((item) => item.at !== undefined)
+  const before = located.filter((item) => (item.at as number) < leftLimit)
+  const after = located.filter((item) => {
+    const at = item.at as number
+    return at >= rightStart && at < rightEnd
+  })
+  if (!before.length) return
+
+  const last = before.reduce((prev, item) => ((item.at as number) > (prev.at as number) ? item : prev))
+  // 两端是同一个指标（「下载量 或 真实下载量」）时，thresholds 已在 parseClause 合并，
+  // 这里跳过，别生成只有一项的假「二选一」。
+  const members = after.filter((item) => item.key !== last.key)
+  if (!members.length) return
+
+  const group = `or-${(alternativeGroupSeq += 1)}`
+  last.group = group
+  for (const item of members) item.group = group
+}
+
+const metricFromParsed = (
+  item: ParsedItem,
+  profile: RequirementProfile,
+  picked?: Set<string>,
+): RequirementMetric => {
   // 「当前值/目标值」写法（classes.php）自带当前值：
   //  - 资料页里有实时字段的（上传量 / 魔力 / 注册时间）用实时值，站点那个数字只是抓取时的快照；
   //  - 没有实时字段的（完成种子数 / 做种时间 / H&R 积分）只能用站点给的快照值。
@@ -447,14 +516,24 @@ const metricFromParsed = (item: ParsedItem, profile: RequirementProfile): Requir
     percent,
     threshold: easiest,
     remainingText,
+    // 该组已展开成独立路线时不再标 group：这一行就是路线里的普通条件，不需要画「或」。
+    group: picked && item.group && picked.has(item.key) ? undefined : item.group,
   }
 }
 
-const buildPath = (name: string, clauses: string[], profile: RequirementProfile, extra: ParsedItem[] = []): UpgradePath => {
+const buildPath = (
+  name: string,
+  clauses: string[],
+  profile: RequirementProfile,
+  extra: ParsedItem[] = [],
+  picked?: Set<string>,
+): UpgradePath => {
   const merged = new Map<string, ParsedItem>()
   for (const item of extra) merged.set(item.key, item)
   for (const clause of clauses) {
-    for (const item of parseClause(clause)) {
+    const parsed = parseClause(clause)
+    applyAlternativeGroups(clause, parsed)
+    for (const item of parsed) {
       const existing = merged.get(item.key)
       if (!existing) {
         merged.set(item.key, item)
@@ -462,9 +541,14 @@ const buildPath = (name: string, clauses: string[], profile: RequirementProfile,
       }
       existing.thresholds.push(...item.thresholds)
       existing.rawTargets.push(...item.rawTargets)
+      // 同一指标在多句里出现时，只要有一处属于二选一，就按二选一展示（少见，取并集更保守）。
+      existing.group = existing.group || item.group
     }
   }
-  const items = Array.from(merged.values()).map((item) => metricFromParsed(item, profile))
+  const items = Array.from(merged.values())
+    // 已展开成多条路线时，每条路线只保留自己选中的那个二选一成员。
+    .filter((item) => !picked || !item.group || picked.has(item.key))
+    .map((item) => metricFromParsed(item, profile, picked))
   // 「月均下载量」为了避开 downloaded 的正则被排在它前面，展示时挪回「下载量」之后，
   // 和站点原文的顺序（下载量 … 月均下载量）保持一致。
   const monthlyIndex = items.findIndex((item) => item.key === 'monthly_downloaded')
@@ -473,8 +557,26 @@ const buildPath = (name: string, clauses: string[], profile: RequirementProfile,
     const [monthly] = items.splice(monthlyIndex, 1)
     items.splice(downloadedIndex, 0, monthly)
   }
-  const known = items.filter((item) => item.met !== null)
-  const done = known.filter((item) => item.met).length
+  // 二选一组算「一个条件」：组内任一达成即整组达成；有未达成但存在未知项时为未知（null），
+  // 不能因为「下载量没到」就直接判死，因为发布数可能已经够了。
+  const units: { met: boolean | null }[] = []
+  const groupDone = new Set<string>()
+  for (const item of items) {
+    if (!item.group) {
+      units.push({ met: item.met })
+      continue
+    }
+    if (groupDone.has(item.group)) continue
+    groupDone.add(item.group)
+    const members = items.filter((entry) => entry.group === item.group)
+    const known = members.filter((entry) => entry.met !== null)
+    // 组内有明确达成就整组达成；有明确未达成（其余可能未知）算未达成 —— 因为「之一」已经落空，
+    // 只剩未知项还要看站点数据，显示 100% 会误导；全部未知才返回 null。
+    const met = known.some((entry) => entry.met === true) ? true : known.length ? false : null
+    units.push({ met })
+  }
+  const known = units.filter((unit) => unit.met !== null)
+  const done = known.filter((unit) => unit.met).length
   return {
     name,
     items,
@@ -484,6 +586,56 @@ const buildPath = (name: string, clauses: string[], profile: RequirementProfile,
     raw: clauses.join('；'),
   }
 }
+
+/**
+ * 把「下载量 或者 发布数」展开成多条独立路线（每条路线是「满足其一」里的一个选择）。
+ * 站点原意就是「两个方法任选一个」，做成 path-switcher 的两条路线比在同一张表里插「或」直观：
+ * 每条路线的进度各算各的，用户切过去就能看到「走发种这条路还差什么」。
+ *
+ * 组合数上限 MAX_ALTERNATIVE_ROUTES 条：再多（例如两个二选一组相乘）就退回分组展示，
+ * 免得按钮铺满一整屏。
+ */
+const MAX_ALTERNATIVE_ROUTES = 6
+
+const buildAlternativeRoutes = (clauses: string[], profile: RequirementProfile): UpgradePath[] => {
+  const groups = new Map<string, ParsedItem[]>()
+  for (const clause of clauses) {
+    const parsed = parseClause(clause)
+    applyAlternativeGroups(clause, parsed)
+    for (const item of parsed) {
+      if (!item.group) continue
+      const list = groups.get(item.group) || []
+      list.push(item)
+      groups.set(item.group, list)
+    }
+  }
+  const entries = Array.from(groups.entries()).filter(([, members]) => members.length > 1)
+  if (!entries.length) return []
+  let total = 1
+  for (const [, members] of entries) total *= members.length
+  if (total > MAX_ALTERNATIVE_ROUTES || total < 2) return []
+
+  let combos: ParsedItem[][] = [[]]
+  for (const [, members] of entries) {
+    const next: ParsedItem[][] = []
+    for (const combo of combos) {
+      for (const member of members) next.push([...combo, member])
+    }
+    combos = next
+  }
+  return combos.map((picked, index) => {
+    const labels = picked.map((item) => item.label).filter(Boolean)
+    const name = `方式 ${index + 1}${labels.length ? ` · ${labels.join(' + ')}` : ''}`
+    return buildPath(
+      name,
+      clauses,
+      profile,
+      [],
+      new Set(picked.map((item) => item.key)),
+    )
+  })
+}
+
 
 /**
  * 显式路线标记：「条件A-偷天蛙：…」「条件B-传火蛙：…」（青蛙）。
@@ -663,7 +815,13 @@ export const buildUpgradePaths = (text: string, profile: RequirementProfile): Up
   const alternativePattern =
     /满足[^。；;]{0,8}任意|滿足[^。；;]{0,8}任意|任意一种|任意一種|任意一[条條项項]|任意\s*\d\s*个|任选|任選/
   const alternativeAt = clauses.findIndex((clause) => alternativePattern.test(clause))
-  if (alternativeAt < 0) return [buildPath('', clauses, profile)]
+  if (alternativeAt < 0) {
+    // 句内二选一（皇后的「下載至少20G或者發布5個種子」）：拆成两条独立路线，
+    // 和站点「满足任意一种即可」的编号列表走同一套 path-switcher 展示。
+    const inClauseRoutes = buildAlternativeRoutes(clauses, profile)
+    if (inClauseRoutes.length) return inClauseRoutes
+    return [buildPath('', clauses, profile)]
+  }
 
   // 「以下条件 1、2 满足任意一个即可：做种积分…；做种积分…」里，
   // 第一条路线和提示语在同一个分句里（冒号后面），要先拆开，否则只会解析出第二条路线。

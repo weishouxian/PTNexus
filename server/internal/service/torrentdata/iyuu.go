@@ -47,12 +47,12 @@ func (s *TorrentDataService) RefreshData(downloaderID string) map[string]any {
 	return s.refreshFromDownloaders(downloaderID, refreshTriggerManual)
 }
 
-// refreshScheduled 执行定时任务触发的全量刷新。
-// 参数/返回：无入参，固定同步全部启用下载器；返回刷新统计与失败明细。
-// 失败场景：与 RefreshData 相同，已有刷新在跑时返回 success=false。
-// 副作用：同 RefreshData。单独区分触发来源，便于手动刷新被互斥拦下时说明是定时任务占用。
-func (s *TorrentDataService) refreshScheduled() map[string]any {
-	return s.refreshFromDownloaders("", refreshTriggerScheduled)
+// refreshScheduledFor 执行定时任务触发的单台下载器刷新。
+// 参数/返回：downloaderID 为目标下载器；返回刷新统计与失败明细。
+// 失败场景：与 RefreshData 相同；已有刷新在跑时返回 success=false。
+// 副作用：同 RefreshData。定时调度按每台下载器各自的间隔逐台调用。
+func (s *TorrentDataService) refreshScheduledFor(downloaderID string) map[string]any {
+	return s.refreshFromDownloaders(downloaderID, refreshTriggerScheduled)
 }
 
 func (s *TorrentDataService) QueryIYUU(payload map[string]any) (map[string]any, int) {

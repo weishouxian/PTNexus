@@ -59,6 +59,10 @@
     <!-- 下载器信息展示 -->
     <el-row :gutter="24" class="downloader-row" style="margin-top: 24px">
       <el-col :span="24">
+        <div class="refresh-hint">
+          <span>{{ refreshHintText }}</span>
+          <el-link type="primary" underline="never" @click="goToInfo">调整频率</el-link>
+        </div>
         <div class="downloader-grid">
           <el-card
             v-for="downloader in downloaderInfo"
@@ -122,7 +126,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { useRouter } from 'vue-router'
 import axios from 'axios'
 import { ElNotification } from '@/utils/uiNotify'
@@ -147,9 +151,22 @@ const router = useRouter()
 const downloaderInfo = ref<DownloaderInfo[]>([])
 const collectStatus = ref<CollectStatus | null>(null)
 
+const DEFAULT_REFRESH_MINUTES = 30
+const MIN_REFRESH_MINUTES = 5
+const MAX_REFRESH_MINUTES = 1440
+const refreshMinutes = ref(DEFAULT_REFRESH_MINUTES)
+let refreshTimer: number | null = null
+
 const goToInfo = () => {
   router.push('/info')
 }
+
+// 采集关闭时流量数据冻结，页面只保留连接状态刷新，文案要区分开。
+const refreshHintText = computed(() =>
+  collectStatus.value && !collectStatus.value.enabled
+    ? `流量采集已关闭，连接状态每 ${refreshMinutes.value} 分钟刷新一次`
+    : `数据每 ${refreshMinutes.value} 分钟随报表采集刷新一次`
+)
 
 // 首页的今日/本月/累计来自流量采样表，采集关闭后只会冻结不再增长：
 // 拉一次状态，用于在页面上说明「数据停在哪一刻」。
@@ -176,15 +193,45 @@ const fetchDownloaderInfo = async () => {
   }
 }
 
-onMounted(() => {
-  fetchDownloaderInfo()
-  fetchCollectStatus()
+// 刷新节奏跟随「报表展示 → 流量采集」的拉取间隔：数据本身就是按这个周期更新的，
+// 页面刷得再快也不会多出信息，只会让后端反复探测下载器。
+const resolveRefreshMinutes = (minutes?: number) => {
+  const value = Number(minutes)
+  if (!Number.isFinite(value) || value <= 0) {
+    return DEFAULT_REFRESH_MINUTES
+  }
+  return Math.min(MAX_REFRESH_MINUTES, Math.max(MIN_REFRESH_MINUTES, Math.round(value)))
+}
 
-  // 每30秒自动刷新一次下载器信息
-  setInterval(() => {
-    fetchDownloaderInfo()
-    fetchCollectStatus()
-  }, 30000)
+const stopAutoRefresh = () => {
+  if (refreshTimer !== null) {
+    window.clearInterval(refreshTimer)
+    refreshTimer = null
+  }
+}
+
+const startAutoRefresh = (minutes?: number) => {
+  const next = resolveRefreshMinutes(minutes)
+  if (refreshTimer !== null && next === refreshMinutes.value) {
+    return
+  }
+  stopAutoRefresh()
+  refreshMinutes.value = next
+  refreshTimer = window.setInterval(refreshAll, next * 60 * 1000)
+}
+
+const refreshAll = async () => {
+  await Promise.all([fetchDownloaderInfo(), fetchCollectStatus()])
+  // 采集间隔在设置页改动后，下一次刷新时按新节奏重建定时器。
+  startAutoRefresh(collectStatus.value?.interval_minutes)
+}
+
+onMounted(() => {
+  refreshAll()
+})
+
+onUnmounted(() => {
+  stopAutoRefresh()
 })
 </script>
 
@@ -206,6 +253,15 @@ onMounted(() => {
 .home-container {
   -ms-overflow-style: none; /* IE and Edge */
   scrollbar-width: none; /* Firefox */
+}
+
+.refresh-hint {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 12px;
+  font-size: 12px;
+  color: #909399;
 }
 
 .collect-off-banner {

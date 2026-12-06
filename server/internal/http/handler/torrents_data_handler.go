@@ -33,11 +33,18 @@ func (h *TorrentDataHandler) Data(c *gin.Context) {
 		SourceAvailabilityFilters: stringSliceQuery(c, "source_availability_filters"),
 		ExistSiteNames:            stringSliceQuery(c, "existSiteNames"),
 		NotExistSiteNames:         stringSliceQuery(c, "notExistSiteNames"),
-		NameSearch:                c.Query("nameSearch"),
-		SortProp:                  c.Query("sortProp"),
-		SortOrder:                 c.Query("sortOrder"),
-		ExcludeExisting:           boolQuery(c, "exclude_existing"),
-		OnlyCompleted:             boolQuery(c, "only_completed"),
+		// 做种数范围：min/max 传 -1（或不传）表示该端不限。
+		MinSiteCount: intQuery(c, "min_site_count", -1),
+		MaxSiteCount: intQuery(c, "max_site_count", -1),
+		// 最后发种时间范围：闭区间，last_publish_never=true 时只看从未发种的种子。
+		LastPublishFrom:  strings.TrimSpace(c.Query("last_publish_from")),
+		LastPublishTo:    strings.TrimSpace(c.Query("last_publish_to")),
+		LastPublishNever: boolQuery(c, "last_publish_never"),
+		NameSearch:       c.Query("nameSearch"),
+		SortProp:         c.Query("sortProp"),
+		SortOrder:        c.Query("sortOrder"),
+		ExcludeExisting:  boolQuery(c, "exclude_existing"),
+		OnlyCompleted:    boolQuery(c, "only_completed"),
 	}
 	result, err := h.service.GetData(params)
 	if err != nil {
@@ -62,6 +69,14 @@ func (h *TorrentDataHandler) RefreshData(c *gin.Context) {
 		}
 	}
 	c.JSON(http.StatusOK, h.service.RefreshData(downloaderID))
+}
+
+// SyncMeta 返回最近一次获取下载器数据的时间与各下载器剩余空间（GET /api/downloader_sync_meta）。
+// 参数/返回：无请求体；返回 {synced_at, downloaders:[{id,name,free_bytes,error}]}。
+// 失败场景：从未同步过时返回空 synced_at 与空数组，不返回错误。
+// 副作用：无，只读数据库中的同步快照。
+func (h *TorrentDataHandler) SyncMeta(c *gin.Context) {
+	c.JSON(http.StatusOK, h.service.GetSyncMeta())
 }
 
 func (h *TorrentDataHandler) CachedSites(c *gin.Context) {

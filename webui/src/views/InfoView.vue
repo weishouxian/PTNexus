@@ -4,42 +4,26 @@
       <!-- 流量统计：原有的采集开关 + 速率 / 数据量图表 -->
       <el-tab-pane label="流量统计" name="traffic">
         <div class="report-pane">
-          <!-- 流量采集设置：是否采集下载器流量 + 拉取频率 -->
+          <!-- 流量采集状态：开关与频率已按下载器独立配置，这里只做只读展示 -->
           <div class="collect-bar glass-card glass-rounded">
             <div class="collect-item">
-              <span class="collect-label">流量采集</span>
-              <el-switch
-                v-model="trafficCollectEnabled"
-                :loading="isSavingCollect"
-                inline-prompt
-                active-text="开"
-                inactive-text="关"
-                @change="saveCollectSettings"
-              />
-            </div>
-            <div class="collect-item">
-              <span class="collect-label">拉取频率</span>
-              <el-input-number
-                v-model="trafficCollectIntervalMinutes"
-                :min="1"
-                :max="1440"
-                :step="1"
-                :disabled="!trafficCollectEnabled"
-                controls-position="right"
-                size="small"
-                class="collect-interval-input"
-                @change="saveCollectSettings"
-              />
-              <span class="collect-unit">分钟</span>
+              <span class="collect-label">定时采集</span>
+              <el-tooltip
+                :content="collectDetailText"
+                placement="bottom"
+                :hide-after="0"
+              >
+                <span class="collect-status" :class="{ off: !collectAnyEnabled }">
+                  {{ collectStatusText }}
+                </span>
+              </el-tooltip>
             </div>
             <el-tooltip
-              content="关闭后不再请求下载器，图表不再产生新数据；开启后按设定频率拉取一次累计流量与瞬时速率，最小 1 分钟。"
+              content="每台下载器的采集开关与拉取频率都在「设置 → 下载器」里单独配置，种子数据同步与流量采集共用同一个频率。"
               placement="bottom"
               :hide-after="0"
             >
-              <span class="collect-status" :class="{ off: !trafficCollectEnabled }">
-                {{ collectStatusText }}
-              </span>
+              <span class="collect-hint">前往「设置 → 下载器」调整</span>
             </el-tooltip>
           </div>
 
@@ -225,6 +209,8 @@ type TrafficDisplayMode = Exclude<keyof typeof displayModeTextMap, 'today' | 'ye
 type VisibilityMode = 'all' | 'upload' | 'download'
 
 const DEFAULT_COLLECT_INTERVAL_MINUTES = 30
+// 最小 5 分钟：同一节拍同时驱动种子数据同步（含 comment 回填），间隔过短会把下载器压满。
+const MIN_COLLECT_INTERVAL_MINUTES = 5
 const MAX_COLLECT_INTERVAL_MINUTES = 1440
 
 type DownloaderMeta = { id: string; name: string }
@@ -297,18 +283,37 @@ const speedChartDownloaders = ref<DownloaderMeta[]>([])
 const speedChartLegendItems = ref<SpeedLegendItem[]>([])
 const trafficChartLegendItems = ref<TrafficLegendItem[]>([])
 
-const trafficCollectEnabled = ref(false)
 const trafficCollectIntervalMinutes = ref(DEFAULT_COLLECT_INTERVAL_MINUTES)
 // 最后一次成功采样时间，用于关闭采集时明确「数据停在哪一刻」。
 const lastSampleAt = ref('')
-const isSavingCollect = ref(false)
+// 每台下载器的采集状态（开关 / 频率 / 最后采样时间），用于汇总展示。
+const collectDownloaders = ref<
+  { id: string; name: string; enabled: boolean; interval_minutes: number; last_sample_at: string }[]
+>([])
 const areSettingsLoading = ref(true)
 
+const collectAnyEnabled = computed(() => collectDownloaders.value.some((item) => item.enabled))
+
 const collectStatusText = computed(() => {
-  if (trafficCollectEnabled.value) {
-    return `采集中（每 ${trafficCollectIntervalMinutes.value} 分钟）`
+  const total = collectDownloaders.value.length
+  const enabledList = collectDownloaders.value.filter((item) => item.enabled)
+  if (enabledList.length === 0) {
+    return lastSampleAt.value ? `已全部关闭 · 数据停止于 ${lastSampleAt.value}` : '已全部关闭 · 尚无采样数据'
   }
-  return lastSampleAt.value ? `已关闭 · 数据停止于 ${lastSampleAt.value}` : '已关闭 · 尚无采样数据'
+  const minMinutes = Math.min(...enabledList.map((item) => item.interval_minutes || 0).filter((v) => v > 0))
+  const fastest = Number.isFinite(minMinutes) ? minMinutes : trafficCollectIntervalMinutes.value
+  return `${enabledList.length}/${total} 台开启 · 最快每 ${fastest} 分钟`
+})
+
+const collectDetailText = computed(() => {
+  if (collectDownloaders.value.length === 0) return '尚未配置下载器'
+  return collectDownloaders.value
+    .map((item) => {
+      const state = item.enabled ? `每 ${item.interval_minutes} 分钟` : '已关闭'
+      const sample = item.last_sample_at ? `，最后采样 ${item.last_sample_at}` : ''
+      return `${item.name}：${state}${sample}`
+    })
+    .join('\n')
 })
 
 const speedDisplayModeButtonText = computed(() => `(${displayModeTextMap[speedDisplayMode.value]})`)
@@ -428,59 +433,42 @@ const syncChartViewportOptions = () => {
 }
 
 // --- App Settings Fetching ---
-// 采集状态走 /api/traffic_collect_status：同时给出开关、频率与最后一次采样时间。
+// 采集状态走 /api/traffic_collect_status：顶层是汇总值，downloaders 是每台下载器的明细。
 const fetchAppSettings = async () => {
   try {
     const { data } = await axios.get<{
       enabled?: boolean
       interval_minutes?: number
       last_sample_at?: string
+      downloaders?: {
+        id?: string
+        name?: string
+        enabled?: boolean
+        interval_minutes?: number
+        last_sample_at?: string
+      }[]
     }>('/api/traffic_collect_status')
-    trafficCollectEnabled.value = data.enabled === true
     const minutes = Number(data.interval_minutes)
     trafficCollectIntervalMinutes.value =
-      Number.isFinite(minutes) && minutes >= 1
+      Number.isFinite(minutes) && minutes >= MIN_COLLECT_INTERVAL_MINUTES
         ? Math.min(Math.round(minutes), MAX_COLLECT_INTERVAL_MINUTES)
         : DEFAULT_COLLECT_INTERVAL_MINUTES
     lastSampleAt.value = typeof data.last_sample_at === 'string' ? data.last_sample_at : ''
+    collectDownloaders.value = Array.isArray(data.downloaders)
+      ? data.downloaders.map((item) => ({
+          id: typeof item.id === 'string' ? item.id : '',
+          name: typeof item.name === 'string' ? item.name : '下载器',
+          enabled: item.enabled === true,
+          interval_minutes: Number(item.interval_minutes) || DEFAULT_COLLECT_INTERVAL_MINUTES,
+          last_sample_at: typeof item.last_sample_at === 'string' ? item.last_sample_at : '',
+        }))
+      : []
   } catch (caught: unknown) {
     console.error('获取应用设置失败:', caught)
     ElMessage.error('获取应用设置失败，部分功能可能不正常。')
-    trafficCollectEnabled.value = false
     trafficCollectIntervalMinutes.value = DEFAULT_COLLECT_INTERVAL_MINUTES
     lastSampleAt.value = ''
-  }
-}
-
-// 保存流量采集开关与拉取频率：只提交这两项，后端按 key 合并，不影响下载器等其它设置。
-const saveCollectSettings = async () => {
-  if (isSavingCollect.value) return
-  // 输入框被清空时 v-model 会是 null/NaN，这里先收敛回合法值再提交。
-  const minutes = Number(trafficCollectIntervalMinutes.value)
-  if (!Number.isFinite(minutes) || minutes < 1) {
-    trafficCollectIntervalMinutes.value = DEFAULT_COLLECT_INTERVAL_MINUTES
-  } else {
-    trafficCollectIntervalMinutes.value = Math.min(Math.round(minutes), MAX_COLLECT_INTERVAL_MINUTES)
-  }
-  isSavingCollect.value = true
-  try {
-    await axios.post('/api/settings', {
-      traffic_collect_enabled: trafficCollectEnabled.value,
-      traffic_collect_interval_minutes: trafficCollectIntervalMinutes.value,
-    })
-    ElMessage.success(
-      trafficCollectEnabled.value
-        ? `已开启流量采集，每 ${trafficCollectIntervalMinutes.value} 分钟拉取一次`
-        : '已关闭流量采集，不再请求下载器',
-    )
-    // 回读一次以拿到最新采样时间（关闭后「数据停止于」需要它）。
-    await fetchAppSettings()
-  } catch (caught: unknown) {
-    console.error('保存流量采集设置失败:', caught)
-    ElMessage.error('保存流量采集设置失败')
-    await fetchAppSettings()
-  } finally {
-    isSavingCollect.value = false
+    collectDownloaders.value = []
   }
 }
 
@@ -1183,12 +1171,18 @@ onUnmounted(() => {
   color: #666;
 }
 
+.collect-hint {
+  margin-left: auto;
+  font-size: 12px;
+  color: #909399;
+  cursor: default;
+}
+
 .collect-interval-input {
   width: 110px;
 }
 
 .collect-status {
-  margin-left: auto;
   font-size: 12px;
   color: #67c23a;
   cursor: default;

@@ -135,9 +135,17 @@ func (s *TorrentDataService) refreshFromDownloaders(targetDownloaderID string, t
 	deletedTorrents := hiddenDisabledCount + hiddenRemovedCount
 	upsertedUploadStats := int64(0)
 	failedDetails := append([]map[string]any{}, scopes.failedConfigs...)
+	// 空壳任务（元数据丢失）在本轮同步里只做收集，等全部下载器写完再统一修复，
+	// 避免修复过程中的增删干扰同一轮的数据库对账。
+	shellCandidates := make([]shellCandidate, 0, 8)
+	healEnabled := s.healEnabled()
+	// 本轮拉种子时顺带拿到的磁盘余量：既用于页面展示，也供空壳自愈复用，
+	// 避免为同一台下载器再单独登录一次查空间。
+	freeSpaceByDownloader := make(map[string]int64, len(scopes.fetchTargets))
+	spaceInfos := make([]DownloaderSpaceInfo, 0, len(scopes.fetchTargets))
 
 	for _, downloader := range scopes.fetchTargets {
-		snapshots, fetchErr := downloader.FetchTorrents()
+		snapshots, freeBytes, fetchErr := downloader.FetchTorrentsAndFreeSpace()
 		if fetchErr != nil {
 			failedDownloaders++
 			failedDetails = append(failedDetails, map[string]any{
@@ -145,9 +153,24 @@ func (s *TorrentDataService) refreshFromDownloaders(targetDownloaderID string, t
 				"name":  downloader.Name,
 				"error": fetchErr.Error(),
 			})
+			spaceInfos = append(spaceInfos, DownloaderSpaceInfo{
+				ID:    downloader.ID,
+				Name:  downloaderSnapshotName(downloader),
+				Error: fetchErr.Error(),
+			})
 			logx.Warnf(refreshLogModule, "拉取下载器种子失败 downloader_id=%s name=%s err=%v", downloader.ID, downloader.Name, fetchErr)
 			continue
 		}
+
+		if freeBytes > 0 {
+			freeSpaceByDownloader[downloader.ID] = freeBytes
+		}
+		spaceInfos = append(spaceInfos, DownloaderSpaceInfo{
+			ID:        downloader.ID,
+			Name:      downloaderSnapshotName(downloader),
+			FreeBytes: freeBytes,
+			SyncedAt:  nowStr,
+		})
 
 		records := buildSyncRecords(downloader.ID, snapshots, siteMatcher, groupMatcher, siteLinkRules)
 		syncStats, syncErr := s.repo.SyncDownloaderTorrents(downloader.ID, records, nowStr)
@@ -167,8 +190,12 @@ func (s *TorrentDataService) refreshFromDownloaders(targetDownloaderID string, t
 		updatedTorrents += syncStats.Updated
 		deletedTorrents += syncStats.Deleted
 		upsertedUploadStats += syncStats.UpsertedUpload
-		// 刚拉到的才是最新列表，顺手让「找路径用的短期缓存」失效，避免截图/媒体链路读到旧快照。
-		downloaderclient.InvalidateTorrentSnapshotCache()
+		if healEnabled {
+			shellCandidates = append(shellCandidates, collectShellCandidates(downloader, snapshots)...)
+		}
+		// 刚拉到的就是最新列表，直接写进共享快照缓存：截图/媒体路径回填、发布节奏统计
+		// 都复用这一份，既不会读到旧快照，也不用各自再向下载器拉一遍全量。
+		downloaderclient.PublishTorrentSnapshots(downloader, snapshots)
 		logx.Infof(
 			refreshLogModule,
 			"下载器同步完成 downloader_id=%s name=%s inserted=%d updated=%d deleted=%d uploads=%d fetched=%d",
@@ -180,6 +207,13 @@ func (s *TorrentDataService) refreshFromDownloaders(targetDownloaderID string, t
 			syncStats.UpsertedUpload,
 			len(snapshots),
 		)
+	}
+
+	healedTorrents := s.healBrokenShells(shellCandidates, freeSpaceByDownloader)
+
+	// 记录「最近一次获取下载器数据」的时间与各下载器磁盘余量，供「一种多站」头部展示。
+	if successDownloaders > 0 || len(spaceInfos) > 0 {
+		s.saveSyncMeta(DownloaderSyncMeta{SyncedAt: nowStr, Downloaders: spaceInfos})
 	}
 
 	torrents, listErr := s.repo.ListTorrents(false)
@@ -225,6 +259,7 @@ func (s *TorrentDataService) refreshFromDownloaders(targetDownloaderID string, t
 			"updated_torrents":        updatedTorrents,
 			"deleted_torrents":        deletedTorrents,
 			"upserted_upload_stats":   upsertedUploadStats,
+			"healed_torrents":         healedTorrents,
 			"cleanup_deleted_records": hiddenRemovedCount,
 			"hidden_disabled_records": hiddenDisabledCount,
 			"hidden_removed_records":  hiddenRemovedCount,
@@ -303,6 +338,15 @@ func (s *TorrentDataService) refreshBusyResult() map[string]any {
 			"elapsed_ms":  elapsed.Milliseconds(),
 		},
 	}
+}
+
+// downloaderSnapshotName 返回下载器展示名（缺名时回退 ID）。
+func downloaderSnapshotName(d downloaderclient.Downloader) string {
+	name := strings.TrimSpace(d.Name)
+	if name != "" {
+		return name
+	}
+	return strings.TrimSpace(d.ID)
 }
 
 // downloaderNames 提取下载器展示名（缺名时回退 ID），供日志与提示使用。

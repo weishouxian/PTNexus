@@ -16,6 +16,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/pt-nexus/server/internal/service/torrentcache"
 )
 
 type Downloader struct {
@@ -29,6 +31,30 @@ type Downloader struct {
 	UseProxy      bool
 	ProxyPort     int
 	PixhostDomain string
+	// MinFreeSpaceGB 是该下载器允许拉取新种子的最低剩余空间（GB）。
+	// 0 表示不限制；未配置时默认 10GB，与历史硬编码阈值保持一致。
+	MinFreeSpaceGB int
+	// TrafficCollectEnabled 表示该下载器是否参与定时同步（种子 + 流量采集）。
+	TrafficCollectEnabled bool
+	// TrafficCollectIntervalMinutes 是该下载器自己的拉取间隔（分钟）。
+	TrafficCollectIntervalMinutes int
+}
+
+// defaultMinFreeSpaceGB 是下载器未配置最低剩余空间时使用的默认值（GB）。
+const defaultMinFreeSpaceGB = 10
+
+// defaultTrafficCollectMinutes 是下载器与全局都未配置拉取频率时使用的默认值（分钟）。
+const defaultTrafficCollectMinutes = 30
+
+// MinFreeSpaceBytes 返回最低剩余空间的字节数，<=0 表示不限制。
+// 参数/返回：无入参，返回阈值字节数。
+// 失败场景：无。
+// 副作用：无，纯计算。
+func (d Downloader) MinFreeSpaceBytes() int64 {
+	if d.MinFreeSpaceGB <= 0 {
+		return 0
+	}
+	return int64(d.MinFreeSpaceGB) * 1024 * 1024 * 1024
 }
 
 // TrafficStats 统一描述下载器实时速度与累计流量统计。
@@ -56,6 +82,18 @@ type AddTorrentOptions struct {
 func (d Downloader) FetchFreeSpaceBytes() (int64, error) {
 	switch d.Type {
 	case "qbittorrent":
+		// 代理模式下本地直连不到远程 qB，磁盘余量只能由盒子代理代查。
+		if d.UseProxy {
+			proxyIP, proxyPort, originPort, err := d.proxyEndpoint()
+			if err != nil {
+				return 0, err
+			}
+			free := d.fetchProxyFreeSpace(proxyIP, proxyPort, originPort)
+			if free <= 0 {
+				return 0, errors.New("代理未返回可用空间（盒子代理可能需更新）")
+			}
+			return free, nil
+		}
 		client, err := newQBClient(d)
 		if err != nil {
 			return 0, err
@@ -148,6 +186,11 @@ func (d Downloader) ApplyTorrentTags(hashes, tags []string) error {
 
 	switch d.Type {
 	case "qbittorrent":
+		// 代理模式（下载器设为「远程」）：本机直连不到远程 qB 的公网端口，
+		// 打标签交给盒子代理在盒子本机完成，与加种/删除/种子同步同一条链路。
+		if d.UseProxy {
+			return d.applyTorrentTagsByProxy(hashes, tags)
+		}
 		client, err := newQBClient(d)
 		if err != nil {
 			return err
@@ -259,6 +302,18 @@ func FromConfig(root map[string]any, downloaderID string) (Downloader, error) {
 			UseProxy:      toBool(downloader["use_proxy"], false),
 			ProxyPort:     toInt(downloader["proxy_port"], 9090),
 			PixhostDomain: strings.TrimSpace(toString(crossSeed["pixhost_domain"], "")),
+		}
+		// 最低剩余空间：未配置回落到默认 10GB，负数按 0（不限制）处理。
+		result.MinFreeSpaceGB = toInt(downloader["min_free_space_gb"], defaultMinFreeSpaceGB)
+		if result.MinFreeSpaceGB < 0 {
+			result.MinFreeSpaceGB = 0
+		}
+		// 采集开关与频率：每台下载器独立配置，未配置时默认「开启 + 30 分钟」。
+		// 不再回落到全局 traffic_collect_*：那两项只作为旧版遗留值保留，避免一台改全局把全部下载器带跑。
+		result.TrafficCollectEnabled = toBool(downloader["traffic_collect_enabled"], true)
+		result.TrafficCollectIntervalMinutes = toInt(downloader["traffic_collect_interval_minutes"], defaultTrafficCollectMinutes)
+		if result.TrafficCollectIntervalMinutes <= 0 {
+			result.TrafficCollectIntervalMinutes = defaultTrafficCollectMinutes
 		}
 		if result.ID == "" || result.Type == "" || result.Host == "" {
 			return Downloader{}, fmt.Errorf("下载器配置不完整: id=%s", downloaderID)
@@ -475,8 +530,9 @@ func (d Downloader) SetLocation(hashes []string, newPath string) error {
 	}
 	switch d.Type {
 	case "qbittorrent":
+		// 代理模式（下载器设为「远程」）：移动文件交给盒子代理执行。
 		if d.UseProxy {
-			return errors.New("代理下载器暂不支持更改保存位置，请在下载器设置中关闭代理后重试")
+			return d.setLocationByProxy(hashes, newPath)
 		}
 		client, err := newQBClient(d)
 		if err != nil {
@@ -518,6 +574,11 @@ func (d Downloader) AddTorrentURLWithOptions(torrentURL, savePath string, option
 	}
 	switch d.Type {
 	case "qbittorrent":
+		// 代理模式：本地直连不到远程 qB 的公网端口（或端口映射到的不是同一台 qB），
+		// 加种交给盒子代理在盒子本机完成，与种子同步/剩余空间/截图走同一条链路。
+		if d.UseProxy {
+			return d.addTorrentURLByProxy(torrentURL, savePath, options)
+		}
 		client, err := newQBClient(d)
 		if err != nil {
 			return err
@@ -577,7 +638,18 @@ func (d Downloader) AddTorrentData(content []byte, fileName, savePath string, pa
 }
 
 // AddTorrentDataWithOptions 按种子字节添加任务，并支持附加参数（标签/暂停/上传限速）。
+// 加种成功后会把种子内容写入本地缓存（torrentcache），供元数据丢失后的自动恢复使用。
 func (d Downloader) AddTorrentDataWithOptions(content []byte, fileName, savePath string, options AddTorrentOptions) error {
+	if err := d.addTorrentData(content, fileName, savePath, options); err != nil {
+		return err
+	}
+	// 下载器只把元数据存在自己的 BT_backup 里，磁盘写满时该文件会静默丢失，
+	// 重启后任务退化成 metaDL 空壳。这里留一份副本，同步阶段即可自行修复。
+	torrentcache.Remember(content)
+	return nil
+}
+
+func (d Downloader) addTorrentData(content []byte, fileName, savePath string, options AddTorrentOptions) error {
 	if len(content) == 0 {
 		return errors.New("torrent 内容为空")
 	}
@@ -586,6 +658,10 @@ func (d Downloader) AddTorrentDataWithOptions(content []byte, fileName, savePath
 	}
 	switch d.Type {
 	case "qbittorrent":
+		// 代理模式：种子文件经盒子代理上传，由代理在盒子本机登录 qB 完成加种。
+		if d.UseProxy {
+			return d.addTorrentDataByProxy(content, fileName, savePath, options)
+		}
 		client, err := newQBClient(d)
 		if err != nil {
 			return err
@@ -883,7 +959,14 @@ func (c *qbClient) Login() error {
 		return fmt.Errorf("qB 登录失败: 响应内容为空")
 	}
 	if strings.EqualFold(loginResp, "fails.") {
-		return fmt.Errorf("qB 登录失败: 认证失败")
+		// qB 只在「这组 WebUI 账号密码不被接受」时回 Fails.（密码错/用户名错/未填账号，
+		// 或该 IP 的连续失败已被 qB 计入封禁前的最后一次尝试）。带上 host 与账号，
+		// 多台下载器时才看得出是哪一台、用的哪个账号，不用再翻配置。
+		account := strings.TrimSpace(c.username)
+		if account == "" {
+			account = "未配置用户名"
+		}
+		return fmt.Errorf("qB 登录失败: 认证失败（host=%s 账号=%s）：请核对「设置 → 下载器」里该机器的 WebUI 用户名与密码", c.host, account)
 	}
 	if !hasSIDCookie {
 		return fmt.Errorf("qB 登录失败: %s", loginResp)

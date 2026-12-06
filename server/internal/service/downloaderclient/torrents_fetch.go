@@ -84,6 +84,35 @@ func InvalidateTorrentSnapshotCache() {
 	torrentSnapshotCacheMu.Unlock()
 }
 
+// PublishTorrentSnapshots 把刚拉到的全量快照写入共享缓存。
+// 参数/返回：d 为来源下载器，items 为本轮全量快照；无返回。
+// 失败场景：不返回错误。
+// 副作用：覆盖该下载器的缓存条目，有效期为 torrentSnapshotCacheTTL。
+// 说明：定时同步拉完立刻写入，截图/媒体路径回填、发布队列等消费方可直接复用同一份数据，
+// 既省掉重复的全量请求，也避免过去「先清空再各自重拉」造成的浪费。
+func PublishTorrentSnapshots(d Downloader, items []TorrentSnapshot) {
+	if len(items) == 0 {
+		return
+	}
+	torrentSnapshotCacheMu.Lock()
+	torrentSnapshotCache[torrentSnapshotCacheKey(d)] = torrentSnapshotCacheEntry{items: items, fetched: time.Now()}
+	torrentSnapshotCacheMu.Unlock()
+}
+
+// PeekTorrentSnapshots 只读共享缓存，绝不发起网络请求。
+// 参数/返回：命中返回快照与 true；未命中（或已过期）返回 nil 与 false。
+// 失败场景：不返回错误。
+// 副作用：无。
+func PeekTorrentSnapshots(d Downloader) ([]TorrentSnapshot, bool) {
+	torrentSnapshotCacheMu.Lock()
+	entry, ok := torrentSnapshotCache[torrentSnapshotCacheKey(d)]
+	torrentSnapshotCacheMu.Unlock()
+	if !ok || len(entry.items) == 0 {
+		return nil, false
+	}
+	return entry.items, true
+}
+
 // TorrentSnapshot 表示从下载器读取的一条标准化种子快照。
 // 参数/返回：用于跨下载器统一字段，供上层服务写入 torrents/torrent_upload_stats。
 // 失败场景：无直接失败场景，具体失败由 FetchTorrents 返回。
@@ -96,10 +125,22 @@ type TorrentSnapshot struct {
 	Size        int64
 	Progress    float64
 	State       string
-	Trackers    []string
-	Comment     string
-	Group       string
-	Seeders     int64
+	// RawState 是下载器返回的原始状态串（如 qB 的 metaDL）。
+	// State 会被 formatTorrentState 归一化（metaDL → 下载中），只看 State 无法识别元数据丢失的空壳任务。
+	RawState string
+	Trackers []string
+	Comment  string
+	Group    string
+	// Tags 是任务的完整标签列表，供删除后重建任务时还原（Group 只取首个标签）。
+	Tags    []string
+	Seeders int64
+	// AddedOn 是任务添加时间（unix 秒），供发布节奏统计「最近 24h 新增」使用。
+	AddedOn int64
+	// Ratio 是分享率，NumComplete 是当前连接到的完整种子数，UpSpeed 是上传速度（字节/秒）。
+	// 三者与 AddedOn 一起用于发布节奏的「活跃做种」判定，避免为同一份统计再单独请求下载器。
+	Ratio       float64
+	NumComplete int64
+	UpSpeed     int64
 	Uploaded    int64
 }
 
@@ -108,7 +149,17 @@ type TorrentSnapshot struct {
 // 失败场景：连接失败、认证失败、RPC 异常、响应解析失败时返回错误；超过 fetchTorrentsHardTimeout 直接返回超时错误。
 // 副作用：会向下载器发起网络请求；超时返回后底层请求可能仍在收尾（HTTP 各请求自身有超时，会自行结束）。
 func (d Downloader) FetchTorrents() ([]TorrentSnapshot, error) {
-	return d.FetchTorrentsWithin(fetchTorrentsHardTimeout)
+	items, _, err := d.FetchTorrentsAndFreeSpace()
+	return items, err
+}
+
+// FetchTorrentsAndFreeSpace 一次登录同时返回种子快照与下载器剩余空间。
+// 参数/返回：剩余空间为下载器默认下载目录所在磁盘的可用字节数，取不到时返回 0 且不影响种子列表。
+// 失败场景：与 FetchTorrents 相同；仅剩余空间获取失败不会让整体失败。
+// 副作用：会向下载器发起网络请求（qB 多一次 sync/maindata，Transmission 多一次 session-get，代理多一次 stats）。
+// 说明：同步流程需要「种子列表 + 磁盘余量」两样数据，复用同一个已登录会话取，避免再登录一次下载器。
+func (d Downloader) FetchTorrentsAndFreeSpace() ([]TorrentSnapshot, int64, error) {
+	return d.fetchTorrentsWithin(fetchTorrentsHardTimeout)
 }
 
 // FetchTorrentsWithin 与 FetchTorrents 相同，但可指定本次拉取的超时上限。
@@ -116,6 +167,12 @@ func (d Downloader) FetchTorrents() ([]TorrentSnapshot, error) {
 // 失败场景：超时返回「拉取下载器种子超时」错误，调用方可据此降级而不是无限等待。
 // 副作用：同 FetchTorrents。
 func (d Downloader) FetchTorrentsWithin(timeout time.Duration) ([]TorrentSnapshot, error) {
+	items, _, err := d.fetchTorrentsWithin(timeout)
+	return items, err
+}
+
+// fetchTorrentsWithin 是 FetchTorrents / FetchTorrentsAndFreeSpace 的共用实现。
+func (d Downloader) fetchTorrentsWithin(timeout time.Duration) ([]TorrentSnapshot, int64, error) {
 	if timeout <= 0 {
 		timeout = fetchTorrentsHardTimeout
 	}
@@ -123,13 +180,14 @@ func (d Downloader) FetchTorrentsWithin(timeout time.Duration) ([]TorrentSnapsho
 	logx.Infof(torrentFetchLogModule, "开始拉取下载器种子 type=%s host=%s use_proxy=%t id=%s timeout=%s", d.Type, d.Host, d.UseProxy, d.ID, timeout)
 
 	type fetchOutcome struct {
-		items []TorrentSnapshot
-		err   error
+		items     []TorrentSnapshot
+		freeBytes int64
+		err       error
 	}
 	done := make(chan fetchOutcome, 1)
 	go func() {
-		items, err := d.fetchTorrentsOnce()
-		done <- fetchOutcome{items: items, err: err}
+		items, freeBytes, err := d.fetchTorrentsOnce()
+		done <- fetchOutcome{items: items, freeBytes: freeBytes, err: err}
 	}()
 
 	timer := time.NewTimer(timeout)
@@ -139,21 +197,21 @@ func (d Downloader) FetchTorrentsWithin(timeout time.Duration) ([]TorrentSnapsho
 	case result := <-done:
 		if result.err != nil {
 			logx.Warnf(torrentFetchLogModule, "拉取下载器种子失败 type=%s host=%s elapsed_ms=%d err=%v", d.Type, d.Host, time.Since(startedAt).Milliseconds(), result.err)
-			return nil, result.err
+			return nil, 0, result.err
 		}
-		logx.Infof(torrentFetchLogModule, "拉取下载器种子完成 type=%s host=%s count=%d elapsed_ms=%d", d.Type, d.Host, len(result.items), time.Since(startedAt).Milliseconds())
-		return result.items, nil
+		logx.Infof(torrentFetchLogModule, "拉取下载器种子完成 type=%s host=%s count=%d free_bytes=%d elapsed_ms=%d", d.Type, d.Host, len(result.items), result.freeBytes, time.Since(startedAt).Milliseconds())
+		return result.items, result.freeBytes, nil
 	case <-timer.C:
 		logx.Warnf(torrentFetchLogModule, "拉取下载器种子超时 type=%s host=%s timeout=%s", d.Type, d.Host, timeout)
-		return nil, fmt.Errorf("拉取下载器种子超时（%s）: type=%s host=%s", timeout, d.Type, d.Host)
+		return nil, 0, fmt.Errorf("拉取下载器种子超时（%s）: type=%s host=%s", timeout, d.Type, d.Host)
 	}
 }
 
 // fetchTorrentsOnce 按下载器类型执行一次实际抓取。
-// 参数/返回：返回归一化后的种子快照列表与错误。
+// 参数/返回：返回归一化后的种子快照列表、剩余空间（取不到为 0）与错误。
 // 失败场景：类型不支持或底层请求失败时返回错误。
 // 副作用：会向下载器或盒子代理发起网络请求。
-func (d Downloader) fetchTorrentsOnce() ([]TorrentSnapshot, error) {
+func (d Downloader) fetchTorrentsOnce() ([]TorrentSnapshot, int64, error) {
 	if d.Type == "qbittorrent" && d.UseProxy {
 		return d.fetchQBTorrentsByProxy()
 	}
@@ -164,15 +222,15 @@ func (d Downloader) fetchTorrentsOnce() ([]TorrentSnapshot, error) {
 	case "transmission":
 		return d.fetchTransmissionTorrents()
 	default:
-		return nil, fmt.Errorf("不支持的下载器类型: %s", d.Type)
+		return nil, 0, fmt.Errorf("不支持的下载器类型: %s", d.Type)
 	}
 }
 
 // fetchQBTorrentsByProxy 通过盒子代理拉取 qBittorrent 全量种子。
-// 参数/返回：使用配置中的 host/use_proxy/proxy_port 生成代理请求，成功返回标准化快照列表。
+// 参数/返回：使用配置中的 host/use_proxy/proxy_port 生成代理请求，成功返回标准化快照列表与剩余空间。
 // 失败场景：代理地址解析失败、请求失败、HTTP 返回异常或响应解析失败时返回错误。
 // 副作用：会向代理服务发起 HTTP 请求。
-func (d Downloader) fetchQBTorrentsByProxy() ([]TorrentSnapshot, error) {
+func (d Downloader) fetchQBTorrentsByProxy() ([]TorrentSnapshot, int64, error) {
 	proxyPort := d.ProxyPort
 	if proxyPort <= 0 {
 		proxyPort = 9090
@@ -180,14 +238,14 @@ func (d Downloader) fetchQBTorrentsByProxy() ([]TorrentSnapshot, error) {
 
 	parsedURL, err := parseHostURL(d.Host)
 	if err != nil {
-		return nil, fmt.Errorf("解析 host 失败: %w", err)
+		return nil, 0, fmt.Errorf("解析 host 失败: %w", err)
 	}
 	proxyIP := strings.TrimSpace(parsedURL.Hostname())
 	if proxyIP == "" {
 		proxyIP = extractHostFallback(d.Host)
 	}
 	if proxyIP == "" {
-		return nil, fmt.Errorf("无法解析代理地址: host=%s", d.Host)
+		return nil, 0, fmt.Errorf("无法解析代理地址: host=%s", d.Host)
 	}
 
 	originPort := strings.TrimSpace(parsedURL.Port())
@@ -209,31 +267,31 @@ func (d Downloader) fetchQBTorrentsByProxy() ([]TorrentSnapshot, error) {
 	}
 	payloadBytes, err := json.Marshal(requestPayload)
 	if err != nil {
-		return nil, fmt.Errorf("构造代理请求失败: %w", err)
+		return nil, 0, fmt.Errorf("构造代理请求失败: %w", err)
 	}
 
 	proxyURL := fmt.Sprintf("http://%s:%d/api/torrents/all", proxyIP, proxyPort)
 	request, err := http.NewRequest(http.MethodPost, proxyURL, bytes.NewReader(payloadBytes))
 	if err != nil {
-		return nil, fmt.Errorf("创建代理请求失败: %w", err)
+		return nil, 0, fmt.Errorf("创建代理请求失败: %w", err)
 	}
 	request.Header.Set("Content-Type", "application/json")
 
 	client := &http.Client{Timeout: 10 * time.Minute}
 	response, err := client.Do(request)
 	if err != nil {
-		return nil, fmt.Errorf("代理请求失败: %w", err)
+		return nil, 0, fmt.Errorf("代理请求失败: %w", err)
 	}
 	defer response.Body.Close()
 
 	body, _ := io.ReadAll(response.Body)
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("代理返回异常: HTTP %d %s", response.StatusCode, strings.TrimSpace(string(body)))
+		return nil, 0, fmt.Errorf("代理返回异常: HTTP %d %s", response.StatusCode, strings.TrimSpace(string(body)))
 	}
 
 	rows := make([]map[string]any, 0)
 	if err := json.Unmarshal(body, &rows); err != nil {
-		return nil, fmt.Errorf("解析代理响应失败: %w", err)
+		return nil, 0, fmt.Errorf("解析代理响应失败: %w", err)
 	}
 
 	result := make([]TorrentSnapshot, 0, len(rows))
@@ -264,35 +322,43 @@ func (d Downloader) fetchQBTorrentsByProxy() ([]TorrentSnapshot, error) {
 			Size:        toInt64Any(row["size"]),
 			Progress:    progress,
 			State:       formatTorrentState(toString(row["state"], "")),
+			RawState:    strings.TrimSpace(toString(row["state"], "")),
 			Trackers:    trackers,
 			Comment:     strings.TrimSpace(toString(row["comment"], "")),
 			Group:       group,
+			Tags:        splitCSV(toString(row["tags"], "")),
 			Seeders:     seeders,
+			AddedOn:     toInt64Any(row["added_on"]),
+			Ratio:       toFloat64(row["ratio"]),
+			NumComplete: toInt64Any(row["num_complete"]),
+			UpSpeed:     toInt64Any(row["upspeed"]),
 			Uploaded:    toInt64Any(row["uploaded"]),
 		})
 	}
-	return result, nil
+	// 剩余空间走代理的 stats 接口（代理已登录同一台 qB，顺带返回 server_state 里的磁盘余量）。
+	freeBytes := d.fetchProxyFreeSpace(proxyIP, proxyPort, originPort)
+	return result, freeBytes, nil
 }
 
-func (d Downloader) fetchQBTorrents() ([]TorrentSnapshot, error) {
+func (d Downloader) fetchQBTorrents() ([]TorrentSnapshot, int64, error) {
 	client, err := newQBClient(d)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	if err := client.Login(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	params := url.Values{}
 	params.Set("filter", "all")
 	body, err := client.Get("torrents/info", params)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	rows := make([]map[string]any, 0)
 	if err := json.Unmarshal(body, &rows); err != nil {
-		return nil, fmt.Errorf("qB 种子列表解析失败: %w", err)
+		return nil, 0, fmt.Errorf("qB 种子列表解析失败: %w", err)
 	}
 
 	result := make([]TorrentSnapshot, 0, len(rows))
@@ -327,10 +393,16 @@ func (d Downloader) fetchQBTorrents() ([]TorrentSnapshot, error) {
 			Size:        toInt64Any(row["size"]),
 			Progress:    progress,
 			State:       formatTorrentState(toString(row["state"], "")),
+			RawState:    strings.TrimSpace(toString(row["state"], "")),
 			Trackers:    trackers,
 			Comment:     strings.TrimSpace(toString(row["comment"], "")),
 			Group:       group,
+			Tags:        splitCSV(toString(row["tags"], "")),
 			Seeders:     seeders,
+			AddedOn:     toInt64Any(row["added_on"]),
+			Ratio:       toFloat64(row["ratio"]),
+			NumComplete: toInt64Any(row["num_complete"]),
+			UpSpeed:     toInt64Any(row["upspeed"]),
 			Uploaded:    toInt64Any(row["uploaded"]),
 		})
 	}
@@ -340,7 +412,29 @@ func (d Downloader) fetchQBTorrents() ([]TorrentSnapshot, error) {
 	// 种子逐个调用 torrents/properties 补齐，避免非代理同步解析不到详情地址。
 	fillQBComments(client, result)
 
-	return result, nil
+	// 同一个已登录会话顺手取磁盘余量：同步流程本来就要展示它，再单独登录一次没必要。
+	return result, fetchQBMainDataFreeSpace(client), nil
+}
+
+// fetchQBMainDataFreeSpace 从 sync/maindata 的 server_state 读取下载目录所在磁盘剩余空间。
+// 参数/返回：client 为已登录的 qB 客户端；取不到时返回 0（不视为错误，只是未知）。
+// 失败场景：请求失败或响应缺字段时返回 0。
+// 副作用：会向 qB 发起一次 sync/maindata 请求。
+func fetchQBMainDataFreeSpace(client *qbClient) int64 {
+	if client == nil {
+		return 0
+	}
+	body, err := client.Get("sync/maindata", nil)
+	if err != nil {
+		logx.Warnf(torrentFetchLogModule, "读取 qB 磁盘剩余空间失败 err=%v", err)
+		return 0
+	}
+	data := map[string]any{}
+	if err := json.Unmarshal(body, &data); err != nil {
+		logx.Warnf(torrentFetchLogModule, "解析 qB 主数据失败 err=%v", err)
+		return 0
+	}
+	return toInt64Any(toMap(data["server_state"])["free_space_on_disk"])
 }
 
 // fillQBComments 为 comment 为空的种子逐个调用 torrents/properties 补齐 comment。
@@ -426,7 +520,7 @@ func fillQBComments(client *qbClient, snapshots []TorrentSnapshot) {
 	)
 }
 
-func (d Downloader) fetchTransmissionTorrents() ([]TorrentSnapshot, error) {
+func (d Downloader) fetchTransmissionTorrents() ([]TorrentSnapshot, int64, error) {
 	client := newTransmissionClient(d)
 	response, err := client.Call("torrent-get", map[string]any{
 		"fields": []string{
@@ -446,7 +540,7 @@ func (d Downloader) fetchTransmissionTorrents() ([]TorrentSnapshot, error) {
 		},
 	})
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	args := toMap(response["arguments"])
@@ -471,21 +565,82 @@ func (d Downloader) fetchTransmissionTorrents() ([]TorrentSnapshot, error) {
 		statusText := transmissionStatusText(int(toInt64Any(row["status"])))
 
 		result = append(result, TorrentSnapshot{
-			Hash:     hash,
-			Name:     name,
-			SavePath: strings.TrimSpace(toString(row["downloadDir"], "")),
-			Size:     size,
-			Progress: normalizeProgressPercent(row["percentDone"]),
-			State:    formatTorrentState(statusText),
-			Trackers: trackers,
-			Comment:  strings.TrimSpace(toString(row["comment"], "")),
-			Group:    group,
-			Seeders:  toInt64Any(row["peersGettingFromUs"]),
-			Uploaded: toInt64Any(row["uploadedEver"]),
+			Hash:        hash,
+			Name:        name,
+			SavePath:    strings.TrimSpace(toString(row["downloadDir"], "")),
+			Size:        size,
+			Progress:    normalizeProgressPercent(row["percentDone"]),
+			State:       formatTorrentState(statusText),
+			RawState:    statusText,
+			Trackers:    trackers,
+			Comment:     strings.TrimSpace(toString(row["comment"], "")),
+			Group:       group,
+			Tags:        splitCSV(row["labels"]),
+			Seeders:     toInt64Any(row["peersGettingFromUs"]),
+			AddedOn:     toInt64Any(row["addedDate"]),
+			Ratio:       toFloat64(row["uploadRatio"]),
+			NumComplete: transmissionSeederCount(row),
+			UpSpeed:     toInt64Any(row["rateUpload"]),
+			Uploaded:    toInt64Any(row["uploadedEver"]),
 		})
 	}
 
-	return result, nil
+	// 会话级信息里有下载目录剩余空间，同一连接顺带取，取不到不影响种子列表。
+	freeBytes := int64(0)
+	if session, sessionErr := client.Call("session-get", map[string]any{"fields": []string{"download-dir-free-space"}}); sessionErr == nil {
+		arguments := toMap(session["arguments"])
+		freeBytes = toInt64Any(arguments["download-dir-free-space"])
+		if freeBytes <= 0 {
+			freeBytes = toInt64Any(arguments["downloadDirFreeSpace"])
+		}
+	}
+
+	return result, freeBytes, nil
+}
+
+// splitCSV 把「逗号分隔的标签串」或数组型标签（Transmission labels）解析为去空的标签列表。
+// 参数/返回：value 支持 string / []string / []any；无法识别时返回 nil。
+// 失败场景：不返回错误，非法输入按空列表处理。
+// 副作用：无。
+func splitCSV(value any) []string {
+	switch typed := value.(type) {
+	case string:
+		parts := strings.Split(typed, ",")
+		result := make([]string, 0, len(parts))
+		for _, part := range parts {
+			if item := strings.TrimSpace(part); item != "" {
+				result = append(result, item)
+			}
+		}
+		if len(result) == 0 {
+			return nil
+		}
+		return result
+	case []string:
+		result := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if trimmed := strings.TrimSpace(item); trimmed != "" {
+				result = append(result, trimmed)
+			}
+		}
+		if len(result) == 0 {
+			return nil
+		}
+		return result
+	case []any:
+		result := make([]string, 0, len(typed))
+		for _, item := range typed {
+			if trimmed := strings.TrimSpace(toString(item, "")); trimmed != "" {
+				result = append(result, trimmed)
+			}
+		}
+		if len(result) == 0 {
+			return nil
+		}
+		return result
+	default:
+		return nil
+	}
 }
 
 func firstCSVItem(value string) string {
@@ -520,6 +675,20 @@ func firstLabel(raw any) string {
 		}
 	}
 	return ""
+}
+
+// transmissionSeederCount 取 Transmission 首个 tracker 的 seederCount，作为「当前完整种子数」。
+// 参数/返回：row 为 torrents/get 返回的单条记录；无 tracker 统计时返回 0。
+// 失败场景：不返回错误。
+// 副作用：无。
+func transmissionSeederCount(row map[string]any) int64 {
+	for _, item := range toSlice(row["trackerStats"]) {
+		stats := toMap(item)
+		if count := toInt64Any(stats["seederCount"]); count > 0 {
+			return count
+		}
+	}
+	return 0
 }
 
 func extractTransmissionTrackers(row map[string]any) []string {

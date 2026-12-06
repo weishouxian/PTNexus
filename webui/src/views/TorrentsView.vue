@@ -89,6 +89,17 @@
               <el-button type="primary" @click="openFilterDialog" plain class="filter-trigger">
                 筛选
               </el-button>
+              <!-- 清空筛选项：一键清掉弹窗里的站点/路径/状态/标签/做种数/最后发种时间等全部条件 -->
+              <el-button
+                v-if="activeFilterCount > 0"
+                type="danger"
+                plain
+                class="filter-trigger"
+                :title="`清空全部筛选项（当前 ${activeFilterCount} 项生效）`"
+                @click="clearAllFilters"
+              >
+                清空筛选({{ activeFilterCount }})
+              </el-button>
               <!-- 顶栏刷新在该页已收起，刷新按钮挪到这里，紧挨筛选按钮 -->
               <el-button
                 type="success"
@@ -102,6 +113,40 @@
             </span>
       </div>
     </div>
+
+    <!-- 最近一次获取下载器数据的时间与各下载器磁盘余量（跟随顶部下载器选择） -->
+    <div class="sync-meta-bar">
+      <span class="sync-meta-label">最近获取下载器数据：</span>
+      <span class="sync-meta-time">{{ syncMetaTimeText }}</span>
+      <span
+        v-for="item in visibleSyncMetaDownloaders"
+        :key="item.id"
+        class="sync-meta-space"
+        :title="item.error || ''"
+      >
+        <span class="sync-meta-name">{{ item.name }}</span>
+        <span>剩余</span>
+        <b :class="{ 'space-warning': isLowSpace(item) }">
+          {{ item.free_bytes > 0 ? formatBytes(item.free_bytes) : '未知' }}
+        </b>
+      </span>
+    </div>
+
+    <!-- 顶部工具栏分页：和底部共用同一套分页状态 -->
+    <el-pagination
+      v-if="totalTorrents > 0"
+      class="glass-pagination top-pagination"
+      style="justify-content: flex-end"
+      v-model:current-page="currentPage"
+      v-model:page-size="pageSize"
+      :page-sizes="[5, 10, 20, 50, 100, 1000]"
+      :total="totalTorrents"
+      layout="total, sizes, prev, pager, next, jumper"
+      size="small"
+      @size-change="handleSizeChange"
+      @current-change="handleCurrentChange"
+      background
+    />
 
     <!-- [修改] 使用 v-if 确保在加载设置后再渲染表格 -->
     <el-table
@@ -612,7 +657,7 @@
               size="small"
               @click.stop="deleteTorrentRow(scope.row)"
               :loading="deletingRowHash === scope.row.hash"
-              :disabled="!scope.row.hash || deletingRowHash !== ''"
+              :disabled="!scope.row.hash || deletingRowHash !== '' || batchDeleting"
             >
               删除
             </el-button>
@@ -625,6 +670,16 @@
       <span>已选择 {{ selectedRows.length }} 项</span>
       <el-button type="success" @click="openBatchPublishDialog" plain size="small">
         批量发种
+      </el-button>
+      <el-button
+        type="danger"
+        @click="batchDeleteTorrents"
+        :loading="batchDeleting"
+        :disabled="batchDeleting"
+        plain
+        size="small"
+      >
+        批量删除
       </el-button>
       <el-button @click="clearSelection" plain size="small">取消选择</el-button>
     </div>
@@ -838,6 +893,102 @@
           </div>
           <div v-else class="tag-empty-hint">
             暂无可筛选的标签（种子还没有带标签的发种参数）
+          </div>
+          <el-divider content-position="left">做种数</el-divider>
+          <div class="range-filter-row">
+            <div class="range-filter-inputs">
+              <el-input
+                v-model="tempFilters.minSiteCount"
+                type="number"
+                min="0"
+                step="1"
+                clearable
+                placeholder="最少"
+                class="range-number-input"
+              />
+              <span class="range-filter-separator">~</span>
+              <el-input
+                v-model="tempFilters.maxSiteCount"
+                type="number"
+                min="0"
+                step="1"
+                clearable
+                placeholder="最多"
+                class="range-number-input"
+              />
+              <span class="range-filter-hint"
+                >留空表示不限；做种数 = 该种子已做种的站点数</span
+              >
+            </div>
+            <div v-if="hasSiteCountFilter" class="range-filter-clear">
+              <el-tag type="info" size="default" effect="plain"
+                >做种数: {{ siteCountFilterSummary }}</el-tag
+              >
+              <el-button
+                type="danger"
+                link
+                style="padding: 0; margin-left: 5px"
+                @click="clearSiteCountFilter"
+                >清除</el-button
+              >
+            </div>
+          </div>
+          <el-divider content-position="left">最后发种时间</el-divider>
+          <div class="range-filter-row">
+            <div class="range-filter-inputs">
+              <el-select
+                v-model="tempFilters.lastPublishPreset"
+                placeholder="不限"
+                class="last-publish-preset"
+              >
+                <el-option label="不限" value="" />
+                <el-option
+                  v-for="item in LAST_PUBLISH_PRESETS"
+                  :key="item.value"
+                  :label="item.label"
+                  :value="item.value"
+                />
+                <el-option label="X 天前" value="x" />
+                <el-option label="自定义日期" value="custom" />
+              </el-select>
+              <template v-if="tempFilters.lastPublishPreset === 'x'">
+                <el-input
+                  v-model="tempFilters.lastPublishDays"
+                  type="number"
+                  min="1"
+                  step="1"
+                  placeholder="天数"
+                  class="last-publish-days"
+                />
+                <span class="range-filter-hint">天前</span>
+              </template>
+              <el-date-picker
+                v-if="tempFilters.lastPublishPreset === 'custom'"
+                v-model="customLastPublishRange"
+                type="daterange"
+                unlink-panels
+                range-separator="至"
+                start-placeholder="开始日期"
+                end-placeholder="结束日期"
+                value-format="YYYY-MM-DD"
+                class="last-publish-range"
+              />
+              <span class="range-filter-hint"
+                >选「N 天前」= 只看 N 天前及更早发过种（含失败）的种子</span
+              >
+            </div>
+            <div v-if="hasLastPublishFilter" class="range-filter-clear">
+              <el-tag type="info" size="default" effect="plain"
+                >最后发种: {{ lastPublishFilterSummary }}</el-tag
+              >
+              <el-button
+                type="danger"
+                link
+                style="padding: 0; margin-left: 5px"
+                @click="clearLastPublishFilter"
+                >清除</el-button
+              >
+            </div>
           </div>
         </div>
         <div class="filter-card-footer">
@@ -1266,6 +1417,9 @@ interface SiteStatus {
   is_target: boolean
   can_publish: boolean
 }
+/** 「最后发种时间」快捷范围：'' 不限；1d/2d/3d 表示 N 天前及更早；x 自定义天数；custom 自定义日期区间 */
+type LastPublishPreset = '' | '1d' | '2d' | '3d' | 'x' | 'custom'
+
 interface ActiveFilters {
   paths: string[]
   states: string[]
@@ -1279,6 +1433,15 @@ interface ActiveFilters {
   sourceFilters: string[]
   /** 筛选弹窗：按种子发布参数里的标签筛选（多选之间 OR） */
   tags: string[]
+  /** 筛选弹窗：做种数（该种子已做种的站点数）范围，空串表示该端不限 */
+  minSiteCount: string
+  maxSiteCount: string
+  /** 筛选弹窗：最后发种时间范围（快捷范围 + 自定义天数/日期区间） */
+  lastPublishPreset: LastPublishPreset
+  /** 自定义天数（preset 为 x 时生效）：只看 N 天前及更早发过种的种子 */
+  lastPublishDays: string
+  lastPublishFrom: string
+  lastPublishTo: string
 }
 interface PathNode {
   path: string
@@ -1301,6 +1464,8 @@ const selectedRows = ref<Torrent[]>([])
 const batchPublishDialogVisible = ref(false)
 const batchPublishTargetSite = ref('')
 const batchPublishLoading = ref(false)
+// 批量删除状态：请求期间锁住按钮，避免重复提交导致同一批 hash 被删两次。
+const batchDeleting = ref(false)
 
 // 批量获取数据相关
 const batchFetchDialogVisible = ref(false)
@@ -1354,6 +1519,8 @@ const syncDownloadersAndReload = async (
     loading.value = false
     emitGlobalRefreshLoading(false)
     syncingDownloaderData.value = false
+    // 同步结束后刷新「最近获取时间 + 磁盘余量」，与表格数据保持同一份结果。
+    void fetchSyncMeta()
   }
 
   return outcome
@@ -1430,8 +1597,157 @@ const activeFilters = reactive<ActiveFilters>({
   mediumFilters: [],
   sourceFilters: [],
   tags: [],
+  minSiteCount: '',
+  maxSiteCount: '',
+  lastPublishPreset: '',
+  lastPublishDays: '',
+  lastPublishFrom: '',
+  lastPublishTo: '',
 })
 const tempFilters = reactive<ActiveFilters>({ ...activeFilters })
+
+// ── 「最后发种时间」快捷范围 ──
+// 语义：N 天前 = 只看「N 天前及更早」发过种的种子（最后发种时间 ≤ 当前时间 − N 天）。
+// 快捷范围存相对值，每次请求时再换算成绝对时间，避免设置里存下来的时间过期。
+const LAST_PUBLISH_PRESETS: Array<{ value: LastPublishPreset; label: string }> = [
+  { value: '1d', label: '1 天前' },
+  { value: '2d', label: '2 天前' },
+  { value: '3d', label: '3 天前' },
+]
+
+const pad2 = (value: number) => String(value).padStart(2, '0')
+
+// 转成后端统一的时间格式（与列表「添加时间」一致）。
+const formatDateTimeValue = (date: Date) =>
+  `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
+
+// 做种数输入框转数字：空串或非法值统一按 -1（该端不限）处理。
+const parseSiteCount = (raw: string): number => {
+  const trimmed = String(raw ?? '').trim()
+  if (trimmed === '') return -1
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed < 0) return -1
+  return Math.floor(parsed)
+}
+
+// 自定义天数转数字：空串或非法值返回 -1（不生效）。
+const parsePublishDays = (raw: string): number => {
+  const trimmed = String(raw ?? '').trim()
+  if (trimmed === '') return -1
+  const parsed = Number(trimmed)
+  if (!Number.isFinite(parsed) || parsed <= 0) return -1
+  return Math.floor(parsed)
+}
+
+// 把「最后发种时间」的快捷范围换算成绝对区间；空串表示该端不限。
+// 「N 天前」= 只看 N 天前及更早发过种的种子，因此只给上限（to）。
+const resolveLastPublishRange = (): { from: string; to: string } => {
+  const preset = activeFilters.lastPublishPreset
+  const now = Date.now()
+  const daysAgo = (days: number) => formatDateTimeValue(new Date(now - days * 24 * 3600 * 1000))
+  switch (preset) {
+    case '1d':
+      return { from: '', to: daysAgo(1) }
+    case '2d':
+      return { from: '', to: daysAgo(2) }
+    case '3d':
+      return { from: '', to: daysAgo(3) }
+    case 'x': {
+      const days = parsePublishDays(activeFilters.lastPublishDays)
+      return days > 0 ? { from: '', to: daysAgo(days) } : { from: '', to: '' }
+    }
+    case 'custom':
+      return {
+        from: activeFilters.lastPublishFrom ? `${activeFilters.lastPublishFrom} 00:00:00` : '',
+        to: activeFilters.lastPublishTo ? `${activeFilters.lastPublishTo} 23:59:59` : '',
+      }
+    default:
+      return { from: '', to: '' }
+  }
+}
+
+// 自定义日期区间（el-date-picker 的 v-model），与 lastPublishFrom/To 双向同步。
+const customLastPublishRange = computed<string[] | null>({
+  get: () => {
+    if (!tempFilters.lastPublishFrom || !tempFilters.lastPublishTo) return null
+    return [tempFilters.lastPublishFrom, tempFilters.lastPublishTo]
+  },
+  set: (value) => {
+    tempFilters.lastPublishFrom = value?.[0] || ''
+    tempFilters.lastPublishTo = value?.[1] || ''
+  },
+})
+
+// 弹窗里的「做种数」摘要（如 3 ~ 5 / ≥ 3 / ≤ 5），为空表示未设置。
+const siteCountFilterSummary = computed(() => {
+  const min = parseSiteCount(tempFilters.minSiteCount)
+  const max = parseSiteCount(tempFilters.maxSiteCount)
+  if (min < 0 && max < 0) return ''
+  if (min >= 0 && max >= 0) return `${min} ~ ${max}`
+  return min >= 0 ? `≥ ${min}` : `≤ ${max}`
+})
+const hasSiteCountFilter = computed(() => siteCountFilterSummary.value !== '')
+
+// 弹窗里的「最后发种时间」摘要，为空表示未设置。
+const lastPublishFilterSummary = computed(() => {
+  const preset = tempFilters.lastPublishPreset
+  if (!preset) return ''
+  if (preset === 'x') {
+    const days = parsePublishDays(tempFilters.lastPublishDays)
+    return days > 0 ? `${days} 天前及更早` : '自定义天数（未填）'
+  }
+  if (preset === 'custom') {
+    if (!tempFilters.lastPublishFrom && !tempFilters.lastPublishTo) return '自定义（未选日期）'
+    return `${tempFilters.lastPublishFrom || '不限'} 至 ${tempFilters.lastPublishTo || '不限'}`
+  }
+  return `${LAST_PUBLISH_PRESETS.find((item) => item.value === preset)?.label || ''}及更早`
+})
+const hasLastPublishFilter = computed(() => lastPublishFilterSummary.value !== '')
+
+// 顶部「清空筛选」按钮上显示的条件数量（按区块计数，同一区块多项算 1 项）。
+const activeFilterCount = computed(() => {
+  const filters = activeFilters
+  const groups: boolean[] = [
+    filters.paths.length > 0,
+    filters.states.length > 0,
+    filters.sourceDataStatuses.length > 0,
+    filters.existSiteNames.length > 0,
+    filters.notExistSiteNames.length > 0,
+    filters.typeFilters.length > 0,
+    filters.mediumFilters.length > 0,
+    filters.sourceFilters.length > 0,
+    filters.tags.length > 0,
+    parseSiteCount(filters.minSiteCount) >= 0 || parseSiteCount(filters.maxSiteCount) >= 0,
+    filters.lastPublishPreset === 'custom'
+      ? Boolean(filters.lastPublishFrom || filters.lastPublishTo)
+      : filters.lastPublishPreset === 'x'
+        ? parsePublishDays(filters.lastPublishDays) > 0
+        : Boolean(filters.lastPublishPreset),
+  ]
+  return groups.filter(Boolean).length
+})
+
+// 组装 /api/data 的筛选参数：列表与「IYUU 批量查询」共用同一套口径，避免两处漏字段。
+const buildFilterQueryParams = () => {
+  const lastPublish = resolveLastPublishRange()
+  return {
+    existSiteNames: JSON.stringify(activeFilters.existSiteNames),
+    notExistSiteNames: JSON.stringify(activeFilters.notExistSiteNames),
+    path_filters: JSON.stringify(activeFilters.paths || []),
+    state_filters: JSON.stringify(activeFilters.states),
+    source_data_status_filters: JSON.stringify(activeFilters.sourceDataStatuses),
+    downloader_filters: JSON.stringify(activeFilters.downloaderIds),
+    type_filters: JSON.stringify(activeFilters.typeFilters),
+    medium_filters: JSON.stringify(activeFilters.mediumFilters),
+    source_filters: JSON.stringify(activeFilters.sourceFilters),
+    tag_filters: JSON.stringify(activeFilters.tags),
+    // 做种数范围：-1 表示该端不限；最后发种时间由快捷范围换算成绝对区间（闭区间）。
+    min_site_count: String(parseSiteCount(activeFilters.minSiteCount)),
+    max_site_count: String(parseSiteCount(activeFilters.maxSiteCount)),
+    last_publish_from: lastPublish.from,
+    last_publish_to: lastPublish.to,
+  }
+}
 
 // 站点筛选模式相关
 const siteFilterMode = ref<'exist' | 'not-exist'>('exist')
@@ -1896,6 +2212,12 @@ const buildCurrentUiSettings = () => ({
     mediumFilters: [...activeFilters.mediumFilters],
     sourceFilters: [...activeFilters.sourceFilters],
     tags: [...activeFilters.tags],
+    minSiteCount: activeFilters.minSiteCount,
+    maxSiteCount: activeFilters.maxSiteCount,
+    lastPublishPreset: activeFilters.lastPublishPreset,
+    lastPublishDays: activeFilters.lastPublishDays,
+    lastPublishFrom: activeFilters.lastPublishFrom,
+    lastPublishTo: activeFilters.lastPublishTo,
   },
   visible_columns: [...visibleColumns.value],
   columns_version: TORRENTS_COLUMNS_VERSION,
@@ -1958,6 +2280,25 @@ const loadUiSettings = async (forceRefresh = false) => {
       // 兼容旧设置：早期版本没有「标签」筛选
       if (!Array.isArray(activeFilters.tags)) {
         activeFilters.tags = []
+      }
+      // 兼容旧设置：早期版本没有「做种数 / 最后发种时间」筛选
+      if (typeof activeFilters.minSiteCount !== 'string') {
+        activeFilters.minSiteCount = ''
+      }
+      if (typeof activeFilters.maxSiteCount !== 'string') {
+        activeFilters.maxSiteCount = ''
+      }
+      if (typeof activeFilters.lastPublishPreset !== 'string') {
+        activeFilters.lastPublishPreset = ''
+      }
+      if (typeof activeFilters.lastPublishDays !== 'string') {
+        activeFilters.lastPublishDays = ''
+      }
+      if (typeof activeFilters.lastPublishFrom !== 'string') {
+        activeFilters.lastPublishFrom = ''
+      }
+      if (typeof activeFilters.lastPublishTo !== 'string') {
+        activeFilters.lastPublishTo = ''
       }
       // 兼容旧的数据结构
       // 注意：TypeScript类型检查会报错，因为这些属性已不存在于接口定义中
@@ -2027,6 +2368,56 @@ const buildPathTree = (paths: string[]): PathNode[] => {
   return root
 }
 
+// 「最近一次获取下载器数据」的时间与各下载器磁盘余量：由后端同步流程写入，
+// 这里只读展示，不在前端另行探测下载器。
+interface DownloaderSyncMetaItem {
+  id: string
+  name: string
+  free_bytes: number
+  // 各台下载器按自己的频率同步，时间可能各不相同。
+  synced_at?: string
+  error?: string
+}
+
+const syncMeta = ref<{ synced_at: string; downloaders: DownloaderSyncMetaItem[] }>({
+  synced_at: '',
+  downloaders: [],
+})
+
+// 头部只展示「顶部菜单当前选中的下载器」；未选择（全部）时展示全部。
+const visibleSyncMetaDownloaders = computed(() => {
+  const selectedId = (globalDownloader.selectedDownloaderId || '').trim()
+  const list = syncMeta.value.downloaders
+  if (!selectedId) return list
+  return list.filter((item) => item.id === selectedId)
+})
+
+// 时间同样跟随选择：选中单台时用该台自己的同步时间，否则用全局最近一次。
+const syncMetaTimeText = computed(() => {
+  const selectedId = (globalDownloader.selectedDownloaderId || '').trim()
+  if (!selectedId) return syncMeta.value.synced_at || '尚未获取'
+  const target = syncMeta.value.downloaders.find((item) => item.id === selectedId)
+  return target?.synced_at || '尚未获取'
+})
+
+// 剩余空间低于该值时标黄提示（下载器所在磁盘快满了，加种会失败）。
+const LOW_SPACE_BYTES = 100 * 1024 ** 3
+
+const isLowSpace = (item: DownloaderSyncMetaItem) =>
+  item.free_bytes > 0 && item.free_bytes < LOW_SPACE_BYTES
+
+const fetchSyncMeta = async () => {
+  try {
+    const { data } = await axios.get('/api/downloader_sync_meta')
+    syncMeta.value = {
+      synced_at: typeof data?.synced_at === 'string' ? data.synced_at : '',
+      downloaders: Array.isArray(data?.downloaders) ? data.downloaders : [],
+    }
+  } catch (e) {
+    console.warn('获取下载器同步信息失败:', e)
+  }
+}
+
 // 从缓存或API加载下载器列表
 const fetchDownloadersList = async (forceRefresh = false) => {
   try {
@@ -2057,16 +2448,7 @@ const fetchDataWithoutLoadingControl = async () => {
       nameSearch: nameSearch.value,
       sortProp: currentSort.value.prop || 'size',
       sortOrder: currentSort.value.order || 'descending',
-      existSiteNames: JSON.stringify(activeFilters.existSiteNames),
-      notExistSiteNames: JSON.stringify(activeFilters.notExistSiteNames),
-      path_filters: JSON.stringify(activeFilters.paths || []),
-      state_filters: JSON.stringify(activeFilters.states),
-      source_data_status_filters: JSON.stringify(activeFilters.sourceDataStatuses),
-      downloader_filters: JSON.stringify(activeFilters.downloaderIds),
-      type_filters: JSON.stringify(activeFilters.typeFilters),
-      medium_filters: JSON.stringify(activeFilters.mediumFilters),
-      source_filters: JSON.stringify(activeFilters.sourceFilters),
-      tag_filters: JSON.stringify(activeFilters.tags),
+      ...buildFilterQueryParams(),
     })
 
     const response = await axios.get(`/api/data?${params.toString()}`)
@@ -2514,22 +2896,115 @@ const handleSelectionChange = (selection: Torrent[]) => {
   selectedRows.value = selection
 }
 
-const checkSelectable = (row: Torrent) => {
-  return row.progress >= 100
-}
+// 勾选口径：任意状态的种子都可勾选，批量删除需要能处理未完成/卡住的任务；
+// 批量发种对「未下载完成」的过滤改在 openBatchPublishDialog 内完成。
+const checkSelectable = () => true
 
 const clearSelection = () => {
   tableRef.value?.clearSelection()
   selectedRows.value = []
 }
 
+// 批量发种只接受已下载完成的种子：未完成的从选择里剔除并提示，避免入队后被发布方拒收。
 const openBatchPublishDialog = () => {
   if (selectedRows.value.length === 0) {
     ElMessage.warning('请先选择要批量发种的种子')
     return
   }
+  const unfinished = selectedRows.value.filter((row) => row.progress < 100)
+  if (unfinished.length > 0) {
+    unfinished.forEach((row) => tableRef.value?.toggleRowSelection(row, false))
+    ElMessage.info(`已排除 ${unfinished.length} 项未下载完成的种子`)
+  }
+  if (selectedRows.value.length === 0) {
+    ElMessage.warning('选中的种子都未下载完成，无法批量发种')
+    return
+  }
   batchPublishTargetSite.value = ''
   batchPublishDialogVisible.value = true
+}
+
+// 批量删除：把选中行（含聚合行）的全部 hash 汇总后一次性下发给后端。
+// 后端按「名称+大小」内容组扩展，因此同名同大小的隐藏副本会一并清理。
+const batchDeleteTorrents = async () => {
+  if (selectedRows.value.length === 0) {
+    ElMessage.warning('请先选择要删除的种子')
+    return
+  }
+  if (batchDeleting.value) return
+
+  const hashes = Array.from(
+    new Set(
+      selectedRows.value
+        .flatMap((row) => [...(row.hashes || []), row.hash || ''])
+        .map((hash) => (hash || '').trim())
+        .filter(Boolean),
+    ),
+  )
+  if (hashes.length === 0) {
+    ElMessage.warning('选中的种子缺少 hash，无法删除')
+    return
+  }
+
+  const rowCount = selectedRows.value.length
+  let deleteFiles = false
+  try {
+    await ElMessageBox.confirm(
+      `确定要删除选中的 ${rowCount} 项种子吗？“删除记录和文件”会删除本系统已记录的全部下载器任务与文件（含同名同大小的隐藏残留记录）；若该下载器在设置中开启了“删除前核对副本”，未同步入库的副本也会一并删除。发布队列里这些种子尚未执行的任务会一并取消。`,
+      '批量删除种子',
+      {
+        confirmButtonText: '删除记录和文件',
+        cancelButtonText: '只删除记录',
+        distinguishCancelAndClose: true,
+        type: 'warning',
+        closeOnClickModal: false,
+      },
+    )
+    deleteFiles = true
+  } catch (error: unknown) {
+    if (error === 'cancel') {
+      deleteFiles = false
+    } else {
+      return
+    }
+  }
+
+  batchDeleting.value = true
+  try {
+    const response = await axios.post('/api/data/delete', {
+      hashes,
+      delete_files: deleteFiles,
+    })
+    const result = response.data as {
+      success?: boolean
+      message?: string
+      error?: string
+      file_delete_errors?: string[]
+    }
+    if (result.success) {
+      ElMessage.success(result.message || `已删除 ${rowCount} 项种子`)
+      clearSelection()
+    } else {
+      const failures = Array.isArray(result.file_delete_errors) ? result.file_delete_errors : []
+      const detail = failures.length > 0
+        ? `（${failures.slice(0, 3).join('；')}${failures.length > 3 ? ' 等' : ''}）`
+        : ''
+      ElMessage.error(`${result.error || '批量删除失败'}${detail}`)
+    }
+    // 无论成功与否都刷新一次：部分下载器失败时数据库可能已删掉部分记录，需要以服务端为准。
+    await fetchData()
+  } catch (error: unknown) {
+    const message = axios.isAxiosError(error)
+      ? ((error.response?.data as { message?: string; error?: string } | undefined)?.message ||
+        (error.response?.data as { error?: string } | undefined)?.error ||
+        error.message)
+      : error instanceof Error
+        ? error.message
+        : '网络错误'
+    ElMessage.error(message)
+  } finally {
+    batchDeleting.value = false
+  }
 }
 
 const executeBatchPublish = async () => {
@@ -2934,16 +3409,7 @@ const triggerIYUUQueryForFiltered = async () => {
       nameSearch: nameSearch.value,
       sortProp: currentSort.value.prop || 'size',
       sortOrder: currentSort.value.order || 'descending',
-      existSiteNames: JSON.stringify(activeFilters.existSiteNames),
-      notExistSiteNames: JSON.stringify(activeFilters.notExistSiteNames),
-      path_filters: JSON.stringify(activeFilters.paths || []),
-      state_filters: JSON.stringify(activeFilters.states),
-      source_data_status_filters: JSON.stringify(activeFilters.sourceDataStatuses),
-      downloader_filters: JSON.stringify(activeFilters.downloaderIds),
-      type_filters: JSON.stringify(activeFilters.typeFilters),
-      medium_filters: JSON.stringify(activeFilters.mediumFilters),
-      source_filters: JSON.stringify(activeFilters.sourceFilters),
-      tag_filters: JSON.stringify(activeFilters.tags),
+      ...buildFilterQueryParams(),
     })
 
     const listResp = await axios.get(`/api/data?${params.toString()}`)
@@ -3077,15 +3543,34 @@ const applyFilters = async () => {
   saveUiSettings()
 }
 
-// 清除筛选条件
+// 把「筛选弹窗」里的条件重置为无筛选状态（不含顶部独立下拉的类型/媒介/地区）。
+const resetDialogFilterValues = (filters: ActiveFilters) => {
+  filters.paths = []
+  filters.states = []
+  filters.sourceDataStatuses = []
+  filters.existSiteNames = []
+  filters.notExistSiteNames = []
+  filters.tags = []
+  filters.minSiteCount = ''
+  filters.maxSiteCount = ''
+  filters.lastPublishPreset = ''
+  filters.lastPublishDays = ''
+  filters.lastPublishFrom = ''
+  filters.lastPublishTo = ''
+}
+
+// 把全部筛选条件重置为无筛选状态（弹窗条件 + 顶部下拉）。
+const resetFilterValues = (filters: ActiveFilters) => {
+  resetDialogFilterValues(filters)
+  filters.typeFilters = []
+  filters.mediumFilters = []
+  filters.sourceFilters = []
+}
+
+// 清除筛选条件（弹窗内「清除筛选」）：只清弹窗里的临时条件，仍需点「确认」才生效。
 const clearFilters = () => {
-  // 重置临时筛选条件
-  tempFilters.paths = []
-  tempFilters.states = []
-  tempFilters.sourceDataStatuses = []
-  tempFilters.existSiteNames = []
-  tempFilters.notExistSiteNames = []
-  tempFilters.tags = []
+  // 重置临时筛选条件（顶部下拉的条件由顶部自己的清空入口负责）
+  resetDialogFilterValues(tempFilters)
 
   // 重置站点筛选模式
   siteFilterMode.value = 'exist'
@@ -3097,6 +3582,37 @@ const clearFilters = () => {
   if (pathTreeRef.value) {
     pathTreeRef.value.setCheckedKeys([], false)
   }
+}
+
+// 顶部「清空筛选」：清掉全部筛选项（含顶部下拉）并立即刷新列表。
+// 名称搜索是独立的搜索框，不在清空范围内。
+const clearAllFilters = async () => {
+  resetFilterValues(activeFilters)
+  resetFilterValues(tempFilters)
+  siteFilterMode.value = 'exist'
+  siteSearch.value = ''
+  if (pathTreeRef.value) {
+    pathTreeRef.value.setCheckedKeys([], false)
+  }
+  currentPage.value = 1
+  syncUiSettingsCache()
+  await fetchDataWithSpinner()
+  saveUiSettings()
+  ElMessage.success('已清空全部筛选项')
+}
+
+// 清除「做种数」范围
+const clearSiteCountFilter = () => {
+  tempFilters.minSiteCount = ''
+  tempFilters.maxSiteCount = ''
+}
+
+// 清除「最后发种时间」范围
+const clearLastPublishFilter = () => {
+  tempFilters.lastPublishPreset = ''
+  tempFilters.lastPublishDays = ''
+  tempFilters.lastPublishFrom = ''
+  tempFilters.lastPublishTo = ''
 }
 
 // 清除"存在于"站点筛选
@@ -3539,6 +4055,7 @@ onMounted(async () => {
     await Promise.all([fetchDownloadersList(false), fetchAllSitesStatus(false)])
     // 页面进入和普通查询只读数据库，不触发下载器同步。
     await fetchDataWithoutLoadingControl()
+    void fetchSyncMeta()
     if (isFirstVisit) torrentsViewState.setInitialized()
   } finally {
     loading.value = false
@@ -3607,6 +4124,8 @@ watch(
     syncDownloaderScope()
     currentPage.value = 1
     fetchDataWithSpinner()
+    // 头部「最近获取下载器数据」跟随选中下载器，切换后重新读一次快照。
+    void fetchSyncMeta()
     saveUiSettings()
   },
 )
@@ -4131,6 +4650,47 @@ watch(visibleColumns, () => {
   flex-wrap: wrap;
 }
 
+/* 顶部工具栏分页：比底部更紧凑，避免挤压表格高度 */
+.sync-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin: -4px 0 8px;
+  font-size: 12px;
+  color: #6b7280;
+}
+
+.sync-meta-time {
+  color: #303133;
+  font-weight: 600;
+}
+
+.sync-meta-space {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.sync-meta-name {
+  color: #606266;
+}
+
+.sync-meta-space b {
+  font-weight: 600;
+  color: #303133;
+}
+
+.sync-meta-space b.space-warning {
+  color: #e6a23c;
+}
+
+.top-pagination {
+  padding: 4px 8px;
+  margin-bottom: 8px;
+  flex: 0 0 auto;
+}
+
 :deep(.expanded-row > td) {
   background-color: #ecf5ff !important;
 }
@@ -4285,6 +4845,50 @@ watch(visibleColumns, () => {
 .tag-empty-hint {
   font-size: 13px;
   color: #909399;
+}
+
+/* 筛选弹窗的「做种数 / 最后发种时间」范围行 */
+.range-filter-row {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.range-filter-inputs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.range-number-input {
+  width: 110px;
+}
+
+.range-filter-separator {
+  color: #909399;
+}
+
+.range-filter-hint {
+  font-size: 12px;
+  color: #909399;
+}
+
+.range-filter-clear {
+  display: flex;
+  align-items: center;
+}
+
+.last-publish-preset {
+  width: 160px;
+}
+
+.last-publish-days {
+  width: 100px;
+}
+
+.last-publish-range {
+  width: 280px;
 }
 
 /* 分页器样式已移至 glass-morphism.css */

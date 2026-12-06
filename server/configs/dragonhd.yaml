@@ -1,0 +1,232 @@
+site_name: "龙之家"
+
+# 龙之家 (www.dragonhd.xyz) 发种映射配置 —— 标准 NexusPHP 站
+# 抓取来源: https://www.dragonhd.xyz/upload.php (2026-12-05，带登录态 cookie)
+# 表单: action=takeupload.php method=post enctype=multipart/form-data；文件字段 file
+# 关键差异:
+#   1) 六维度里**没有 source_sel / processing_sel**（站点不区分产地/来源性质），
+#      故 form_fields 不配 source/processing，mappings 也不配 source。
+#   2) 没有 `url` / `dburl` / `pt_gen` / `technical_info` 字段 —— 外链与影片参数只能写进简介，
+#      所以 MediaInfo 走 descr 内嵌（见 uploader/helpers.go 的 shouldInlineMediainfo 白名单）。
+#   3) 标签形态：既无 tags[] 数组也无一排独立命名 checkbox，站点不提供标签，故不配 tag。
+#   4) standard_sel 无 Other 选项，兜底取 1080p(5)；medium/codec/audio 都有 Other，兜底取 Other。
+# 匿名: NexusPHP 标准 uplver（anonymous.go 默认兜底，无需配置）
+
+upload_file_field: "file"
+
+form_fields:
+  category: "type"
+  medium: "medium_sel"
+  video_codec: "codec_sel"
+  audio_codec: "audiocodec_sel"
+  resolution: "standard_sel"
+  team: "team_sel"
+  name: "name"
+  small_descr: "small_descr"
+  description: "descr"
+
+source_parsers:
+  source_params:
+    type:
+      source_key: "类型"
+    medium:
+      source_key: "媒介"
+    video_codec:
+      source_key: "编码"
+    audio_codec:
+      source_key: "音频编码"
+    resolution:
+      source_key: "分辨率"
+    team:
+      source_key: "制作组"
+
+  # 龙之家详情页「基本信息」原文 → PTNexus 标准化值（站点分类/媒介标签取自 upload.php 的 option 文案）
+  standard_keys:
+    type:
+      "电影": "category.movie"
+      "Movies": "category.movie"
+      "剧集": "category.tv_series"
+      "TV Series": "category.tv_series"
+      "TV-Episode": "category.tv_series"
+      "TV Series/剧集": "category.tv_series"
+      "纪录片": "category.documentaries"
+      "Documentaries": "category.documentaries"
+      "动漫": "category.animation"
+      "Animations": "category.animation"
+      "综艺": "category.tv_shows"
+      "TV Shows": "category.tv_shows"
+      "MV": "category.mv"
+      "Music Videos": "category.mv"
+      "体育": "category.sports"
+      "Sports": "category.sports"
+      "音乐": "category.music"
+      "HQ Audio": "category.music"
+      "游戏": "category.game"
+      "Games": "category.game"
+      "其他": "category.other"
+      "Misc": "category.other"
+
+    medium:
+      "UHD": "medium.uhd_bluray"
+      "UHD Blu-ray": "medium.uhd_bluray"
+      "Blu-ray": "medium.bluray"
+      "Blu-ray DIY": "medium.bluray_diy"
+      "Remux": "medium.remux"
+      "Encode": "medium.encode"
+      "WEB-DL": "medium.webdl"
+      "DVD": "medium.dvd"
+      "HDTV": "medium.hdtv"
+      "CD/SACD": "medium.cd"
+      "CD": "medium.cd"
+      "SACD": "medium.sacd"
+      "Other": "medium.other"
+
+    video_codec:
+      "H.264(AVC)": "video.h264"
+      "H.264": "video.h264"
+      "x264": "video.h264"
+      "H.265(HEVC)": "video.h265"
+      "H.265": "video.h265"
+      "HEVC": "video.h265"
+      "x265": "video.h265"
+      "VC-1": "video.vc1"
+      "MPEG-2": "video.mpeg2"
+      "VP9": "video.vp9"
+      "AV1": "video.av1"
+      "Other": "video.other"
+
+    audio_codec:
+      "TrueHD Atmos": "audio.truehd_atmos"
+      "TrueHD": "audio.truehd"
+      "DTS-X": "audio.dtsx"
+      "DTS-HD MA": "audio.dts_hd_ma"
+      "DTS-HD HR": "audio.dts_hd_hr"
+      "DTS": "audio.dts"
+      "FLAC": "audio.flac"
+      "AAC": "audio.aac"
+      "DD/DD+/AC3": "audio.ac3"
+      "AC3": "audio.ac3"
+      "E-AC3": "audio.ddp"
+      "LPCM": "audio.lpcm"
+      "PCM": "audio.lpcm"
+      "MP3": "audio.mp3"
+      "OGG": "audio.ogg"
+      "APE": "audio.ape"
+      "WAV": "audio.wav"
+      "Other": "audio.other"
+
+    resolution:
+      "8K/4320p": "resolution.r4320p"
+      "4K/2160p": "resolution.r2160p"
+      "2160p": "resolution.r2160p"
+      "2K/1440p": "resolution.other"
+      "1080p/1080i": "resolution.r1080p"
+      "1080i": "resolution.r1080i"
+      "1080p": "resolution.r1080p"
+      "720p": "resolution.r720p"
+      "SD": "resolution.sd"
+
+    team:
+      "DragonHD": "team.dragonhd"
+      "HDS": "team.hds"
+      "CHD": "team.chd"
+      "WiKi": "team.wiki"
+      "Beitai": "team.beitai"
+      "FRDS": "team.frds"
+      "CMCT": "team.cmct"
+      "LeagueHD": "team.leaguehd"
+      "Other": "team.other"
+
+mappings:
+  type:
+    "category.movie": "401"
+    "category.tv_series": "411"
+    "category.tv_pack": "411"
+    "category.documentaries": "404"
+    "category.animation": "405"
+    "category.tv_shows": "403"
+    "category.mv": "406"
+    "category.sports": "407"
+    "category.music": "408"
+    "category.music_video": "406"
+    "category.game": "412"
+    "category.software": "412"
+    "category.other": "409"
+    "default": "401"
+
+  medium:
+    "medium.uhd_bluray": "9"
+    "medium.uhd_diy": "9"
+    "medium.bluray": "1"
+    "medium.bluray_diy": "1"
+    "medium.bluray_3d": "1"
+    "medium.remux": "10"
+    "medium.encode": "11"
+    "medium.encode_2160p": "11"
+    "medium.encode_1080p": "11"
+    "medium.encode_720p": "11"
+    "medium.webdl": "6"
+    "medium.hdtv": "4"
+    "medium.dvd": "3"
+    "medium.cd": "7"
+    "medium.sacd": "7"
+    "medium.track": "7"
+    "medium.minibd": "1"
+    "medium.other": "8"
+    "default": "8"
+
+  video_codec:
+    "video.h264": "1"
+    "video.x264": "1"
+    "video.h265": "2"
+    "video.x265": "2"
+    "video.hevc": "2"
+    "video.vc1": "3"
+    "video.mpeg2": "4"
+    "video.vp9": "23"
+    "video.av1": "21"
+    "video.other": "21"
+    "default": "21"
+
+  audio_codec:
+    "audio.truehd_atmos": "15"
+    "audio.truehd": "16"
+    "audio.dtsx": "3"
+    "audio.dts_hd_ma": "11"
+    "audio.dts_hd": "11"
+    "audio.dts_hd_hr": "17"
+    "audio.dts": "18"
+    "audio.flac": "1"
+    "audio.aac": "6"
+    "audio.ac3": "7"
+    "audio.ddp": "7"
+    "audio.ddp_atmos": "7"
+    "audio.lpcm": "10"
+    "audio.ape": "2"
+    "audio.mp3": "4"
+    "audio.wav": "12"
+    "audio.other": "14"
+    "default": "14"
+
+  resolution:
+    "resolution.r4320p": "1"
+    "resolution.r2160p": "3"
+    "resolution.r1080p": "5"
+    "resolution.r1080i": "5"
+    "resolution.r720p": "6"
+    "resolution.sd": "7"
+    "resolution.other": "5"
+    "default": "5"
+
+  team:
+    "team.dragonhd": "9"
+    "team.hds": "1"
+    "team.chd": "2"
+    "team.chdbits": "2"
+    "team.wiki": "4"
+    "team.beitai": "5"
+    "team.frds": "6"
+    "team.cmct": "7"
+    "team.leaguehd": "10"
+    "team.other": "8"
+    "default": "8"

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -15,25 +16,201 @@ import (
 	"time"
 )
 
+// normalizeQBBaseURL 统一下载器地址口径：补协议、去尾部斜杠，供缓存键与请求地址共用。
+func normalizeQBBaseURL(baseURL string) (string, error) {
+	trimmed := strings.TrimSpace(baseURL)
+	if trimmed == "" {
+		return "", fmt.Errorf("downloader host is empty")
+	}
+	if !strings.Contains(trimmed, "://") {
+		trimmed = "http://" + trimmed
+	}
+	return strings.TrimRight(trimmed, "/"), nil
+}
+
 func newQBHTTPClient(baseURL string) (*qbHTTPClient, error) {
+	trimmed, err := normalizeQBBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+
 	jar, err := cookiejar.New(nil)
 	if err != nil {
 		return nil, err
 	}
 
-	trimmed := strings.TrimSpace(baseURL)
-	if trimmed == "" {
-		return nil, fmt.Errorf("downloader host is empty")
-	}
-	if !strings.Contains(trimmed, "://") {
-		trimmed = "http://" + trimmed
-	}
-	trimmed = strings.TrimRight(trimmed, "/")
-
 	return &qbHTTPClient{
 		Client:  &http.Client{Jar: jar, Timeout: 180 * time.Second},
 		BaseURL: trimmed,
 	}, nil
+}
+
+// qbSession 缓存已登录的客户端。
+// qB 的 WebUI 会话在一次登录后可复用；经盒子代理访问时每次登录要 0.7s 左右（跨机房 RTT），
+// 删除、查列表这类高频操作会被重复登录拖慢。
+type qbSession struct {
+	client    *qbHTTPClient
+	expiresAt time.Time
+}
+
+const (
+	// qbSessionTTL 会话缓存有效期：qB 的 SID 默认一小时有效，这里保守取 5 分钟，
+	// 到期后重新登录，避免继续使用已被 qB 重启作废的 cookie。
+	qbSessionTTL = 5 * time.Minute
+	// qbSessionSweepInterval 清理过期缓存的最小间隔，避免每个请求都全表扫描。
+	qbSessionSweepInterval = 30 * time.Second
+)
+
+var (
+	qbSessionMu      sync.Mutex
+	qbSessionPool    = map[string]*qbSession{}
+	qbSessionSweptAt time.Time
+)
+
+func qbSessionKey(baseURL, username string) string {
+	return baseURL + "|" + strings.TrimSpace(username)
+}
+
+// sweepQBSessionsLocked 清理过期会话，避免下载器地址或账号变更后旧条目长期占内存。
+func sweepQBSessionsLocked(now time.Time) {
+	if now.Sub(qbSessionSweptAt) < qbSessionSweepInterval {
+		return
+	}
+	qbSessionSweptAt = now
+	for key, session := range qbSessionPool {
+		if now.After(session.expiresAt) {
+			delete(qbSessionPool, key)
+		}
+	}
+}
+
+// invalidateQBSession 丢弃指定会话，下次调用时重新登录（会话失效或凭证变更时使用）。
+func invalidateQBSession(client *qbHTTPClient) {
+	if client == nil || client.sessionKey == "" {
+		return
+	}
+	qbSessionMu.Lock()
+	defer qbSessionMu.Unlock()
+	if current, ok := qbSessionPool[client.sessionKey]; ok && current.client == client {
+		delete(qbSessionPool, client.sessionKey)
+	}
+}
+
+// getLoggedInQBClient 返回已登录客户端：命中未过期会话直接复用，否则新建并登录后入池。
+func getLoggedInQBClient(baseURL, username, password string) (*qbHTTPClient, error) {
+	normalized, err := normalizeQBBaseURL(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	key := qbSessionKey(normalized, username)
+
+	now := time.Now()
+	qbSessionMu.Lock()
+	sweepQBSessionsLocked(now)
+	if session, ok := qbSessionPool[key]; ok && now.Before(session.expiresAt) {
+		client := session.client
+		qbSessionMu.Unlock()
+		return client, nil
+	}
+	qbSessionMu.Unlock()
+
+	// 登录放在锁外：跨机房一次登录可能 0.7s，不应阻塞其它下载器的请求。
+	client, err := newQBHTTPClient(normalized)
+	if err != nil {
+		return nil, err
+	}
+	if err := client.Login(username, password); err != nil {
+		return nil, err
+	}
+	client.sessionKey = key
+	client.username = username
+	client.password = password
+
+	qbSessionMu.Lock()
+	qbSessionPool[key] = &qbSession{client: client, expiresAt: time.Now().Add(qbSessionTTL)}
+	qbSessionMu.Unlock()
+	return client, nil
+}
+
+// relogin 在 qB 返回 401/403（会话失效或重启）时重建会话，供 Get/PostForm 自动重试。
+func (c *qbHTTPClient) relogin() error {
+	if strings.TrimSpace(c.username) == "" {
+		return fmt.Errorf("qB session expired and no credential cached")
+	}
+	invalidateQBSession(c)
+	if err := c.Login(c.username, c.password); err != nil {
+		return err
+	}
+	if c.sessionKey != "" {
+		qbSessionMu.Lock()
+		qbSessionPool[c.sessionKey] = &qbSession{client: c, expiresAt: time.Now().Add(qbSessionTTL)}
+		qbSessionMu.Unlock()
+	}
+	return nil
+}
+
+// isAuthStatus 判断响应码是否表示会话失效。
+func isAuthStatus(code int) bool {
+	return code == http.StatusUnauthorized || code == http.StatusForbidden
+}
+
+// qbHTTPError 保留 qB 返回的原始状态码，供调用方按语义处理（例如删除时 404 视为幂等成功）。
+type qbHTTPError struct {
+	Method   string
+	Endpoint string
+	Code     int
+	Body     string
+}
+
+func (e *qbHTTPError) Error() string {
+	return fmt.Sprintf("qB %s %s failed: HTTP %d %s", e.Method, e.Endpoint, e.Code, e.Body)
+}
+
+// isQBNotFound 判断错误是否为 qB 的 404（目标不存在）。
+func isQBNotFound(err error) bool {
+	var httpErr *qbHTTPError
+	if errors.As(err, &httpErr) {
+		return httpErr.Code == http.StatusNotFound
+	}
+	return false
+}
+
+// doWithSession 执行一次请求；遇到 401/403 自动重登并重试一次，其余错误原样返回。
+func (c *qbHTTPClient) doWithSession(method, endpoint string, params url.Values, form url.Values) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		var bodyReader io.Reader
+		if form != nil {
+			bodyReader = strings.NewReader(form.Encode())
+		}
+		req, err := http.NewRequest(method, c.apiURL(endpoint, params), bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		if form != nil {
+			req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		}
+
+		resp, err := c.Client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if !isAuthStatus(resp.StatusCode) {
+			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+				return nil, &qbHTTPError{Method: method, Endpoint: endpoint, Code: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+			}
+			return body, nil
+		}
+		// 会话失效：重登一次后重试；第二次仍然 401/403 说明凭证或权限有问题，直接暴露给调用方。
+		if attempt > 0 {
+			return nil, &qbHTTPError{Method: method, Endpoint: endpoint, Code: resp.StatusCode, Body: strings.TrimSpace(string(body))}
+		}
+		if err := c.relogin(); err != nil {
+			return nil, err
+		}
+	}
 }
 
 func (c *qbHTTPClient) apiURL(endpoint string, params url.Values) string {
@@ -75,38 +252,49 @@ func (c *qbHTTPClient) Login(username, password string) error {
 }
 
 func (c *qbHTTPClient) Get(endpoint string, params url.Values) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodGet, c.apiURL(endpoint, params), nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := c.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("qB GET %s failed: HTTP %d %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return body, nil
+	return c.doWithSession(http.MethodGet, endpoint, params, nil)
 }
 
 func (c *qbHTTPClient) PostForm(endpoint string, data url.Values) ([]byte, error) {
-	req, err := http.NewRequest(http.MethodPost, c.apiURL(endpoint, nil), strings.NewReader(data.Encode()))
-	if err != nil {
-		return nil, err
+	return c.doWithSession(http.MethodPost, endpoint, nil, data)
+}
+
+// PostMultipart 以 multipart 上传（加种时传种子文件用）。
+// 参数/返回：build 每次调用都要返回一份全新的 body 与 Content-Type——会话失效重试时 body 已被读过。
+// 失败场景：构造请求失败、网络错误、qB 返回非 2xx（重登后仍 401/403 也归到这里）。
+// 副作用：会向 qB 发起一次 POST 请求，401/403 时先重登再重试一次。
+func (c *qbHTTPClient) PostMultipart(endpoint string, build func() (*bytes.Buffer, string, error)) ([]byte, error) {
+	for attempt := 0; ; attempt++ {
+		body, contentType, err := build()
+		if err != nil {
+			return nil, err
+		}
+		req, err := http.NewRequest(http.MethodPost, c.apiURL(endpoint, nil), body)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", contentType)
+
+		resp, err := c.Client.Do(req)
+		if err != nil {
+			return nil, err
+		}
+		respBody, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
+
+		if !isAuthStatus(resp.StatusCode) {
+			if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+				return nil, &qbHTTPError{Method: http.MethodPost, Endpoint: endpoint, Code: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
+			}
+			return respBody, nil
+		}
+		if attempt > 0 {
+			return nil, &qbHTTPError{Method: http.MethodPost, Endpoint: endpoint, Code: resp.StatusCode, Body: strings.TrimSpace(string(respBody))}
+		}
+		if err := c.relogin(); err != nil {
+			return nil, err
+		}
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := c.Client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("qB POST %s failed: HTTP %d %s", endpoint, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-	return body, nil
 }
 
 func formatTrackersForRaw(trackers []FlexibleTracker) []map[string]string {
@@ -132,12 +320,8 @@ func fetchTorrentsForDownloader(wg *sync.WaitGroup, config DownloaderConfig, inc
 		return
 	}
 
-	client, err := newQBHTTPClient(config.Host)
+	client, err := getLoggedInQBClient(config.Host, config.Username, config.Password)
 	if err != nil {
-		errChan <- fmt.Errorf("[%s] create client failed: %v", config.Host, err)
-		return
-	}
-	if err := client.Login(config.Username, config.Password); err != nil {
 		errChan <- fmt.Errorf("[%s] login failed: %v", config.Host, err)
 		return
 	}
@@ -225,12 +409,8 @@ func fetchServerStatsForDownloader(wg *sync.WaitGroup, config DownloaderConfig, 
 		return
 	}
 
-	client, err := newQBHTTPClient(config.Host)
+	client, err := getLoggedInQBClient(config.Host, config.Username, config.Password)
 	if err != nil {
-		errChan <- fmt.Errorf("[%s] create client failed: %v", config.Host, err)
-		return
-	}
-	if err := client.Login(config.Username, config.Password); err != nil {
 		errChan <- fmt.Errorf("[%s] login failed: %v", config.Host, err)
 		return
 	}
@@ -243,10 +423,11 @@ func fetchServerStatsForDownloader(wg *sync.WaitGroup, config DownloaderConfig, 
 
 	var mainData struct {
 		ServerState struct {
-			DlInfoSpeed int64 `json:"dl_info_speed"`
-			UpInfoSpeed int64 `json:"up_info_speed"`
-			AlltimeDL   int64 `json:"alltime_dl"`
-			AlltimeUL   int64 `json:"alltime_ul"`
+			DlInfoSpeed     int64 `json:"dl_info_speed"`
+			UpInfoSpeed     int64 `json:"up_info_speed"`
+			AlltimeDL       int64 `json:"alltime_dl"`
+			AlltimeUL       int64 `json:"alltime_ul"`
+			FreeSpaceOnDisk int64 `json:"free_space_on_disk"`
 		} `json:"server_state"`
 	}
 	if err := json.Unmarshal(body, &mainData); err != nil {
@@ -266,6 +447,7 @@ func fetchServerStatsForDownloader(wg *sync.WaitGroup, config DownloaderConfig, 
 		TotalDownload: mainData.ServerState.AlltimeDL,
 		TotalUpload:   mainData.ServerState.AlltimeUL,
 		Version:       version,
+		FreeSpace:     mainData.ServerState.FreeSpaceOnDisk,
 	}
 }
 
@@ -350,12 +532,8 @@ func deleteTorrentsHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := newQBHTTPClient(req.Downloader.Host)
+	client, err := getLoggedInQBClient(req.Downloader.Host, req.Downloader.Username, req.Downloader.Password)
 	if err != nil {
-		writeJSONResponse(w, r, http.StatusBadRequest, map[string]any{"success": false, "message": err.Error()})
-		return
-	}
-	if err := client.Login(req.Downloader.Username, req.Downloader.Password); err != nil {
 		writeJSONResponse(w, r, http.StatusBadGateway, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
@@ -364,6 +542,12 @@ func deleteTorrentsHandler(w http.ResponseWriter, r *http.Request) {
 	form.Set("hashes", strings.Join(hashes, "|"))
 	form.Set("deleteFiles", strconv.FormatBool(req.DeleteFiles))
 	if _, err := client.PostForm("torrents/delete", form); err != nil {
+		// qB 在 hashes 全部不存在时返回 404。删除本身是幂等操作，目标已不在就是期望结果，
+		// 不能因此判定整批失败——否则库里残留、下载器上已清掉的记录永远删不掉。
+		if isQBNotFound(err) {
+			writeJSONResponse(w, r, http.StatusOK, map[string]any{"success": true, "message": "torrent already absent"})
+			return
+		}
 		writeJSONResponse(w, r, http.StatusBadGateway, map[string]any{"success": false, "message": err.Error()})
 		return
 	}
@@ -448,13 +632,8 @@ func uploadLimitBatchHandler(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 
-		client, err := newQBHTTPClient(downloader.Host)
+		client, err := getLoggedInQBClient(downloader.Host, downloader.Username, downloader.Password)
 		if err != nil {
-			result.Errors = append(result.Errors, err.Error())
-			results = append(results, result)
-			continue
-		}
-		if err := client.Login(downloader.Username, downloader.Password); err != nil {
 			result.Errors = append(result.Errors, err.Error())
 			results = append(results, result)
 			continue

@@ -72,6 +72,48 @@ func (s *TorrentDataService) applyFilters(data []map[string]any, params Torrents
 		})
 	}
 
+	// 做种数筛选：按聚合行的 site_count（已做种站点数）取闭区间，负数表示该端不限。
+	if params.MinSiteCount >= 0 || params.MaxSiteCount >= 0 {
+		filtered = filterData(filtered, func(item map[string]any) bool {
+			count := int(numberValue(item["site_count"]))
+			if params.MinSiteCount >= 0 && count < params.MinSiteCount {
+				return false
+			}
+			if params.MaxSiteCount >= 0 && count > params.MaxSiteCount {
+				return false
+			}
+			return true
+		})
+	}
+
+	// 最后发种时间筛选：「从未发种」只看没有发种记录的种子；否则按闭区间比较。
+	// 时间串在 MySQL（RFC3339）与 SQLite（空格分隔）下格式不同，统一转 unix 再比。
+	if params.LastPublishNever || params.LastPublishFrom != "" || params.LastPublishTo != "" {
+		from := torrentTimeValue(params.LastPublishFrom)
+		to := torrentTimeValue(params.LastPublishTo)
+		// 结束端只给到日期（如 2026-12-06）时补到当天最后一秒，否则当天的发种记录会被漏掉。
+		if to > 0 && len(strings.TrimSpace(params.LastPublishTo)) <= len("2006-01-02") {
+			to += 86399
+		}
+		filtered = filterData(filtered, func(item map[string]any) bool {
+			raw := strings.TrimSpace(stringValue(item["last_publish_at"], ""))
+			if params.LastPublishNever {
+				return raw == ""
+			}
+			at := torrentTimeValue(raw)
+			if at <= 0 {
+				return false
+			}
+			if from > 0 && at < from {
+				return false
+			}
+			if to > 0 && at > to {
+				return false
+			}
+			return true
+		})
+	}
+
 	if len(params.DownloaderFilters) > 0 {
 		allowed := toStringSet(params.DownloaderFilters)
 		filtered = filterData(filtered, func(item map[string]any) bool {

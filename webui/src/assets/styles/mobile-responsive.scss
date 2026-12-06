@@ -1,14 +1,81 @@
 /* Go WebUI 移动端通用响应式覆盖（仅在手机宽度生效） */
 @media (max-width: 768px) {
+  /* 移动浏览器（iOS Safari）的 100vh 包含被地址栏/工具栏遮住的部分，
+     只有 dvh 才是真正可见的高度；否则页面底部与弹窗按钮栏会被工具栏压住。 */
+  #app {
+    /* 先给不支持 dvh 的浏览器兜底，再用 dvh 覆盖 */
+    height: 100vh !important;
+    min-height: 100vh !important;
+    height: 100dvh !important;
+    min-height: 100dvh !important;
+  }
+
+  /* el-dialog：必须顶部对齐并可滚动。App.vue 里有一份全局的
+     align-items:center + overflow:hidden，这里用 !important 压住它，
+     否则卡片高于视口时标题栏会被顶出屏幕（在手机端表现就是「被顶部菜单挡住」）。 */
   .el-overlay-dialog {
-    align-items: flex-start;
-    padding: 10px 0;
-    overflow-y: auto;
+    align-items: flex-start !important;
+    padding: 8px 0 calc(8px + env(safe-area-inset-bottom, 0px)) !important;
+    overflow-y: auto !important;
+  }
+
+  /* 各页面自己写的全屏遮罩（.filter-overlay / .modal-overlay 等）是 scoped 样式，
+     全局规则要靠 !important 才能覆盖其中的 align-items:center。
+     统一改成顶部对齐 + 遮罩自身可滚动，卡片再高也能滚到标题栏。 */
+  .filter-overlay,
+  .modal-overlay,
+  .auto-cross-seed-overlay,
+  .log-viewer__overlay {
+    /* 显式锁死全屏 fixed：这些遮罩写在各自的 scoped 样式里，
+       若被兄弟规则改过 top/inset 或落在某个含 transform/backdrop-filter 的祖先内，
+       遮罩就会从导航条下方才开始，标题栏自然被压住 */
+    position: fixed !important;
+    inset: 0 !important;
+    align-items: flex-start !important;
+    justify-content: center !important;
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+    padding: 8px 0 calc(8px + env(safe-area-inset-bottom, 0px)) !important;
+    /* 高于 Element Plus 遮罩（2000~2002）与页面内嵌浮层（1000~2000） */
+    z-index: 3000 !important;
+  }
+
+  /* 弹窗层挂在滚动容器 .main-content 内部（它自己 z-index:1，与顶部导航同级）。
+     把主内容提到 2，保证遮罩 / 弹窗始终画在导航条之上，而不是被同级的前者压住。 */
+  .main-content {
+    z-index: 2 !important;
+  }
+
+  /* 手机上任何弹窗打开时都把顶部导航条隐藏（visibility 保留占位，不引起跳动）。
+     iOS Safari 会把带 backdrop-filter 的导航合成到独立图层，绘制在 fixed 遮罩之上：
+     遮罩本身是全屏的，弹窗也从屏幕顶部开始，但导航条压在最上面把标题栏切掉了。
+     弹窗是模态的，此时导航也不该被点，直接让位最稳。 */
+  body:has(.filter-overlay) .app-nav-wrapper,
+  body:has(.modal-overlay) .app-nav-wrapper,
+  body:has(.auto-cross-seed-overlay) .app-nav-wrapper,
+  body:has(.log-viewer__overlay) .app-nav-wrapper,
+  body:has(.el-dialog) .app-nav-wrapper {
+    visibility: hidden !important;
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
   }
 
   .el-overlay-dialog .el-dialog {
     width: calc(100vw - 20px) !important;
     max-width: calc(100vw - 20px) !important;
+  }
+
+  /* 全屏 dialog（部分页面在手机上用 :fullscreen）要真正占满可见视口，
+     不能被上面的 calc(100vw - 20px) 收窄，也不要那 8px 内边距。 */
+  .el-overlay-dialog .el-dialog.is-fullscreen {
+    width: 100vw !important;
+    max-width: 100vw !important;
+    height: 100dvh !important;
+    margin: 0 !important;
+  }
+
+  body:has(.el-dialog.is-fullscreen) .el-overlay-dialog {
+    padding: 0 !important;
   }
 
   .el-message-box {
@@ -70,15 +137,21 @@
   .record-view-card {
     width: calc(100vw - 20px) !important;
     max-width: calc(100vw - 20px) !important;
+    /* 高度上限按可见视口算，剩下交给遮罩层滚动（标题栏始终留在屏幕内） */
+    max-height: calc(100dvh - 24px) !important;
   }
 
   .cross-seed-card,
   .site-data-card,
-  .batch-fetch-main-card {
+  .batch-fetch-main-card,
+  .auto-cross-seed-card {
     width: calc(100vw - 12px) !important;
     max-width: calc(100vw - 12px) !important;
+    /* 先给不支持 dvh 的浏览器兜底，再用 dvh 覆盖 */
     height: calc(100vh - 20px) !important;
     max-height: calc(100vh - 20px) !important;
+    height: calc(100dvh - 24px) !important;
+    max-height: calc(100dvh - 24px) !important;
   }
 }
 

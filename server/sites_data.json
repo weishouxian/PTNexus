@@ -430,7 +430,7 @@
     "special_tracker_domain": null,
     "group": "-DragonHD,-DragonHDWEB",
     "description": "龙之家",
-    "migration": 0,
+    "migration": 2,
     "speed_limit": 50
   },
   {

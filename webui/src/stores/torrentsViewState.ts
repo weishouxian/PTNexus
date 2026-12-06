@@ -31,6 +31,14 @@ interface UiSettings {
     mediumFilters?: string[]
     sourceFilters?: string[]
     tags?: string[]
+    /** 做种数（已做种站点数）范围，空串表示该端不限 */
+    minSiteCount?: string
+    maxSiteCount?: string
+    /** 最后发种时间范围：快捷范围（1d/2d/3d/x/custom）+ 自定义天数 / 自定义日期 */
+    lastPublishPreset?: string
+    lastPublishDays?: string
+    lastPublishFrom?: string
+    lastPublishTo?: string
   }
   visible_columns?: string[]
   /** 列表列结构版本：用于给老设置的 visible_columns 补上新增列（类型/媒介/地区） */
@@ -53,6 +61,12 @@ const cloneUiSettings = (settings: UiSettings): UiSettings => ({
     mediumFilters: [...(settings.active_filters?.mediumFilters || [])],
     sourceFilters: [...(settings.active_filters?.sourceFilters || [])],
     tags: [...(settings.active_filters?.tags || [])],
+    minSiteCount: settings.active_filters?.minSiteCount ?? '',
+    maxSiteCount: settings.active_filters?.maxSiteCount ?? '',
+    lastPublishPreset: settings.active_filters?.lastPublishPreset ?? '',
+    lastPublishDays: settings.active_filters?.lastPublishDays ?? '',
+    lastPublishFrom: settings.active_filters?.lastPublishFrom ?? '',
+    lastPublishTo: settings.active_filters?.lastPublishTo ?? '',
   },
   visible_columns: settings.visible_columns ? [...settings.visible_columns] : undefined,
   columns_version: settings.columns_version,
