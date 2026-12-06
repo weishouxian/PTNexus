@@ -96,27 +96,16 @@ build_server_bin() {
   local arch="$1"
   local out_name="$2"
 
-  local cc=""
-  if [ "$arch" = "amd64" ]; then
-    cc="gcc"
-  elif [ "$arch" = "arm64" ]; then
-    cc="aarch64-linux-gnu-gcc"
-  else
-    echo "Unsupported arch: $arch" >&2
-    return 1
-  fi
-
   if ! command -v go >/dev/null 2>&1; then
     echo "Missing command: go" >&2
     return 1
   fi
-  if ! command -v "$cc" >/dev/null 2>&1; then
-    echo "Missing compiler: $cc (skip $arch build)" >&2
-    return 2
-  fi
 
+  # 服务端全部依赖都是纯 Go（SQLite 走 glebarez/sqlite -> modernc.org/sqlite，仓库内无 `import "C"`），
+  # 不需要 CGO。关掉 CGO 后就不再要求 gcc / aarch64-linux-gnu-gcc 交叉工具链，
+  # Windows 也能直接产出 linux 二进制；产物还是静态链接，换机器不用挑 glibc 版本。
   echo "[update/build] Building server linux/${arch} -> ${out_name}"
-  (cd server && CGO_ENABLED=1 GOOS=linux GOARCH="$arch" CC="$cc" go build -ldflags="-s -w" -o "$out_name" ./cmd/server)
+  (cd server && CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=false -ldflags="-s -w" -o "$out_name" ./cmd/server)
 }
 
 sha256_of() {
