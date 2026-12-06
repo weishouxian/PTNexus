@@ -43,7 +43,7 @@
 # Local IDE/agent private settings
 /.claude/
 /.codex/
-/.github/
+# /.github/ 不再忽略：release-manual.yml 需要在仓库里，Actions 才会出现 Run workflow
 /.vscode/*
 !/.vscode/extensions.json
 */__pycache__
