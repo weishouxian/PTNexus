@@ -139,6 +139,30 @@ func (h *SiteDataHandler) Trend(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
 
+// SiteHistory 返回单个站点的按天历史（折线图 + 明细表共用这一份数据）。
+// 参数/返回：query 支持 site（必填，站点代码）、from/to（YYYY-MM-DD，from 空为近 7 天）；
+// 返回 {"success":true,"data":{"site_code":…,"labels":[…],"points":[…]}}。
+// 失败场景：缺站点 400、日期参数非法 400、查询失败 500。
+// 副作用：无（只读）。
+func (h *SiteDataHandler) SiteHistory(c *gin.Context) {
+	if h == nil || h.service == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "站点数据服务未初始化"})
+		return
+	}
+	data, err := h.service.SiteHistory(c.Query("site"), c.Query("from"), c.Query("to"))
+	if err != nil {
+		switch {
+		case errors.Is(err, siteprofile.ErrSiteHistoryMissingSite),
+			errors.Is(err, siteprofile.ErrInvalidTrendRange):
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+		default:
+			c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": "获取站点历史数据失败: " + err.Error()})
+		}
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
+}
+
 // Refresh 抓取站点账号数据并落库。
 // 参数/返回：body 支持 {"site_codes":["hdsky",...]} 或 {"sites":["站点昵称"]}；为空表示刷新全部。
 // 返回刷新后的合并列表，前端直接用返回值覆盖表格。

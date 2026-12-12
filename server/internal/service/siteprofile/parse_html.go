@@ -28,6 +28,9 @@ var (
 	reFloat       = regexp.MustCompile(`-?\d+(?:[.,]\d+)*`)
 	reSizeValue   = regexp.MustCompile(`(?i)(\d[\d.,]*)\s*([KMGTPE]?i?B)\b`)
 	reDigits      = regexp.MustCompile(`\d+`)
+	// 时魔：NexusPHP 的 mybonus.php 里「你当前每小时能获取 X 个魔力值」/「You are currently getting X」。
+	// 标签与数字之间可能夹图标或换行（已被 plainText 压成空格），用 [^0-9]{0,40} 容忍。
+	reBonusPerHour = regexp.MustCompile(`(?i)(?:每小时能获取|每小時能獲取|每小时可获得|currently getting|you are getting)[^0-9]{0,40}(\d[\d.,]*)`)
 )
 
 // 资料页标签别名表。匹配按「包含」进行，顺序即优先级：
@@ -47,6 +50,15 @@ var (
 	labelInvites      = []string{"邀请名额", "邀请数", "邀请", "invites"}
 	labelJoinDate     = []string{"加入日期", "注册日期", "注册时间", "join date", "joined"}
 	labelSeedingBonus = []string{"做种积分", "做种得分", "做种分数", "做种分值", "seed bonus", "seedbonus", "seeding bonus", "seed points", "seedpoints"}
+	// 「实际」流量：促销（免费/2x）流量不计入的那一份统计。必须先于 labelUploaded/labelDownloaded 取，
+	// 否则「实际上传量」会被「上传」这个包含别名抢走，上传量就被记成了实际值。
+	labelTrueUploaded   = []string{"实际上传量", "实际的上传量", "真实上传量", "真上传量", "real uploaded", "actual uploaded"}
+	labelTrueDownloaded = []string{"实际下载量", "实际的下载量", "真实下载量", "真下载量", "real downloaded", "actual downloaded"}
+	// 做种体积必须先于 labelSeeding 取：英文皮肤写作「Seeding Size」，会被「seeding」包含匹配抢走。
+	labelSeedingSize = []string{"做种体积", "做种大小", "做種體積", "seeding size", "seedsize"}
+	// 发种数放在上传量之后取：英文皮肤里「Uploads」（发种数）与「Uploaded」（上传量）只差一个字母，
+	// 先取上传量才能保证不会被发种数顶掉。
+	labelUploads = []string{"发种数", "發種數", "发布数", "發布數", "uploads", "torrents uploaded"}
 )
 
 // labeledCell 是一个「标签 → 值」单元格。
@@ -408,6 +420,10 @@ type parsedDetail struct {
 	// 很多皮肤这两行是 [显示/隐藏] 折叠开关，取到文本却没数字，需要继续走种子列表计数兜底。
 	SeedingParsed  bool
 	LeechingParsed bool
+	// UploadsParsed 表示发种数是否从页面解析出来（0 也算已解析）。
+	// 绝大多数 NexusPHP 皮肤的资料页没有「发种数」这一行，需要调用方用
+	// getusertorrentlistajax.php?type=uploaded 计数兜底。
+	UploadsParsed bool
 	Cells          *cellSet
 }
 
@@ -435,6 +451,17 @@ func parseDetailDoc(doc string) parsedDetail {
 			profile.SeedBonus = bonus
 		}
 	}
+	// 「实际」流量要先取：它含「上传/下载」字样，留在候选里会被后面的上传量/下载量抢走。
+	if _, value := cells.pick(labelTrueUploaded); value != "" {
+		if bytes, ok := parseSizeBytes(value); ok {
+			profile.TrueUploaded = bytes
+		}
+	}
+	if _, value := cells.pick(labelTrueDownloaded); value != "" {
+		if bytes, ok := parseSizeBytes(value); ok {
+			profile.TrueDownloaded = bytes
+		}
+	}
 	if _, value := cells.pick(labelUploaded); value != "" {
 		if bytes, ok := parseSizeBytes(value); ok {
 			profile.Uploaded = bytes
@@ -443,6 +470,18 @@ func parseDetailDoc(doc string) parsedDetail {
 	if _, value := cells.pick(labelDownloaded); value != "" {
 		if bytes, ok := parseSizeBytes(value); ok {
 			profile.Downloaded = bytes
+		}
+	}
+	if _, value := cells.pick(labelUploads); value != "" {
+		if count, ok := parseInteger(value); ok {
+			profile.Uploads = count
+			// 0 也视为「已解析」：站点明确写了 0 就不该再去种子列表翻一遍。
+			result.UploadsParsed = true
+		}
+	}
+	if _, value := cells.pick(labelSeedingSize); value != "" {
+		if bytes, ok := parseSizeBytes(value); ok {
+			profile.SeedingSize = bytes
 		}
 	}
 	if _, value := cells.pick(labelRatio); value != "" {
@@ -786,6 +825,34 @@ func parseRatio(text string) (float64, bool) {
 	return parseLooseFloat(clean)
 }
 
+// parseBonusPerHour 从 mybonus.php（「魔力值/积分」页）里取「时魔」——每小时可获得的魔力值。
+//
+// 站点文案两种写法：
+//   - 「你当前每小时能获取 123.45 个魔力值」（简/繁）；
+//   - 「You are currently getting 123.45 Karma Points per hour」。
+//
+// 取不到返回 false：该页多数站要求登录态，个别站还会限频，调用方按「站点没给该数据」处理，
+// 不能当成抓取失败。
+func parseBonusPerHour(doc string) (float64, bool) {
+	text := plainText(doc)
+	if text == "" {
+		return 0, false
+	}
+	if match := reBonusPerHour.FindStringSubmatch(text); len(match) > 1 {
+		if value, ok := parseLooseFloat(match[1]); ok && value > 0 {
+			return value, true
+		}
+	}
+	// 少数皮肤把时魔做成「时魔 12.3」的键值行，退一步按标签取。
+	cells := newCellSet(extractLabeledCells(doc))
+	if _, value := cells.pick([]string{"时魔", "時魔", "每小时魔力", "魔力/小时", "bonus per hour"}); value != "" {
+		if parsed, ok := parseLooseFloat(value); ok && parsed > 0 {
+			return parsed, true
+		}
+	}
+	return 0, false
+}
+
 // parseInteger 解析做种数/邀请数这类整数，容忍「12 个」「(12)」「1,234」。
 func parseInteger(text string) (int64, bool) {
 	clean := plainText(text)
@@ -1106,24 +1173,37 @@ func countTorrentRows(doc string) int64 {
 	return int64(strings.Count(strings.ToLower(doc), "details.php?id="))
 }
 
-// reTorrentListSummary 匹配「<b>100</b> 条记录」这类种子列表摘要（繁简都要认，港台皮肤写「筆記錄」）。
-var reTorrentListSummary = regexp.MustCompile(`(\d+)\s*(?:条|條|笔|筆)\s*(?:记|記)\s*(?:录|錄)`)
+// reTorrentListSummary 匹配「100 条记录」这类种子列表摘要（繁简都要认，港台皮肤写「筆記錄」）。
+// 千分位逗号（`1,217 条记录`）一并吞掉，交给调用方去掉。
+var reTorrentListSummary = regexp.MustCompile(`([\d,]+)\s*(?:条|條|笔|筆)\s*(?:记|記)\s*(?:录|錄)`)
 
 // parseTorrentListSummary 从列表摘要里取记录数。
 // 参数/返回：text 为接口返回的 HTML 片段；返回记录数与是否命中。
 // 失败场景：不是摘要格式（完整种子列表或错误页）时返回 false。
 // 副作用：无。
 //
-// 梓喵（azusa）的 getusertorrentlist_ajax.php 只回一行摘要
-// （`<b>100</b> 条记录 | 总大小：300.19 GB <a>查看列表</a>`），没有种子行可数。
+// 摘要有两种写法：梓喵（azusa）的 `<b>100</b> 条记录 | 总大小：300.19 GB`，
+// 以及人人（audiences）的 `1217 条记录 Total: 56.460 TB (只显示最新的100条记录…)`。
+// 后者的「只显示最新的100条记录」是分页上限说明而不是总数，必须跳过，
+// 否则会把上千条发布记录读成 100。
 func parseTorrentListSummary(text string) (int64, bool) {
-	match := reTorrentListSummary.FindStringSubmatch(plainText(text))
-	if match == nil {
-		return 0, false
+	plain := plainText(text)
+	for _, match := range reTorrentListSummary.FindAllStringSubmatchIndex(plain, -1) {
+		start, end := match[2], match[3]
+		// 「最新的100条记录」的分页上限说明不算总数：按 rune 回看前 8 个字符，
+		// 直接切字节会把中文截断成乱码，contains 就失效了。
+		prefix := []rune(plain[:start])
+		if len(prefix) > 8 {
+			prefix = prefix[len(prefix)-8:]
+		}
+		if strings.Contains(string(prefix), "最新") {
+			continue
+		}
+		value, err := strconv.ParseInt(strings.ReplaceAll(plain[start:end], ",", ""), 10, 64)
+		if err != nil {
+			continue
+		}
+		return value, true
 	}
-	value, err := strconv.ParseInt(match[1], 10, 64)
-	if err != nil {
-		return 0, false
-	}
-	return value, true
+	return 0, false
 }

@@ -75,6 +75,13 @@ func CheckCookie(baseURL, siteCode, credential, passkey string) (valid bool, rea
 		return checkColaptCookie(baseURL, credential)
 	}
 
+	// 猪猪（piggo）改版成 Vue SPA 后 /index.php 直接 404，且凭据不是 Cookie 而是
+	// 「个人中心 → 安全设定 → 存取令牌」签发的令牌（填在 Passkey 栏）。
+	// 校验走实验室接口 POST /v1/api/me（Bearer），与站点数据抓取同一套（见 siteprofile/piggo.go）。
+	if isPiggoSite(siteCode, baseURL) {
+		return checkPiggoToken(passkey, credential)
+	}
+
 	trimmedBase := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if trimmedBase == "" {
 		return false, "", CookieUser{}, fmt.Errorf("站点缺少域名（base_url），无法校验 Cookie")
@@ -478,6 +485,121 @@ func colaptCookieInvalidReason(cookie string) string {
 		return "可乐站 Cookie 已失效或未登录：缺少 reelcore_session（请在浏览器登录后，从任意 /api/v1 请求的请求头里复制整串 Cookie）"
 	}
 	return "可乐站 Cookie 已失效或未登录（/api/v1/me 返回未认证，reelcore_session 可能已过期，请重新登录后再复制 Cookie）"
+}
+
+// piggoMeAPI 是猪猪「实验室」接口的当前用户地址（独立域名，与前台 piggo.me 不同）。
+const piggoMeAPI = "https://api.piggo.me/v1/api/me"
+
+// piggoMeResponse 为猪猪 POST /v1/api/me 的响应信封（只声明校验所需字段）。
+// 成功时 {code:0, data:{user:{id,username}}}；403 拦截时 data 会变成
+// {code:"notice_unread", notice_gate:{title,read_wait}}，所以 data 单独解析。
+type piggoMeResponse struct {
+	Code int             `json:"code"`
+	Msg  string          `json:"msg"`
+	Data json.RawMessage `json:"data"`
+}
+
+type piggoMeUser struct {
+	User struct {
+		ID       int64  `json:"id"`
+		Username string `json:"username"`
+	} `json:"user"`
+	Code string `json:"code"`
+}
+
+// isPiggoSite 判断站点是否为猪猪（piggo，Vue SPA + 实验室接口）。
+func isPiggoSite(siteCode, baseURL string) bool {
+	for _, raw := range []string{siteCode, baseURL} {
+		trimmed := strings.TrimSpace(raw)
+		if strings.Contains(strings.ToLower(trimmed), "piggo") || strings.Contains(trimmed, "猪猪") {
+			return true
+		}
+	}
+	return false
+}
+
+// piggoCheckToken 归一化存取令牌：兼容粘贴时带上的 `Bearer ` 前缀。
+func piggoCheckToken(raw string) string {
+	value := strings.TrimSpace(raw)
+	if len(value) > 7 && strings.EqualFold(value[:7], "bearer ") {
+		value = strings.TrimSpace(value[7:])
+	}
+	return value
+}
+
+// checkPiggoToken 校验猪猪存取令牌：POST 实验室接口 /v1/api/me（Bearer + JSON 正文 `{}`）。
+//
+// 判据：
+//   - 200 且 code=0、data.user.id / data.user.username 至少一个非空 → 令牌有效；
+//   - 401 → 令牌无效（站点的 401 同时用于「没带令牌」和「令牌错误」）；
+//   - 403 + data.code=notice_unread → 令牌本身有效，只是被必读公告闸门拦住，
+//     按「有效」返回并在 reason 里说明，避免站点健康检测把它误判成失效而刷告警；
+//   - 429 → 接口限流，无法判定令牌状态，也按「有效」返回并说明（限流不代表失效）。
+func checkPiggoToken(passkey, cookie string) (bool, string, CookieUser, error) {
+	token := piggoCheckToken(passkey)
+	if token == "" {
+		token = piggoCheckToken(cookie)
+	}
+	if token == "" {
+		return false, "", CookieUser{}, fmt.Errorf("猪猪未填写存取令牌（个人中心 → 安全设定 → 存取令牌，填在 Passkey 栏）")
+	}
+
+	client := &http.Client{Timeout: 20 * time.Second}
+	req, err := http.NewRequest(http.MethodPost, piggoMeAPI, strings.NewReader("{}"))
+	if err != nil {
+		return false, "", CookieUser{}, fmt.Errorf("创建猪猪令牌校验请求失败: %w", err)
+	}
+	req.Header.Set("User-Agent", defaultDupeUserAgent)
+	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Origin", "https://piggo.me")
+	req.Header.Set("Referer", "https://piggo.me/")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return false, "", CookieUser{}, fmt.Errorf("猪猪令牌校验请求失败: %w", err)
+	}
+	defer resp.Body.Close()
+
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, sharedBodyLimit))
+	if readErr != nil {
+		return false, "", CookieUser{}, fmt.Errorf("读取猪猪令牌校验响应失败: %w", readErr)
+	}
+
+	var parsed piggoMeResponse
+	_ = json.Unmarshal(body, &parsed)
+	var data piggoMeUser
+	_ = json.Unmarshal(parsed.Data, &data)
+
+	if resp.StatusCode == http.StatusForbidden && data.Code == "notice_unread" {
+		return true, "令牌有效，但猪猪有未读的必读公告，接口被公告闸门拦截（到前台读完即可，不是令牌失效）", CookieUser{}, nil
+	}
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return true, "接口限流（HTTP 429），未能确认令牌状态，请稍后重试", CookieUser{}, nil
+	}
+	if resp.StatusCode == http.StatusUnauthorized {
+		return false, "猪猪存取令牌无效或已失效（个人中心 → 安全设定 → 存取令牌 重新生成后填入 Passkey 栏）", CookieUser{}, nil
+	}
+	if resp.StatusCode >= 400 {
+		if looksLikeCloudflareChallenge(string(body)) {
+			return false, CookieCheckCloudflareReason, CookieUser{}, nil
+		}
+		return false, fmt.Sprintf("猪猪令牌校验响应状态异常: %d", resp.StatusCode), CookieUser{}, nil
+	}
+	if parsed.Code != 0 {
+		return false, fmt.Sprintf("猪猪令牌校验失败：接口返回 code=%d %s", parsed.Code, strings.TrimSpace(parsed.Msg)), CookieUser{}, nil
+	}
+
+	username := strings.TrimSpace(data.User.Username)
+	if data.User.ID <= 0 && username == "" {
+		return false, "猪猪令牌无效或未登录（未能获取到用户信息）", CookieUser{}, nil
+	}
+	userID := ""
+	if data.User.ID > 0 {
+		userID = strconv.FormatInt(data.User.ID, 10)
+	}
+	return true, "存取令牌有效（已通过 /v1/api/me 校验）", CookieUser{UserID: userID, Username: username}, nil
 }
 
 // checkYemaPTCookie 校验 YemaPT Cookie：调 /api/user/profile 拿当前用户信息。

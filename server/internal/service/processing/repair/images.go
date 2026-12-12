@@ -169,6 +169,27 @@ func filterOwnImageHostURLs(urls []string, rootConfig map[string]any) []string {
 	return result
 }
 
+// ScreenshotsFromOwnImageHost 判断一段截图文本（BBCode/纯文本）里的图片是否全部落在自有图床。
+// 参数/返回：text 为截图文本；rootConfig 提供图床配置；全部图片都在自有图床时返回 true。
+// 失败场景：文本里没有图片、任一地址无法解析或不在白名单时返回 false。
+// 副作用：无。
+//
+// 用途：自动发种在「源站自带截图」时默认直接复用，导致发到目标站的是源站图床的图
+// （如 img.hdsky.me，目标站常见防盗链裂图）。调用方据此判断是否需要用本地/代理重新截图。
+func ScreenshotsFromOwnImageHost(text string, rootConfig map[string]any) bool {
+	urls := ExtractImageURLsFromText(text)
+	if len(urls) == 0 {
+		return false
+	}
+	allowlist := ownImageHostAllowlist(rootConfig)
+	for _, raw := range urls {
+		if !isOwnImageHostWithAllowlist(raw, allowlist) {
+			return false
+		}
+	}
+	return true
+}
+
 // excludeImageURLs 从 urls 中剔除 exclude 里的地址（用于「自有图床截图」与「源站第三方截图」分组）。
 // 参数/返回：urls 为全量地址；exclude 为需要剔除的地址；返回剔除后的地址列表（保持原顺序）。
 // 失败场景：输入为空时返回空切片。

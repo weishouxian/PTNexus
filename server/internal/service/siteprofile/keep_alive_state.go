@@ -19,12 +19,14 @@ import (
 // userClass 为资料页抓到的当前等级名。
 // 返回：true 已保号 / false 未保号 / nil 无法判定。
 //
-// 无法判定有三种情况，都返回 nil：
+// 无法判定有四种情况，都返回 nil：
 //  1. 站点没有等级数据；
 //  2. 站点没写保号规则（等级表里没有 keep_alive 标记）；
-//  3. 当前等级在等级表里匹配不到（中文别名、站点改过等级名等）。
+//  3. 当前等级在等级表里匹配不到（中文别名、站点改过等级名等）；
+//  4. 当前等级是隐藏/工作组等级（UserLevel.Special，如猪猪的「保种员」）——
+//     这类组不能靠做种量升上去，数组里只是排在阶梯后面，按下标比会把它们算成「已保号」。
 //
-// 这三种**不能**算成「未保号」——否则会把压根没有保号概念的站点误报成需要养号。
+// 这四种**不能**算成「未保号」——否则会把压根没有保号概念的站点误报成需要养号。
 //
 // 判定依据是等级表顺序：数组下标即等级高低（UserLevel.Order 也是下标，由低到高），
 // 当前等级下标 >= 保号等级下标即视为已保号（同级别也算）。
@@ -34,6 +36,9 @@ func computeKeepAliveReached(levels []UserLevel, userClass string) *bool {
 	}
 	keepIndex := -1
 	for index, level := range levels {
+		if level.Special {
+			continue
+		}
 		if level.KeepAlive {
 			keepIndex = index
 			break
@@ -49,6 +54,9 @@ func computeKeepAliveReached(levels []UserLevel, userClass string) *bool {
 
 	bestScore, bestIndex := 0, -1
 	for index, level := range levels {
+		if level.Special {
+			continue
+		}
 		if score := levelKeyMatchScore(keepAliveNameKey(level.Name), currentKey); score > bestScore {
 			bestScore, bestIndex = score, index
 		}

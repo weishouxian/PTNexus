@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -163,6 +164,79 @@ func (s *MigrateService) ListPublishLogs(query repository.PublishLogQuery) (map[
 		"page_size":  pageSize,
 		"pageSize":   pageSize,
 		"page_total": (total + int64(pageSize) - 1) / int64(pageSize),
+	}, 200
+}
+
+// PublishLogAutoAddStats 汇总加种补偿状态计数（发种日志页顶部统计卡片）。
+// 参数/返回：返回 pending / ok / shared / abandoned / ignored 各自的条数；error 用 500 表示。
+// 失败场景：仓储未初始化或查询失败返回 500。
+// 副作用：无（只读）。
+func (s *MigrateService) PublishLogAutoAddStats() (map[string]any, int) {
+	if s == nil || s.publishLogRepo == nil {
+		return map[string]any{"success": false, "message": "发种日志未初始化"}, 500
+	}
+	counts, err := s.publishLogRepo.CountAutoAddStatus()
+	if err != nil {
+		return map[string]any{"success": false, "message": "统计加种补偿状态失败: " + err.Error()}, 500
+	}
+
+	pending := counts[repository.AutoAddStatusFailed] + counts[repository.AutoAddStatusRetrying]
+	return map[string]any{
+		"success":   true,
+		"pending":   pending,
+		"failed":    counts[repository.AutoAddStatusFailed],
+		"retrying":  counts[repository.AutoAddStatusRetrying],
+		"ok":        counts[repository.AutoAddStatusOK],
+		"shared":    counts[repository.AutoAddStatusShared],
+		"abandoned": counts[repository.AutoAddStatusAbandoned],
+		"ignored":   counts[repository.AutoAddStatusIgnored],
+	}, 200
+}
+
+// IgnorePublishLogAutoAdd 把指定的发布记录标记为「忽略」，不再参与自动补偿。
+// 参数/返回：ids 为 publish_logs 主键列表；返回处理条数与失败明细；状态码。
+// 失败场景：仓储未初始化 500；ids 为空 400。
+// 副作用：更新 publish_logs 的 auto_add_status=ignored 与 auto_add_error。
+//
+// 用途：站点种子已被删除、或用户不想再往这台下载器加种时，从待补偿清单里摘掉，
+// 避免每 5 分钟被重试一次、直到 10.5 小时后才自然放弃。
+func (s *MigrateService) IgnorePublishLogAutoAdd(ids []uint64) (map[string]any, int) {
+	if s == nil || s.publishLogRepo == nil {
+		return map[string]any{"success": false, "message": "发种日志未初始化"}, 500
+	}
+	if len(ids) == 0 {
+		return map[string]any{"success": false, "message": "请提供要忽略的日志 ID"}, 400
+	}
+
+	updated := 0
+	failures := make([]map[string]any, 0)
+	for _, id := range ids {
+		if id == 0 {
+			continue
+		}
+		entry, found, err := s.publishLogRepo.GetByID(id)
+		if err != nil || !found || entry == nil {
+			failures = append(failures, map[string]any{"id": id, "message": "记录不存在或读取失败"})
+			continue
+		}
+		if !repository.IsPublishedPublishLogStatus(entry.Status) {
+			failures = append(failures, map[string]any{"id": id, "message": "该记录不是已发布状态，无需处理"})
+			continue
+		}
+		if err := s.publishLogRepo.UpdateAutoAddStateByID(id, repository.AutoAddStatusIgnored, "用户已忽略，不再自动补偿", nil, 0, false); err != nil {
+			failures = append(failures, map[string]any{"id": id, "message": err.Error()})
+			continue
+		}
+		updated++
+	}
+
+	logx.Infof(publishLogModule, "忽略加种补偿 updated=%d total=%d", updated, len(ids))
+	return map[string]any{
+		"success":  true,
+		"updated":  updated,
+		"failed":   len(failures),
+		"failures": failures,
+		"message":  "已忽略 " + strconv.Itoa(updated) + " 条记录",
 	}, 200
 }
 
@@ -359,6 +433,8 @@ func (s *MigrateService) appendPublishLog(payload map[string]any, ctxTaskID stri
 			autoAddJSON = string(encoded)
 		}
 	}
+	// 加种补偿状态：站点已发布、但种子没进下载器时落成 failed，后台线程和列表页都按这一列工作。
+	autoAddStatus, autoAddError, autoAddNextAt := resolveAutoAddCompensationState(result)
 
 	entry := repository.PublishLogEntry{
 		Trigger:       trigger,
@@ -378,6 +454,9 @@ func (s *MigrateService) appendPublishLog(payload map[string]any, ctxTaskID stri
 		ResultURL:     resultURL,
 		Logs:          logsText,
 		AutoAddResult: autoAddJSON,
+		AutoAddStatus: autoAddStatus,
+		AutoAddError:  autoAddError,
+		AutoAddNextAt: autoAddNextAt,
 		CostMS:        cost.Milliseconds(),
 	}
 	if queueTaskID != nil && *queueTaskID > 0 {

@@ -13,6 +13,11 @@ import (
 var (
 	bdinfoMultiBlankLinePattern = regexp.MustCompile(`\n{3,}`)
 	bdinfoColonBlankLinePattern = regexp.MustCompile(`:\s*\n\s*\n`)
+	// bdinfoMergedSubtitleRowPattern 匹配「上一行码率 + 空白 + 下一条字幕行开头」的拼接点。
+	// $1 是上一行到码率为止的内容，$2 是下一条字幕行的开头（含它自己的列间距），替换成换行分开。
+	bdinfoMergedSubtitleRowPattern = regexp.MustCompile(`(\d+(?:\.\d+)?[ \t]*kbps)[ \t]{2,}(Presentation[ \t]+Graphics[ \t]+)`)
+	// bdinfoTrailingBlankPattern 匹配行尾空白（BDInfo 会把每行补齐到固定列宽）。
+	bdinfoTrailingBlankPattern = regexp.MustCompile(`[ \t]+\n`)
 )
 
 type bdinfoPostProcessResult struct {
@@ -118,7 +123,38 @@ func cleanupBDInfoGeneratedFiles(paths ...string) {
 }
 
 func normalizeBDInfoText(content string) string {
-	filtered := bdinfoMultiBlankLinePattern.ReplaceAllString(content, "\n\n")
+	// 先修排版缺陷再压缩空行：拼接修复依赖行内「kbps + 多个空格 + 下一行开头」这个特征。
+	filtered := RepairBDInfoMergedSubtitleRows(content)
+	filtered = bdinfoMultiBlankLinePattern.ReplaceAllString(filtered, "\n\n")
 	filtered = bdinfoColonBlankLinePattern.ReplaceAllString(filtered, ":\n")
 	return strings.TrimSpace(filtered)
+}
+
+// RepairBDInfoMergedSubtitleRows 修复 BDInfoDataSubstractor 的排版缺陷：把被拼到同一行的字幕行拆开。
+//
+// 缺陷形态（线上实测，377 个 BDInfo 种子里有 50 个中招）：
+// BDInfo 的 SUBTITLES 表有四列 Codec/Language/Bitrate/Description，DataSubstractor 重排这张表时，
+// 一旦某条字幕的 Description 为空，它就不写行尾换行，下一条字幕直接接在同一行：
+//
+//	Presentation Graphics  English  43.213 kbps         Presentation Graphics  Chinese  25.572 kbps 简体中文
+//	Presentation Graphics  Chinese  26.172 kbps 繁体中文
+//
+// 期望（每轨一行）：
+//
+//	Presentation Graphics  English  43.213 kbps
+//	Presentation Graphics  Chinese  25.572 kbps 简体中文
+//
+// 只认「kbps + 2 个以上空白 + Presentation Graphics」这个组合：音轨行的码率后面跟的是声道描述
+// （`192 kbps        2.0 / 48 kHz`），不会被误拆；字幕描述里也不会再出现 `Presentation Graphics`。
+// 顺带把行尾补齐到固定列宽留下的空白清掉，避免下游按行切分时多出空字段。
+//
+// 导出供维护脚本复用：历史库里已存的文本要用同一套规则回写，否则修了生成端、旧数据还是拼在一起的。
+func RepairBDInfoMergedSubtitleRows(content string) string {
+	if !strings.Contains(content, "Presentation Graphics") {
+		return content
+	}
+	repaired := bdinfoMergedSubtitleRowPattern.ReplaceAllString(content, "$1\n$2")
+	// 只删行尾空白、保留换行：替换成空串会把换行一起吃掉，导致所有行粘成一坨。
+	repaired = bdinfoTrailingBlankPattern.ReplaceAllString(repaired, "\n")
+	return repaired
 }

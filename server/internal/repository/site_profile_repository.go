@@ -20,23 +20,34 @@ type SiteProfile struct {
 	// ⚠️ 所有参与索引/唯一约束的 string 必须给 size：
 	// gorm 的 MySQL 驱动把未指定长度的 string 映射成 longtext，longtext 上建索引会报
 	// Error 1170 (BLOB/TEXT column used in key specification without a key length)。
-	SiteCode   string  `json:"site_code" gorm:"column:site_code;size:64;uniqueIndex"`
-	Nickname   string  `json:"nickname" gorm:"column:nickname;size:128"`
-	BaseURL    string  `json:"base_url" gorm:"column:base_url;size:255"`
-	UserID     string  `json:"user_id" gorm:"column:user_id;size:64"`
-	Username   string  `json:"username" gorm:"column:username;size:128"`
-	UserClass  string  `json:"user_class" gorm:"column:user_class;size:64"`
-	Uploaded   int64   `json:"uploaded" gorm:"column:uploaded"`
-	Downloaded int64   `json:"downloaded" gorm:"column:downloaded"`
-	Ratio      float64 `json:"ratio" gorm:"column:ratio"`
-	Bonus      float64 `json:"bonus" gorm:"column:bonus"`
+	SiteCode   string `json:"site_code" gorm:"column:site_code;size:64;uniqueIndex"`
+	Nickname   string `json:"nickname" gorm:"column:nickname;size:128"`
+	BaseURL    string `json:"base_url" gorm:"column:base_url;size:255"`
+	UserID     string `json:"user_id" gorm:"column:user_id;size:64"`
+	Username   string `json:"username" gorm:"column:username;size:128"`
+	UserClass  string `json:"user_class" gorm:"column:user_class;size:64"`
+	Uploaded   int64  `json:"uploaded" gorm:"column:uploaded"`
+	Downloaded int64  `json:"downloaded" gorm:"column:downloaded"`
+	// TrueUploaded / TrueDownloaded / TrueRatio 是站点统计的「实际」流量与分享率
+	// （剔除促销流量后的口径）。站点不提供时保持 0，前端按「无值」处理。
+	TrueUploaded   int64   `json:"true_uploaded" gorm:"column:true_uploaded"`
+	TrueDownloaded int64   `json:"true_downloaded" gorm:"column:true_downloaded"`
+	TrueRatio      float64 `json:"true_ratio" gorm:"column:true_ratio"`
+	Ratio          float64 `json:"ratio" gorm:"column:ratio"`
+	Bonus          float64 `json:"bonus" gorm:"column:bonus"`
 	// SeedBonus 为「做种积分」（NexusPHP 里靠做种时长/体积累积的积分，部分站叫「做种得分」「积分」）。
 	// 与魔力值（Bonus）是两套不同的计分体系，站点通常分开显示，因此单独存一列。
 	SeedBonus float64 `json:"seed_bonus" gorm:"column:seed_bonus"`
-	Seeding   int64   `json:"seeding" gorm:"column:seeding"`
-	Leeching  int64   `json:"leeching" gorm:"column:leeching"`
-	Invites   int64   `json:"invites" gorm:"column:invites"`
-	JoinDate  string  `json:"join_date" gorm:"column:join_date;size:64"`
+	// BonusPerHour 是「时魔」（每小时可获得的魔力值），目前只有直接提供该字段的接口站会填。
+	BonusPerHour float64 `json:"bonus_per_hour" gorm:"column:bonus_per_hour"`
+	Seeding      int64   `json:"seeding" gorm:"column:seeding"`
+	// SeedingSize 是做种体积（字节），NexusPHP 资料页「做种体积」/ 接口的 seeding_size。
+	SeedingSize int64 `json:"seeding_size" gorm:"column:seeding_size"`
+	Leeching    int64 `json:"leeching" gorm:"column:leeching"`
+	// Uploads 是发种数（已发布种子数量），资料页「发种数」/ 接口的 uploads。
+	Uploads  int64  `json:"uploads" gorm:"column:uploads"`
+	Invites  int64  `json:"invites" gorm:"column:invites"`
+	JoinDate string `json:"join_date" gorm:"column:join_date;size:64"`
 	// LevelsJSON 存该站完整等级体系（等级名/权限/升级条件/保号标记）的 JSON 文本。
 	// 由 siteprofile 服务写入与解析，接口层输出时展开为 levels 数组（不直接暴露本字段）。
 	LevelsJSON string `json:"-" gorm:"column:levels_json;type:text"`
@@ -135,8 +146,13 @@ func (r *SiteProfileRepository) Upsert(profile SiteProfile) error {
 			profile.UserClass = firstNonEmpty(profile.UserClass, existing.UserClass)
 			profile.Uploaded = keepPositiveInt(profile.Uploaded, existing.Uploaded, 0)
 			profile.Downloaded = keepPositiveInt(profile.Downloaded, existing.Downloaded, 0)
+			profile.TrueUploaded = keepPositiveInt(profile.TrueUploaded, existing.TrueUploaded, 0)
+			profile.TrueDownloaded = keepPositiveInt(profile.TrueDownloaded, existing.TrueDownloaded, 0)
+			profile.SeedingSize = keepPositiveInt(profile.SeedingSize, existing.SeedingSize, 0)
+			profile.Uploads = keepPositiveInt(profile.Uploads, existing.Uploads, 0)
 			profile.Bonus = keepPositiveFloat(profile.Bonus, existing.Bonus, 0)
 			profile.SeedBonus = keepPositiveFloat(profile.SeedBonus, existing.SeedBonus, 0)
+			profile.BonusPerHour = keepPositiveFloat(profile.BonusPerHour, existing.BonusPerHour, 0)
 			profile.Seeding = keepPositiveInt(profile.Seeding, existing.Seeding, 0)
 			profile.Leeching = keepPositiveInt(profile.Leeching, existing.Leeching, 0)
 			profile.Invites = keepPositiveInt(profile.Invites, existing.Invites, 0)
@@ -144,6 +160,9 @@ func (r *SiteProfileRepository) Upsert(profile SiteProfile) error {
 		}
 		if profile.Ratio == 0 {
 			profile.Ratio = existing.Ratio
+		}
+		if profile.TrueRatio == 0 {
+			profile.TrueRatio = existing.TrueRatio
 		}
 		if strings.TrimSpace(profile.LevelsJSON) == "" {
 			profile.LevelsJSON = existing.LevelsJSON
@@ -162,11 +181,17 @@ func (r *SiteProfileRepository) Upsert(profile SiteProfile) error {
 			"user_class":         profile.UserClass,
 			"uploaded":           profile.Uploaded,
 			"downloaded":         profile.Downloaded,
+			"true_uploaded":      profile.TrueUploaded,
+			"true_downloaded":    profile.TrueDownloaded,
+			"true_ratio":         profile.TrueRatio,
 			"ratio":              profile.Ratio,
 			"bonus":              profile.Bonus,
 			"seed_bonus":         profile.SeedBonus,
+			"bonus_per_hour":     profile.BonusPerHour,
 			"seeding":            profile.Seeding,
+			"seeding_size":       profile.SeedingSize,
 			"leeching":           profile.Leeching,
+			"uploads":            profile.Uploads,
 			"invites":            profile.Invites,
 			"join_date":          profile.JoinDate,
 			"source":             profile.Source,

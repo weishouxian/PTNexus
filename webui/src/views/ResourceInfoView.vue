@@ -1,6 +1,7 @@
 <template>
   <div class="resource-info-view">
     <div class="search-and-controls glass-table">
+      <MobileFilterCollapse>
       <el-input
         v-model="searchQuery"
         placeholder="搜索标题/国家/豆瓣ID/IMDbID/TMDbID..."
@@ -11,6 +12,7 @@
       />
       <el-button type="primary" plain @click="applyFilters">查询</el-button>
       <el-button style="margin-left: 8px" @click="clearFilters">清空</el-button>
+      </MobileFilterCollapse>
       <el-button type="primary" plain style="margin-left: 8px" @click="fetchList">刷新</el-button>
     </div>
 
@@ -266,6 +268,7 @@ import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, View, Link, Edit } from '@element-plus/icons-vue'
 import { toPixhostThumbnail } from '@/utils/imageUrl'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 
 interface ResourceInfoItem {
   id: number

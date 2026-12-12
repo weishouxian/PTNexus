@@ -1,7 +1,10 @@
 package siteprofile
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -471,9 +474,22 @@ func TestParseTorrentListSummary(t *testing.T) {
 	cases := map[string]int64{
 		`<br /><b>100</b> 条记录 | 总大小：300.19 GB <a href='/getusertorrentlist.php'>查看列表</a><br /><br />`: 100,
 		`<b>7</b> 筆記錄`: 7,
+		// 1ptba / 13city 这类不带 <b> 的纯文本摘要，带千分位逗号。
+		`901 条记录 | 总大小：5.261 TB &lt;&lt; 上一页 下一页 &gt;&gt;`: 901,
+		`1,383 条记录 | 总大小：35.258 TB`:                        1383,
+		// 人人（audiences）的摘要后面还跟一句分页上限说明，必须取总数 1217 而不是 100。
+		`1217 条记录 Total: 56.460 TB (只显示最新的100条记录，点击查看 完整记录)`: 1217,
+		// 只有分页上限说明、没有总数时不能把 100 当成总数。
+		`(只显示最新的100条记录，点击查看 完整记录)`: 0,
 	}
 	for text, want := range cases {
 		got, ok := parseTorrentListSummary(text)
+		if want == 0 {
+			if ok {
+				t.Errorf("parseTorrentListSummary(%q) 不应命中，实际 %d", text, got)
+			}
+			continue
+		}
 		if !ok || got != want {
 			t.Errorf("parseTorrentListSummary(%q) = %d,%v，期望 %d", text, got, ok, want)
 		}
@@ -564,5 +580,166 @@ func TestParseLooseFloatAbbreviation(t *testing.T) {
 	// 带单位的体积文本不能被当成倍数
 	if got, _ := parseLooseFloat("160.389 TB"); got != 160.389 {
 		t.Errorf("带单位文本不应套用缩写倍数，实际 %v", got)
+	}
+}
+
+// TestParseDetailDocTrueTrafficAndSize 覆盖新增字段：实际流量 / 做种体积 / 发种数。
+//
+// 三组标签都带「上传」「做种」「upload」这类会被包含匹配抢走的字样，必须靠「先取更具体的标签」
+// 保证不串位：实际上传量不能顶掉上传量，做种体积不能顶掉做种数，发种数不能顶掉上传量。
+func TestParseDetailDocTrueTrafficAndSize(t *testing.T) {
+	doc := `
+<table>
+<tr><td class="rowhead">上传量</td><td class="rowfollow">1.5 TB</td></tr>
+<tr><td class="rowhead">实际上传量</td><td class="rowfollow">900 GB</td></tr>
+<tr><td class="rowhead">下载量</td><td class="rowfollow">200 GB</td></tr>
+<tr><td class="rowhead">实际下载量</td><td class="rowfollow">150 GB</td></tr>
+<tr><td class="rowhead">做种数</td><td class="rowfollow">120</td></tr>
+<tr><td class="rowhead">做种体积</td><td class="rowfollow">8.25 TB</td></tr>
+<tr><td class="rowhead">发种数</td><td class="rowfollow">36</td></tr>
+</table>`
+
+	detail := parseDetailDoc(doc)
+	profile := detail.Profile
+
+	if profile.Uploaded != wantBytes("1.5 TB") {
+		t.Errorf("上传量被实际值顶掉了: %d", profile.Uploaded)
+	}
+	if profile.TrueUploaded != wantBytes("900 GB") {
+		t.Errorf("实际上传量解析错误: %d", profile.TrueUploaded)
+	}
+	if profile.Downloaded != wantBytes("200 GB") {
+		t.Errorf("下载量被实际值顶掉了: %d", profile.Downloaded)
+	}
+	if profile.TrueDownloaded != wantBytes("150 GB") {
+		t.Errorf("实际下载量解析错误: %d", profile.TrueDownloaded)
+	}
+	if profile.Seeding != 120 {
+		t.Errorf("做种数被做种体积顶掉了: %d", profile.Seeding)
+	}
+	if profile.SeedingSize != wantBytes("8.25 TB") {
+		t.Errorf("做种体积解析错误: %d", profile.SeedingSize)
+	}
+	if profile.Uploads != 36 {
+		t.Errorf("发种数解析错误: %d", profile.Uploads)
+	}
+	if !detail.UploadsParsed {
+		t.Errorf("资料页有「发种数」时应标记 UploadsParsed，避免再打 ajax 计数")
+	}
+}
+
+// TestParseDetailUploadsMissing 覆盖「皮肤里没有发种数」的情形：必须留待 ajax 兜底。
+func TestParseDetailUploadsMissing(t *testing.T) {
+	doc := `<table>
+<tr><td class="rowhead">上传量</td><td class="rowfollow">1.5 TB</td></tr>
+<tr><td class="rowhead">做种数</td><td class="rowfollow">120</td></tr>
+</table>`
+	detail := parseDetailDoc(doc)
+	if detail.UploadsParsed {
+		t.Errorf("页面没有发种数时不应标记 UploadsParsed")
+	}
+	if detail.Profile.Uploads != 0 {
+		t.Errorf("页面没有发种数时应保持 0，实际 %d", detail.Profile.Uploads)
+	}
+}
+
+// TestParseBonusPerHour 覆盖「时魔」的三种页面写法：中文文案、英文文案、键值行。
+func TestParseBonusPerHour(t *testing.T) {
+	cases := []struct {
+		name string
+		doc  string
+		want float64
+	}{
+		{"中文文案", `<div id="outer">你当前每小时能获取 <b>123.45</b> 个魔力值</div>`, 123.45},
+		{"繁体文案", `<div>你當前每小時能獲取 1,234.5 個魔力值</div>`, 1234.5},
+		{"英文文案", `<div>You are currently getting 88.5 Karma Points per hour</div>`, 88.5},
+		{"键值行", `<table><tr><td class="rowhead">时魔</td><td class="rowfollow">12.3</td></tr></table>`, 12.3},
+		{"没有该数据", `<div>魔力值使用说明</div>`, 0},
+	}
+	for _, c := range cases {
+		got, ok := parseBonusPerHour(c.doc)
+		if c.want == 0 {
+			if ok {
+				t.Errorf("%s：不应解析出时魔，实际 %v", c.name, got)
+			}
+			continue
+		}
+		if !ok || got != c.want {
+			t.Errorf("%s：应为 %v，实际 %v（ok=%v）", c.name, c.want, got, ok)
+		}
+	}
+}
+
+// TestCountUserTorrentsPrefersSummary 验证列表计数以摘要为准：
+// 接口一页最多 100 行，先数行会把 1ptba 的 901 条记录读成 100。
+// 同时验证请求带 Referer：人人（audiences）不带 Referer 会给 200 空响应。
+func TestCountUserTorrentsPrefersSummary(t *testing.T) {
+	capped := strings.Repeat(`<tr><td><a href="details.php?id=1">t</a></td></tr>`, 100)
+	withReferer := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Referer") == "" {
+			return
+		}
+		withReferer++
+		switch r.URL.Path {
+		case "/getusertorrentlistajax.php":
+			_, _ = w.Write([]byte(`901 条记录 | 总大小：5.261 TB` + capped))
+		case "/getusertorrentlist.php":
+			_, _ = w.Write([]byte(`<table>` + capped + `</table>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	if got := countUserTorrents(context.Background(), server.URL, map[string]string{"Cookie": "c"}, "118798", "uploaded"); got != 901 {
+		t.Errorf("应取摘要 901（而不是一页 100 行），实际 %d", got)
+	}
+	if withReferer == 0 {
+		t.Error("列表请求必须带 Referer，否则部分站点返回空响应")
+	}
+	if got := countUserTorrents(context.Background(), server.URL, map[string]string{"Cookie": "c", "Referer": "https://example.test/"}, "1", "uploaded"); got != 901 {
+		t.Errorf("调用方已带 Referer 时不应覆盖，实际 %d", got)
+	}
+}
+
+// TestCountUserTorrentsFallsBackToFullList 验证摘要缺失时退回数行与整页版接口。
+func TestCountUserTorrentsFallsBackToFullList(t *testing.T) {
+	rows := strings.Repeat(`<tr><td><a href="details.php?id=1">t</a></td></tr>`, 7)
+	var hits []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits = append(hits, r.URL.Path)
+		switch r.URL.Path {
+		case "/getusertorrentlistajax.php", "/getusertorrentlist_ajax.php":
+			http.NotFound(w, r)
+		case "/getusertorrentlist.php":
+			_, _ = w.Write([]byte(`<table>` + rows + `</table>`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	if got := countUserTorrents(context.Background(), server.URL, map[string]string{"Cookie": "c"}, "1", "uploaded"); got != 7 {
+		t.Errorf("应退回整页版接口数到 7 行，实际 %d", got)
+	}
+	if len(hits) != 3 {
+		t.Errorf("应依次尝试三个接口，实际 %v", hits)
+	}
+}
+
+// TestCountUserTorrentsNoRecord 验证「没有记录」按 0 处理，且不会再退回整页版接口。
+func TestCountUserTorrentsNoRecord(t *testing.T) {
+	requests := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		_, _ = w.Write([]byte(`沒有記錄`))
+	}))
+	defer server.Close()
+	if got := countUserTorrents(context.Background(), server.URL, map[string]string{"Cookie": "c"}, "1", "uploaded"); got != 0 {
+		t.Errorf("应返回 0，实际 %d", got)
+	}
+	if requests != 1 {
+		t.Errorf("「没有记录」应只请求一次，实际 %d 次", requests)
 	}
 }

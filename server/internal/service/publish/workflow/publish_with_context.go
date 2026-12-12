@@ -150,6 +150,14 @@ func sitePublishSwitchOn(value any, fallback bool) bool {
 	}
 }
 
+// siteEpisodePublishAllowed 解析 sites.allow_episode_publish 开关值（该站是否允许发布分集）。
+// 参数/返回：value 为站点行里的原始值；返回 true 表示允许分集发布。
+// 说明：与 sitePublishSwitchOn 只差默认值 —— 分集默认关闭，字段缺失（老库没这一列）或取值无法识别
+// 一律按「不允许」处理（fail-closed），避免把未配置的站点误放行成分集。
+func siteEpisodePublishAllowed(value any) bool {
+	return sitePublishSwitchOn(value, false)
+}
+
 // parsePublishSwitchText 把 "0"/"1"/"true"/"false" 之类文本开关值转成布尔，无法识别时返回 fallback。
 func parsePublishSwitchText(text string, fallback bool) bool {
 	switch strings.ToLower(strings.TrimSpace(text)) {

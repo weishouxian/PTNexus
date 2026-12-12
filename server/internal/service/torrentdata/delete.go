@@ -46,6 +46,20 @@ func (s *TorrentDataService) DeleteTorrentByHash(payload map[string]any) (map[st
 
 	deleteFiles := boolValue(payload["delete_files"])
 
+	// 合集覆盖保护：待删的分集如果已被某个合集资源覆盖，删除文件等于把这份资源
+	// 从下载器里抹掉。自动删种侧直接跳过；手动删除要求前端二次确认（带 confirm_series_pack）。
+	// 「只删除记录」不动文件、资源仍在做种，因此不做拦截。
+	if deleteFiles && !boolValue(payload["confirm_series_pack"]) {
+		if guard, ok := s.CheckSeriesPackCoverageWithTimeout(hashes); ok && guard.Blocked {
+			return map[string]any{
+				"success":           false,
+				"error":             guard.Reason,
+				"requires_confirm":  true,
+				"series_pack_guard": guard,
+			}, 409
+		}
+	}
+
 	// 待删记录 = 入参 hash + 同内容的所有记录（含隐藏记录）。
 	deleteHashes := make([]string, 0, len(rows))
 	for _, row := range rows {

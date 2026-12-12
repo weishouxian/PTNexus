@@ -61,6 +61,9 @@ func NewApp() (*App, error) {
 	if err := repository.NewMigrateRepository(store).BackfillOfficialSites(); err != nil {
 		logx.Warnf("启动", "回填官种站失败 err=%v", err)
 	}
+	// 剧集坐标（series_key 等）随种子同步写入，升级前的存量行为空；
+	// 删种前的「是否已有合集」判定与按资源筛选都依赖它，这里异步补一次，不阻塞启动。
+	go repository.BackfillTorrentSeriesKeys(store)
 
 	if err := cfgManager.UseStore(repository.NewAppSettingsRepository(store)); err != nil {
 		return nil, fmt.Errorf("init database settings failed: %w", err)
@@ -136,6 +139,8 @@ func NewApp() (*App, error) {
 		scheduledSeedScheduler.TriggerTask(taskID)
 	})
 	migrateService.StartPublishQueueWorker()
+	// 加种补偿：发布成功但种子没进下载器的记录，按 30m/1h/3h/6h 退避自动重新加种。
+	migrateService.StartAutoAddRetryWorker()
 	scheduledSeedScheduler.Start()
 	scheduledSeedHandler := handler.NewScheduledSeedHandler(scheduledSeedRepo, scheduledSeedScheduler)
 
@@ -143,8 +148,18 @@ func NewApp() (*App, error) {
 	// 「一种多站」删除种子时，需要把命中的自动发种记录一并标记为 retained。
 	torrentDataService.SetAutoSeedRepository(autoSeedRepo)
 	autoSeedService := autoseed.NewService(autoSeedRepo, cfgManager)
-	autoSeedService.SetEnqueueFn(migrateService.EnqueuePublishQueueBatch)
+	setEnqueueFn := migrateService.EnqueuePublishQueueBatch
+	autoSeedService.SetEnqueueFn(setEnqueueFn)
 	autoSeedService.SetFetchSeedFn(migrateService.FetchAndStore)
+	// 保种到期删种前先问「一种多站」：该分集是否已被某个合集资源覆盖。
+	// 覆盖时保种清理跳过（宁可多保、不误删仍在做种的资源），并在日志里说明原因。
+	autoSeedService.SetSeriesPackGuard(func(hashes []string) (bool, string) {
+		guard, ok := torrentDataService.CheckSeriesPackCoverageWithTimeout(hashes)
+		if !ok || !guard.Blocked {
+			return false, ""
+		}
+		return true, guard.Reason
+	})
 	// 自动发种日志：进度/截图/mediainfo/ptgen/发种事件统一落 auto_seed_logs，供页面「自动发种日志」页签查询。
 	autoSeedService.SetLogRepository(repository.NewAutoSeedLogRepository(store))
 	// 设置页改「轮询间隔」后立刻唤醒调度器重算，避免要等满上一轮才生效。
@@ -440,6 +455,9 @@ func registerRoutes(
 		api.GET("/publish_logs", migrateHandler.PublishLogs)
 		api.POST("/publish_logs/delete", migrateHandler.BatchDeletePublishLogs)
 		api.POST("/publish_logs/re_add_downloader", migrateHandler.ReAddPublishLogToDownloader)
+		// 加种补偿：统计卡片 / 批量忽略。批量重加种复用上面的 re_add_downloader（请求体带 ids）。
+		api.GET("/publish_logs/auto_add_stats", migrateHandler.PublishLogAutoAddStats)
+		api.POST("/publish_logs/auto_add_ignore", migrateHandler.IgnorePublishLogAutoAdd)
 		api.GET("/publish_logs/by_queue_task/:id", migrateHandler.GetPublishLogByQueueTask)
 	}
 
@@ -463,6 +481,7 @@ func registerRoutes(
 		migrateAPI.POST("/publish_queue/tasks/:queue_task_id/publish_now", migrateHandler.PublishQueuePublishNow)
 		migrateAPI.DELETE("/publish_queue/tasks/:queue_task_id", migrateHandler.PublishQueueDeleteTask)
 		migrateAPI.DELETE("/publish_queue/finished", migrateHandler.PublishQueueClearFinished)
+		migrateAPI.POST("/publish_queue/cancel_all", migrateHandler.PublishQueueCancelAll)
 
 		migrateAPI.POST("/batch_fetch_seed_data", migrateHandler.BatchFetchSeedData)
 		migrateAPI.POST("/update_preview_data", migrateHandler.UpdatePreviewData)
@@ -519,6 +538,8 @@ func registerRoutes(
 		sitesAPI.GET("/profiles/daily", siteDataHandler.Daily)
 		// 上传增量趋势：按天/按月聚合，供趋势折线图使用。
 		sitesAPI.GET("/profiles/trend", siteDataHandler.Trend)
+		// 单站按天历史：站点数据弹框的折线图 + 明细表（site 必填，from 空为近 7 天）。
+		sitesAPI.GET("/profiles/history", siteDataHandler.SiteHistory)
 		// 自动领取任务：GET 读计划与任务快照，POST /config 保存计划，POST /run 立即执行（异步）。
 		sitesAPI.GET("/tasks", siteTaskHandler.List)
 		sitesAPI.POST("/tasks/run", siteTaskHandler.Run)
@@ -533,14 +554,9 @@ func registerRoutes(
 		sitesAPI.GET("/tasks/summary", siteTaskHandler.TaskSummary)
 		// 清空执行日志：POST /tasks/logs/clear（body 带筛选条件，全空则清空整表）。
 		sitesAPI.POST("/tasks/logs/clear", siteTaskHandler.ClearLogs)
-		// 每日签到：签到入口由 signin_targets.go 的静态清单决定，不做能力探测。
-		// 直接执行（/tasks/signin/run）或建计划（/tasks/signin/plans），都是异步，
-		// 前端轮询 GET /tasks 看 signin 字段。
-		sitesAPI.POST("/tasks/signin/run", siteTaskHandler.SigninNow)
-		// 一键给「已配置签到页」的站点建每日签到计划（默认 08:00 + 随机延后 10 分钟）。
-		sitesAPI.POST("/tasks/signin/plans", siteTaskHandler.CreateSigninPlans)
-		// 当日签到汇总：成功/失败/待签各多少站，失败站点带原因（query date=YYYY-MM-DD）。
-		sitesAPI.GET("/tasks/signin/summary", siteTaskHandler.SigninSummary)
+		// 每日签到已从「自动领取任务」下线：不再注册 /tasks/signin/* 路由，
+		// 历史签到计划由 service 层过滤，调度器也不会再捞到它们。
+		// 签到实现（signinOnce / SigninDaySummary）仍保留在 sitetask 包里，需要时可重新挂路由。
 	}
 
 	configAPI := engine.Group("/api/config")

@@ -6,7 +6,6 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/pt-nexus/server/internal/config"
 	"github.com/pt-nexus/server/internal/platform/logx"
 	acquirefetch "github.com/pt-nexus/server/internal/service/acquire/fetch"
 	processingtagging "github.com/pt-nexus/server/internal/service/processing/tagging"
@@ -139,8 +138,8 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 	}
 
 	// 检查前端是否已确认跳过受限标签检查。
-	// 注意：该旁路只对「禁转/限转」生效 —— 「分集」由站点 YAML 的 allow_episode_publish 裁决，
-	// 不接受前端逐次放行，否则配置就形同虚设。
+	// 注意：该旁路只对「禁转/限转」生效 —— 「分集」由站点设置页的
+	//「允许发布分集」开关裁决，不接受前端逐次放行，否则配置就形同虚设。
 	skipRestrictedCheck := false
 	if v, ok := uploadData["skip_restricted_check"]; ok {
 		if b, isBool := v.(bool); isBool {
@@ -156,7 +155,7 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 	// 禁转/限转/分集标签同样只约束正式发种：候选只是「申请上传」，由站点管理员裁决，不做前置拦截。
 	if restricted := publishuploader.DetectRestrictedTags(uploadData); len(restricted) > 0 && !isOfferPublish {
 		logx.Infof("发布-候选模式", "候选申请忽略受限标签检查 target=%s tags=%v", targetNickname, restricted)
-		// 分集单独裁决：目标站点 YAML 写了 allow_episode_publish 才允许发布，默认拦截。
+		// 分集单独裁决：目标站点在「站点设置」里开启「允许发布分集」才允许，默认拦截。
 		episodeTags := make([]string, 0, 1)
 		otherTags := make([]string, 0, len(restricted))
 		for _, tag := range restricted {
@@ -168,11 +167,11 @@ func ExecutePublish(input PublishExecutionInput, deps PublishExecutionDeps) (map
 		}
 		if len(episodeTags) > 0 {
 			// 分集发布只由站点级开关裁决：
-			//   sites_data.json 的 allow_episode_publish —— 目标站显式写 true 才允许；
-			//   不配置 / false 一律拦截（fail-closed）。
+			//   站点设置页的「允许发布分集」（sites.allow_episode_publish）—— 显式开启才允许；
+			//   未开启 / 老库缺列一律拦截（fail-closed）。
 			siteCode := strings.TrimSpace(toStringAny(targetInfo["site"], strings.ToLower(targetSite)))
-			if !config.SiteAllowsEpisodePublish(siteCode) {
-				message := "🚫 发布前标签限制: 检测到分集标签，目标站未开启分集发布"
+			if !siteEpisodePublishAllowed(targetInfo["allow_episode_publish"]) {
+				message := "🚫 发布前标签限制: 检测到分集标签，目标站未开启分集发布（可在站点管理里打开该站的「允许发布分集」）"
 				logx.Infof("发布-分集限制", "拦截发布 target=%s code=%s tags=%v 站点允许=false",
 					targetNickname, siteCode, episodeTags)
 				return map[string]any{

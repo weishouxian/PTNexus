@@ -63,6 +63,13 @@ func (s *MigrateService) FetchAndStore(payload map[string]any) (map[string]any, 
 		RefreshMediainfo: s.refreshMediainfoAsync,
 		PTGenTokens:      s.ptgenTokens(),
 		RootConfig:       rootConfig,
+		// 资源信息库入口：抓取前先查库复用，PTGen 拉到结果后强覆盖写回（见 repairContentDuringFetch）。
+		ResourceInfoLookup: func(doubanLink, imdbLink, tmdbLink string) *processingshared.ResourceInfoContent {
+			return processingpersist.LookupContent(s.repo, doubanLink, imdbLink, tmdbLink)
+		},
+		ResourceInfoSave: func(input processingshared.ResourceInfoPTGenInput) {
+			processingpersist.SavePTGenInput(s.repo, input)
+		},
 	}
 
 	entryResult, statusCode, isAcquireError, runErr := processingpersist.ExecuteFetchAndStoreEntry(

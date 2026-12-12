@@ -18,6 +18,7 @@
         </el-button>
       </el-tooltip>
 
+      <MobileFilterCollapse>
       <el-select
         v-model="statusFilter"
         placeholder="状态筛选"
@@ -30,6 +31,7 @@
         <el-option label="已暂停" value="paused" />
         <el-option label="已完成" value="completed" />
       </el-select>
+      </MobileFilterCollapse>
 
       <div class="batch-actions">
         <span class="batch-count" :class="{ 'batch-count-active': selectedRows.length > 0 }">
@@ -249,6 +251,7 @@ import { ensureSiteOrderLoaded, sortSitesByManagedOrder } from '@/utils/siteOrde
 import { Refresh } from '@element-plus/icons-vue'
 import TaskFormDialog from '@/components/scheduled-seed/TaskFormDialog.vue'
 import PublishLogsDrawer from '@/components/scheduled-seed/PublishLogsDrawer.vue'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 
 const emits = defineEmits(['ready'])
 

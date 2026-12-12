@@ -4,7 +4,10 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
+
+	"gorm.io/gorm"
 
 	"github.com/pt-nexus/server/internal/platform/logx"
 )
@@ -96,11 +99,21 @@ func (r *MigrateRepository) FindResourceInfoByTmdbID(tmdbID string) (*ResourceIn
 	return r.findResourceInfoByColumn("tmdb_id", tmdbID)
 }
 
+// resourceInfoUpsertMu 串行化「查到没有再插入」这一临界区。
+//
+// 同一部作品被多个种子同时预览/发布时，两个 goroutine 会同时查不到记录、各插一行，
+// 历史库里的重复行（同一 douban_id 两行、同秒写入）就是这么产生的。
+// 资源信息只在缓存未命中时写库，频率很低，用包级互斥锁足够，
+// 也不做「分片锁」——多列 ID 的组合键容易锁序不一致反而死锁。
+var resourceInfoUpsertMu sync.Mutex
+
 // UpsertResourceInfo 按“任一 ID 命中即视为同一资源”的策略写入资源信息。
 // 参数/返回：info 为待写入资源；仅当库中不存在时才插入新记录；
 // 若资源已存在则**直接复用库内数据、不回写、不更新任何字段**（已存在则不修改）。
 // 失败场景：仓储未初始化、查询失败或写入失败时返回错误。
 // 副作用：仅当资源不存在时写入 resource_info 表（INSERT），存在时不产生任何写操作。
+//
+// 查询与插入放在同一事务里，并由 resourceInfoUpsertMu 串行化，避免并发写入产生重复行。
 func (r *MigrateRepository) UpsertResourceInfo(info *ResourceInfo) error {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return errors.New("migrate repo is nil")
@@ -118,28 +131,21 @@ func (r *MigrateRepository) UpsertResourceInfo(info *ResourceInfo) error {
 	info.Summary = strings.TrimSpace(info.Summary)
 	info.Screenshots = strings.TrimSpace(info.Screenshots)
 
-	type finder struct {
-		id     string
-		lookup func(string) (*ResourceInfo, error)
+	resourceInfoUpsertMu.Lock()
+	defer resourceInfoUpsertMu.Unlock()
+
+	tx := r.store.DB.Begin()
+	if tx.Error != nil {
+		return tx.Error
 	}
-	lookups := []finder{
-		{info.DoubanID, r.FindResourceInfoByDoubanID},
-		{info.ImdbID, r.FindResourceInfoByImdbID},
-		{info.TmdbID, r.FindResourceInfoByTmdbID},
-	}
-	var existing *ResourceInfo
-	for _, item := range lookups {
-		if item.id == "" {
-			continue
-		}
-		row, err := item.lookup(item.id)
-		if err != nil {
-			return err
-		}
-		if row != nil {
-			existing = row
-			break
-		}
+	defer func() {
+		// Commit 之后再 Rollback 是空操作；这里只兜住提前返回的分支。
+		_ = tx.Rollback()
+	}()
+
+	existing, err := findResourceInfoInTx(tx, info.DoubanID, info.ImdbID, info.TmdbID)
+	if err != nil {
+		return err
 	}
 
 	now := time.Now().Format("2006-01-02 15:04:05")
@@ -147,7 +153,10 @@ func (r *MigrateRepository) UpsertResourceInfo(info *ResourceInfo) error {
 		info.CreatedAt = now
 		info.UpdatedAt = now
 		info.ID = 0
-		return r.store.DB.Create(info).Error
+		if err := tx.Create(info).Error; err != nil {
+			return err
+		}
+		return tx.Commit().Error
 	}
 
 	// 资源已存在：默认不回写、不更新任何字段，也不把本次抓取信息合并回库内记录，
@@ -157,14 +166,46 @@ func (r *MigrateRepository) UpsertResourceInfo(info *ResourceInfo) error {
 	if info.Year == "" || info.Year == strings.TrimSpace(existing.Year) {
 		return nil
 	}
-	if err := r.store.DB.Table("resource_info").Where("id = ?", existing.ID).Updates(map[string]any{
+	if err := tx.Table("resource_info").Where("id = ?", existing.ID).Updates(map[string]any{
 		"year":       info.Year,
 		"updated_at": now,
 	}).Error; err != nil {
 		return err
 	}
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
 	logx.Infof(resourceInfoRepoLogModule, "资源信息年份已覆盖 id=%d before=%s after=%s", existing.ID, existing.Year, info.Year)
 	return nil
+}
+
+// findResourceInfoInTx 在事务内按 豆瓣ID > IMDbID > TMDbID 的优先级查已有记录。
+// 参数/返回：tx 为事务句柄；三个 ID；命中返回记录，未命中返回 nil。
+// 失败场景：查询失败时返回错误。
+// 副作用：仅读取 resource_info 表。
+func findResourceInfoInTx(tx *gorm.DB, doubanID, imdbID, tmdbID string) (*ResourceInfo, error) {
+	lookups := []struct {
+		column string
+		value  string
+	}{
+		{"douban_id", doubanID},
+		{"imdb_id", imdbID},
+		{"tmdb_id", tmdbID},
+	}
+	for _, item := range lookups {
+		if strings.TrimSpace(item.value) == "" {
+			continue
+		}
+		rows := make([]ResourceInfo, 0, 1)
+		if err := tx.Table("resource_info").Where(item.column+" = ?", strings.TrimSpace(item.value)).
+			Limit(1).Scan(&rows).Error; err != nil {
+			return nil, err
+		}
+		if len(rows) > 0 {
+			return &rows[0], nil
+		}
+	}
+	return nil, nil
 }
 
 // UpdateResourceInfo 按主键 ID 更新资源信息的可编辑字段（标题/年份/国家/三个 ID/海报/简介/截图），

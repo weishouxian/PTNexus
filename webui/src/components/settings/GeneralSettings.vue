@@ -312,32 +312,16 @@
       </div>
 
       <!-- IYUU日志对话框 -->
-      <el-dialog v-model="iyuuLogsDialogVisible" title="IYUU 查询日志" width="800px" top="50px">
-        <div v-loading="loadingLogs" style="height: 500px; overflow-y: auto">
-          <div v-if="iyuuLogs.length === 0" style="text-align: center; padding: 20px; color: #999">
-            暂无日志记录
-          </div>
-          <div v-else>
-            <div
-              v-for="(log, index) in iyuuLogs"
-              :key="index"
-              style="padding: 8px 0; border-bottom: 1px solid #eee; font-size: 12px"
-            >
-              <span style="color: #999; margin-right: 10px">[{{ log.timestamp }}]</span>
-              <span
-                :style="{
-                  color:
-                    log.level === 'ERROR'
-                      ? '#F56C6C'
-                      : log.level === 'WARNING'
-                        ? '#E6A23C'
-                        : log.level === 'INFO'
-                          ? '#409EFF'
-                          : '#67C23A',
-                }"
-                >[{{ log.level }}]</span
-              >
-              <span style="margin-left: 10px">{{ log.message }}</span>
+      <el-dialog v-model="iyuuLogsDialogVisible" title="IYUU 查询日志" width="820px" top="50px">
+        <div v-loading="loadingLogs" class="iyuu-log-panel">
+          <el-empty v-if="iyuuLogs.length === 0" description="暂无日志记录" :image-size="72" />
+          <div v-else class="iyuu-log-list">
+            <div v-for="(log, index) in iyuuLogs" :key="index" class="iyuu-log-row">
+              <span class="iyuu-log-time">{{ log.timestamp || '—' }}</span>
+              <span class="iyuu-log-level" :class="`is-${iyuuLogLevelKey(log.level)}`">
+                {{ log.level || 'INFO' }}
+              </span>
+              <span class="iyuu-log-message">{{ log.message }}</span>
             </div>
           </div>
         </div>
@@ -1264,6 +1248,33 @@ interface IYUULog {
   message: string
 }
 
+/** 后端返回结构可能变化（旧版是 "[LEVEL] msg" 字符串），这里统一成三段式，避免整行渲染成空框。 */
+const normalizeIYUULog = (raw: unknown): IYUULog => {
+  if (typeof raw === 'string') {
+    const matched = raw.match(/^\[([^\]]+)\]\s*([\s\S]*)$/)
+    return {
+      timestamp: '',
+      level: (matched?.[1] || 'INFO').toUpperCase(),
+      message: matched?.[2] || raw,
+    }
+  }
+  const entry = (raw || {}) as Partial<IYUULog>
+  return {
+    timestamp: String(entry.timestamp || ''),
+    level: String(entry.level || 'INFO').toUpperCase(),
+    message: String(entry.message || ''),
+  }
+}
+
+/** 等级 → 配色 key（ERROR/WARNING/SUCCESS/INFO）。 */
+const iyuuLogLevelKey = (level?: string) => {
+  const value = String(level || '').toUpperCase()
+  if (value === 'ERROR' || value === 'ERR') return 'error'
+  if (value === 'WARNING' || value === 'WARN') return 'warning'
+  if (value === 'SUCCESS') return 'success'
+  return 'info'
+}
+
 // 转种设置相关
 type PublishBatchConcurrencyMode = 'cpu' | 'manual' | 'all'
 
@@ -1969,7 +1980,10 @@ const showIyuuLogs = async () => {
   try {
     const response = await axios.get('/api/iyuu/logs')
     if (response.data.success) {
-      iyuuLogs.value = response.data.logs || []
+      // 后端按追加顺序返回，这里倒序让最新一条在最上面。
+      iyuuLogs.value = (Array.isArray(response.data.logs) ? response.data.logs : [])
+        .map(normalizeIYUULog)
+        .reverse()
     } else {
       ElMessage.error(response.data.message || '获取日志失败')
       iyuuLogs.value = []
@@ -2599,6 +2613,85 @@ onMounted(() => {
     padding: 16px;
     height: auto;
     min-height: 320px;
+  }
+}
+/* IYUU 查询日志弹框：时间 / 等级 / 内容 三段对齐，窄屏也能换行不挤成一坨 */
+.iyuu-log-panel {
+  height: 500px;
+  overflow-y: auto;
+}
+
+.iyuu-log-list {
+  display: flex;
+  flex-direction: column;
+}
+
+.iyuu-log-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 6px;
+  border-bottom: 1px dashed var(--el-border-color-lighter);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+.iyuu-log-row:hover {
+  background: var(--el-fill-color-light);
+}
+
+.iyuu-log-time {
+  flex: 0 0 auto;
+  width: 132px;
+  color: var(--el-text-color-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.iyuu-log-level {
+  flex: 0 0 auto;
+  min-width: 62px;
+  padding: 0 6px;
+  border-radius: 4px;
+  text-align: center;
+  font-weight: 600;
+}
+
+.iyuu-log-level.is-info {
+  color: var(--el-color-info);
+  background: var(--el-color-info-light-9);
+}
+
+.iyuu-log-level.is-success {
+  color: var(--el-color-success);
+  background: var(--el-color-success-light-9);
+}
+
+.iyuu-log-level.is-warning {
+  color: var(--el-color-warning);
+  background: var(--el-color-warning-light-9);
+}
+
+.iyuu-log-level.is-error {
+  color: var(--el-color-danger);
+  background: var(--el-color-danger-light-9);
+}
+
+.iyuu-log-message {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: var(--el-text-color-primary);
+  word-break: break-word;
+  white-space: pre-wrap;
+}
+
+@media (max-width: 768px) {
+  .iyuu-log-time {
+    width: 96px;
+    font-size: 11px;
+  }
+
+  .iyuu-log-level {
+    min-width: 52px;
   }
 }
 </style>

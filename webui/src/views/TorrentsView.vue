@@ -19,6 +19,7 @@
       </el-button>
 
       <div class="standard-filter-group">
+        <MobileFilterCollapse>
         <el-select
           v-model="activeFilters.mediumFilters"
           multiple
@@ -70,9 +71,11 @@
             :value="value"
           />
         </el-select>
+        </MobileFilterCollapse>
       </div>
 
       <div class="name-header-container">
+        <MobileFilterCollapse>
         <el-input
           v-model="nameSearch"
           placeholder="搜索名称..."
@@ -80,6 +83,7 @@
           class="search-input"
           @click.stop
         />
+        </MobileFilterCollapse>
         <span class="name-header-actions" @click.stop>
               <ColumnToggle
                 v-model="visibleColumns"
@@ -112,6 +116,13 @@
               </el-button>
             </span>
       </div>
+    </div>
+
+    <!-- 剧集坐标筛选：从「删除分集被合集拦下 → 查看该资源全部种子」跳转过来时显示 -->
+    <div v-if="seriesFilter" class="series-filter-bar">
+      <span class="series-filter-label">按资源筛选：</span>
+      <el-tag type="warning" closable @close="clearSeriesFilter">{{ seriesFilterLabel }}</el-tag>
+      <span class="series-filter-hint">同一部剧的分集与合集都会列在这里</span>
     </div>
 
     <!-- 最近一次获取下载器数据的时间与各下载器磁盘余量（跟随顶部下载器选择） -->
@@ -1379,7 +1390,7 @@
 
 <script setup lang="ts">
 import { ref, onMounted, onUnmounted, reactive, watch, nextTick, computed } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { Download, Close, CaretBottom } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import type { TableInstance, Sort } from 'element-plus'
@@ -1387,6 +1398,7 @@ import type { ElTree } from 'element-plus'
 import axios from 'axios'
 import CrossSeedPanel from '../components/CrossSeedPanel.vue'
 import BatchFetchPanel from '../components/BatchFetchPanel.vue'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 import SiteDataViewer from '../components/SiteDataViewer.vue'
 import ColumnToggle from '../components/ColumnToggle.vue'
 import type { ColumnDef } from '../components/ColumnToggle.vue'
@@ -1452,6 +1464,7 @@ interface PathNode {
 type SourceSiteOption = { siteName: string } & SiteData
 
 const router = useRouter()
+const route = useRoute()
 
 const tableRef = ref<TableInstance | null>(null)
 const loading = ref<boolean>(true)
@@ -1728,6 +1741,89 @@ const activeFilterCount = computed(() => {
 })
 
 // 组装 /api/data 的筛选参数：列表与「IYUU 批量查询」共用同一套口径，避免两处漏字段。
+// ── 剧集坐标筛选（分集 ⇄ 合集 同资源视图） ──
+// 触发方式只有一处：删除分集种子时被「该分集已被合集覆盖」拦下，点「查看该资源全部种子」跳过来。
+// 这里不复用名称搜索：同一个资源的分集/合集命名不同，只有系列键 + 季号才能把它们串在一起。
+type SeriesPackMatch = {
+  hash: string
+  name: string
+  size: number
+  episodes: string
+  season: number
+  confirmed: boolean
+  fingerprint_matched: number
+  fingerprint_total: number
+  fingerprint_ratio: number
+  note: string
+}
+
+type SeriesPackGuard = {
+  blocked: boolean
+  confirmed: boolean
+  reason: string
+  resource: string
+  series_key: string
+  season: number
+  packs: SeriesPackMatch[]
+}
+
+const seriesFilter = ref<{ key: string; season: number; label: string } | null>(null)
+
+const seriesFilterLabel = computed(() => seriesFilter.value?.label || '')
+
+// 把「系列键|年份」还原成可读标题（只用于展示）。
+const seriesKeyToLabel = (key: string, season: number) => {
+  const title = (key.split('|')[0] || '').trim() || '该资源'
+  return season > 0 ? `${title} 第${season}季` : title
+}
+
+const applySeriesFilterFromRoute = () => {
+  const key = String(route.query.series_key || '').trim()
+  if (!key) return
+  const rawSeason = Number(route.query.series_season || 0)
+  const season = Number.isFinite(rawSeason) && rawSeason > 0 ? rawSeason : 0
+  const labelParam = String(route.query.series_label || '').trim()
+  seriesFilter.value = {
+    key,
+    season,
+    label: labelParam || seriesKeyToLabel(key, season),
+  }
+}
+
+const clearSeriesFilter = async () => {
+  seriesFilter.value = null
+  if (route.query.series_key) {
+    const nextQuery = { ...route.query }
+    delete nextQuery.series_key
+    delete nextQuery.series_season
+    delete nextQuery.series_label
+    await router.replace({ path: '/torrents', query: nextQuery })
+  }
+  currentPage.value = 1
+  await fetchData()
+}
+
+// 删种弹窗里点「查看该资源全部种子」时人已经在 /torrents 上，路由不会重挂组件，
+// 因此必须监听 query 变化自行重新应用筛选，否则跳转后列表毫无变化。
+watch(
+  () => [route.query.series_key, route.query.series_season, route.query.series_label].join('|'),
+  async (current, previous) => {
+    if (current === previous) return
+    const key = String(route.query.series_key || '').trim()
+    if (!key) {
+      if (seriesFilter.value) {
+        seriesFilter.value = null
+        currentPage.value = 1
+        if (!isInitializing.value) await fetchData()
+      }
+      return
+    }
+    applySeriesFilterFromRoute()
+    currentPage.value = 1
+    if (!isInitializing.value) await fetchData()
+  },
+)
+
 const buildFilterQueryParams = () => {
   const lastPublish = resolveLastPublishRange()
   return {
@@ -1746,6 +1842,9 @@ const buildFilterQueryParams = () => {
     max_site_count: String(parseSiteCount(activeFilters.maxSiteCount)),
     last_publish_from: lastPublish.from,
     last_publish_to: lastPublish.to,
+    // 剧集坐标筛选：删种保护的「查看该资源全部种子」跳转带过来的条件。
+    series_key: seriesFilter.value?.key ?? '',
+    series_season: seriesFilter.value?.season ? String(seriesFilter.value.season) : '',
   }
 }
 
@@ -2754,6 +2853,97 @@ const resolveTorrentUrl = async (row: Torrent) => {
   }
 }
 
+// ── 删种前的「合集覆盖」保护 ──
+// 服务端在真正删文件前会判断这份分集是否已被某个合集种子完整覆盖：
+// 命中时返回 409 + series_pack_guard，这里弹二次确认，并把「查看该资源全部种子」接到列表筛选。
+const escapeHtmlText = (value: string) =>
+  value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+
+const formatBytesForHint = (bytes: number) => {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '-'
+  const units = ['B', 'KB', 'MB', 'GB', 'TB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit += 1
+  }
+  return `${value.toFixed(value >= 100 || unit === 0 ? 0 : 1)} ${units[unit]}`
+}
+
+const jumpToSeriesResource = (guard: SeriesPackGuard) => {
+  const query: Record<string, string> = { series_key: guard.series_key }
+  if (guard.season > 0) query.series_season = String(guard.season)
+  if (guard.resource) query.series_label = guard.resource
+  void router.push({ path: '/torrents', query })
+}
+
+// 返回 true 表示用户确认「仍然删除」；false 表示放弃（选「查看该资源全部种子」时会顺带跳转）。
+const confirmSeriesPackGuard = async (guard: SeriesPackGuard): Promise<boolean> => {
+  const packs = Array.isArray(guard.packs) ? guard.packs.slice(0, 5) : []
+  const items = packs
+    .map((pack) => {
+      const evidence = pack.confirmed
+        ? `文件指纹 ${pack.fingerprint_matched}/${pack.fingerprint_total}`
+        : pack.fingerprint_total > 0
+          ? `指纹仅命中 ${pack.fingerprint_matched}/${pack.fingerprint_total}`
+          : '未取到文件列表'
+      const meta = [formatBytesForHint(pack.size), pack.episodes ? `集 ${pack.episodes}` : '']
+        .filter(Boolean)
+        .join(' · ')
+      return `<li style="margin-bottom:6px;line-height:1.5">${escapeHtmlText(pack.name || pack.hash)}<br>
+        <span style="opacity:.75">${escapeHtmlText(meta)}｜${escapeHtmlText(evidence)}</span></li>`
+    })
+    .join('')
+  const more = guard.packs && guard.packs.length > packs.length
+    ? `<p style="opacity:.75">另有 ${guard.packs.length - packs.length} 个合集未列出。</p>`
+    : ''
+  const html = `<p style="line-height:1.6">${escapeHtmlText(guard.reason)}</p>
+    <ul style="padding-left:18px;margin:8px 0">${items}</ul>${more}
+    <p style="opacity:.75;line-height:1.6">删除后这份资源只剩合集，请先确认合集仍在做种。</p>`
+  try {
+    await ElMessageBox.confirm(html, `该分集已被合集覆盖${guard.confirmed ? '（指纹已确认）' : ''}`, {
+      dangerouslyUseHTMLString: true,
+      confirmButtonText: '仍然删除分集',
+      cancelButtonText: '查看该资源全部种子',
+      distinguishCancelAndClose: true,
+      type: 'warning',
+      closeOnClickModal: false,
+    })
+    return true
+  } catch (error: unknown) {
+    if (error === 'cancel') {
+      jumpToSeriesResource(guard)
+    }
+    return false
+  }
+}
+
+// 统一删除请求：命中合集保护时先二次确认，确认后带 confirm_series_pack 重发。
+// 返回 cancelled=true 表示用户在看提示时放弃删除（调用方直接返回，不当成错误）。
+const requestDeleteWithSeriesGuard = async (
+  payload: Record<string, unknown>,
+): Promise<{ data: Record<string, unknown> } | { cancelled: true }> => {
+  try {
+    const response = await axios.post('/api/data/delete', payload)
+    return { data: response.data as Record<string, unknown> }
+  } catch (error: unknown) {
+    const response = axios.isAxiosError(error) ? error.response : undefined
+    const guard = (response?.data as { series_pack_guard?: SeriesPackGuard } | undefined)?.series_pack_guard
+    if (response?.status === 409 && guard) {
+      const force = await confirmSeriesPackGuard(guard)
+      if (!force) return { cancelled: true }
+      const retried = await axios.post('/api/data/delete', { ...payload, confirm_series_pack: true })
+      return { data: retried.data as Record<string, unknown> }
+    }
+    throw error
+  }
+}
+
 const deleteTorrentRow = async (row: Torrent) => {
 	const hash = (row.hash || '').trim()
 	const hashes = Array.from(new Set([...(row.hashes || []), hash].map((item) => item.trim()).filter(Boolean)))
@@ -2787,12 +2977,16 @@ const deleteTorrentRow = async (row: Torrent) => {
 	if (deletingRowHash.value) return
 	deletingRowHash.value = hash
 	try {
-		const response = await axios.post('/api/data/delete', {
+		const outcome = await requestDeleteWithSeriesGuard({
 			hash,
 			hashes,
 			delete_files: deleteFiles,
 		})
-    const result = response.data as {
+		if ('cancelled' in outcome) {
+			// 用户在「已被合集覆盖」提示里选择了查看资源，删除意图已撤销。
+			return
+		}
+    const result = outcome.data as {
       success?: boolean
       message?: string
       error?: string
@@ -2971,11 +3165,14 @@ const batchDeleteTorrents = async () => {
 
   batchDeleting.value = true
   try {
-    const response = await axios.post('/api/data/delete', {
+    const outcome = await requestDeleteWithSeriesGuard({
       hashes,
       delete_files: deleteFiles,
     })
-    const result = response.data as {
+    if ('cancelled' in outcome) {
+      return
+    }
+    const result = outcome.data as {
       success?: boolean
       message?: string
       error?: string
@@ -4046,6 +4243,9 @@ onMounted(async () => {
   isInitializing.value = true
   loading.value = true
 
+  // 剧集坐标筛选先落位：后面的 fetchDataWithoutLoadingControl 会把它带进查询参数。
+  applySeriesFilterFromRoute()
+
   try {
     const isFirstVisit = !torrentsViewState.hasInitializedOnce
     await loadUiSettings(isFirstVisit)
@@ -4659,6 +4859,24 @@ watch(visibleColumns, () => {
   margin: -4px 0 8px;
   font-size: 12px;
   color: #6b7280;
+}
+
+/* 剧集坐标筛选条：只在从「合集覆盖」提示跳转过来时出现 */
+.series-filter-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin: -4px 0 8px;
+  font-size: 12px;
+}
+
+.series-filter-label {
+  color: #6b7280;
+}
+
+.series-filter-hint {
+  color: #9ca3af;
 }
 
 .sync-meta-time {

@@ -105,6 +105,24 @@ func (h *Handler) PublishQueuePublishNow(c *gin.Context) {
 	c.JSON(status, result)
 }
 
+// PublishQueueCancelAll 取消当前范围内全部待发布（queued）任务。
+// 参数/返回：请求体可选，支持 {"downloader_ids": ["id1","id2"]} 限定下载器范围（与页面顶部全局下载器一致）；
+// 返回取消条数与状态码。
+// 失败场景：请求体格式错误返回 400，队列未初始化或更新失败返回 500；没有待发布任务时返回 success=true 且 cancelled=0。
+// 副作用：更新 publish_queue_tasks 状态与 publish_logs，不影响下载器中的种子。
+func (h *Handler) PublishQueueCancelAll(c *gin.Context) {
+	payload, ok := bindOptionalMapPayload(c)
+	if !ok {
+		return
+	}
+
+	result, status := h.service.CancelAllQueuedPublishTasks(queueQueryValues(payload["downloader_ids"]))
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, result)
+}
+
 // PublishQueuePublishNextWave 跳过等待时间，把当前范围内计划时间最早的一波待发布任务立刻执行。
 // 参数/返回：请求体可选，支持 {"downloader_ids": ["id1","id2"]} 限定下载器范围（与页面顶部全局下载器一致）；
 // 返回被提前的波次信息与状态码。

@@ -59,10 +59,20 @@ type TorrentMeta struct {
 	InfoHash string
 }
 
+// TorrentFileEntry 描述种子内的单个文件（文件名 + 字节数）。
+// 文件名取路径末段、大小取 torrent 内的 length，组合成「文件名+大小」的文件级指纹，
+// 用于判断一颗分集种子里的文件是否已完整包含在某个合集种子里（同一份压制必然同名同大小）。
+type TorrentFileEntry struct {
+	Name string
+	Size int64
+}
+
 // TorrentContentMeta 表示 .torrent 内容解析后的元信息与文件名采样。
 type TorrentContentMeta struct {
 	Meta      TorrentMeta
 	FileNames []string
+	// Files 与 FileNames 同源，额外带出每个文件的字节数，供文件级指纹比较使用。
+	Files []TorrentFileEntry
 }
 
 type bdecodeParser struct {
@@ -417,27 +427,38 @@ func ParseTorrentContentMeta(content []byte) (TorrentContentMeta, error) {
 	if meta.Size < 0 {
 		meta.Size = 0
 	}
+	files := extractTorrentFiles(infoMap)
+	names := make([]string, 0, len(files))
+	for _, file := range files {
+		names = append(names, file.Name)
+	}
 	return TorrentContentMeta{
 		Meta:      meta,
-		FileNames: extractTorrentFileNames(infoMap),
+		FileNames: names,
+		Files:     files,
 	}, nil
 }
 
-func extractTorrentFileNames(info map[string]any) []string {
+// extractTorrentFiles 提取种子内文件名与大小，按文件名去重（与 FileNames 的历史口径一致）。
+// 单文件种子（info 里只有 length，没有 files 数组）按种子名生成一条记录。
+// 参数/返回：info 为 torrent 的 info 字典；返回文件列表，取不到时返回空切片。
+// 失败场景：结构异常时跳过对应条目，不返回错误。
+// 副作用：无。
+func extractTorrentFiles(info map[string]any) []TorrentFileEntry {
 	if len(info) == 0 {
-		return []string{}
+		return []TorrentFileEntry{}
 	}
 
 	files, ok := info["files"].([]any)
 	if !ok {
 		name := strings.TrimSpace(firstNonEmptyString(info["name.utf-8"], info["name"]))
 		if name == "" {
-			return []string{}
+			return []TorrentFileEntry{}
 		}
-		return []string{name}
+		return []TorrentFileEntry{{Name: name, Size: toInt64Any(info["length"])}}
 	}
 
-	result := make([]string, 0, len(files))
+	result := make([]TorrentFileEntry, 0, len(files))
 	seen := map[string]struct{}{}
 	for _, item := range files {
 		fileMap, ok := item.(map[string]any)
@@ -460,9 +481,19 @@ func extractTorrentFileNames(info map[string]any) []string {
 			continue
 		}
 		seen[name] = struct{}{}
-		result = append(result, name)
+		result = append(result, TorrentFileEntry{Name: name, Size: toInt64Any(fileMap["length"])})
 	}
 	return result
+}
+
+// extractTorrentFileNames 只取文件名列表（历史调用点使用）。
+func extractTorrentFileNames(info map[string]any) []string {
+	files := extractTorrentFiles(info)
+	names := make([]string, 0, len(files))
+	for _, file := range files {
+		names = append(names, file.Name)
+	}
+	return names
 }
 
 func (p *bdecodeParser) expect(ch byte) error {

@@ -2,86 +2,73 @@
   <div class="cookie-view-container">
     <!-- 1. 顶部固定区域 -->
     <div class="top-actions cookie-actions glass-pagination">
-      <el-form :model="cookieCloudForm" inline class="cookie-cloud-form">
-        <el-form-item label="CookieCloud">
-          <el-input
-            v-model="cookieCloudForm.url"
-            placeholder="http://127.0.0.1:8088"
-            clearable
-            style="width: 200px"
-          ></el-input>
-        </el-form-item>
-        <el-form-item label="KEY">
-          <el-input
-            v-model="cookieCloudForm.key"
-            placeholder="KEY (UUID)"
-            clearable
-            style="width: 100px"
-          ></el-input>
-        </el-form-item>
-        <el-form-item label="端对端密码">
-          <el-input
-            v-model="cookieCloudForm.e2e_password"
-            type="password"
-            show-password
-            placeholder="端对端加密密码"
-            clearable
-            style="width: 125px"
-          ></el-input>
-        </el-form-item>
-        <el-form-item>
-          <!-- [修改] 合并后的按钮 -->
+      <!-- CookieCloud 配置是低频操作：常驻三个输入框每行都是白占高度，收进弹窗，
+           工具栏只留一个图标（未配置时红色描边 + 角标） -->
+      <div class="toolbar-head">
+        <el-tooltip :content="cookieCloudSummary" placement="bottom">
           <el-button
-            type="primary"
-            size="large"
-            @click="handleSaveAndSync"
-            :loading="isCookieActionLoading"
+            class="toolbar-icon-btn"
+            :type="cookieCloudConfigured ? 'default' : 'danger'"
+            :plain="!cookieCloudConfigured"
+            :icon="Cloudy"
+            :aria-label="cookieCloudSummary"
+            @click="cookieCloudDialogVisible = true"
           >
-            <el-icon>
-              <Refresh />
-            </el-icon>
-            <span>同步Cookie</span>
+            <span v-if="!cookieCloudConfigured" class="toolbar-icon-dot" />
           </el-button>
-          <el-link
-            href="https://github.com/weishouxian/PTNexus/releases/latest/download/pt-nexus-browser-extension.zip"
-            target="_blank"
-            rel="noopener noreferrer"
-            type="primary"
-            class="browser-extension-link"
-          >
-            下载浏览器插件
-          </el-link>
-        </el-form-item>
-      </el-form>
+        </el-tooltip>
+        <span class="toolbar-head-label">CookieCloud</span>
+      </div>
 
       <div class="right-action-group">
         <template v-if="isSortMode">
-          <el-button type="success" @click="handleSaveSortOrder" :loading="isSortSaving">
-            保存排序
+          <el-button
+            class="toolbar-btn"
+            type="success"
+            @click="handleSaveSortOrder"
+            :loading="isSortSaving"
+          >
+            <span class="btn-label">保存排序</span>
           </el-button>
-          <el-button @click="cancelSortMode">取消</el-button>
+          <el-button class="toolbar-btn" @click="cancelSortMode">
+            <span class="btn-label">取消</span>
+          </el-button>
         </template>
         <template v-else>
-          <el-button
-            :type="isSortMode ? 'primary' : 'default'"
-            @click="enterSortMode"
-            :icon="Rank"
-          >
-            排序
-          </el-button>
-          <el-button
-            :type="selectedSites.length ? 'primary' : 'default'"
-            :disabled="selectedSites.length === 0"
-            :icon="PriceTag"
-            @click="openBatchTagDialog"
-          >
-            批量打标签{{ selectedSites.length ? `（${selectedSites.length}）` : '' }}
-          </el-button>
-          <el-button :icon="Upload" :loading="isImporting" @click="triggerImport">导入</el-button>
-          <el-button :icon="Download" :loading="isExporting" @click="handleExport">导出</el-button>
+          <!-- 排序靠 HTML5 拖拽实现，触摸屏根本拖不动，手机上直接不提供（排序序号可在编辑弹窗里改） -->
+          <el-tooltip v-if="!isMobile" content="调整站点顺序" placement="bottom" :show-after="400">
+            <el-button class="toolbar-btn" @click="enterSortMode" :icon="Rank">
+              <span class="btn-label">排序</span>
+            </el-button>
+          </el-tooltip>
+          <el-tooltip content="给勾选的站点批量打标签" placement="bottom" :show-after="400">
+            <span class="toolbar-btn-wrap">
+              <el-button
+                class="toolbar-btn"
+                :type="selectedSites.length ? 'primary' : 'default'"
+                :disabled="selectedSites.length === 0"
+                :icon="PriceTag"
+                @click="openBatchTagDialog"
+              >
+                <span class="btn-label">
+                  批量打标签{{ selectedSites.length ? `（${selectedSites.length}）` : '' }}
+                </span>
+              </el-button>
+            </span>
+          </el-tooltip>
+          <el-tooltip content="导入站点配置（JSON）" placement="bottom" :show-after="400">
+            <el-button class="toolbar-btn" :icon="Upload" :loading="isImporting" @click="triggerImport">
+              <span class="btn-label">导入</span>
+            </el-button>
+          </el-tooltip>
+          <el-tooltip content="导出站点配置（JSON）" placement="bottom" :show-after="400">
+            <el-button class="toolbar-btn" :icon="Download" :loading="isExporting" @click="handleExport">
+              <span class="btn-label">导出</span>
+            </el-button>
+          </el-tooltip>
           <el-tooltip
             content="每隔多少小时自动检测一次站点 Cookie/Passkey 有效性；支持小数，0 或留空表示关闭定时检测。"
-            placement="top"
+            placement="bottom"
           >
             <el-input
               v-model="siteHealthInterval"
@@ -93,13 +80,11 @@
               <template #append>小时</template>
             </el-input>
           </el-tooltip>
-          <el-button
-            :icon="Monitor"
-            :loading="isCheckingAll"
-            @click="handleCheckAllCookies"
-          >
-            一键检测Cookie
-          </el-button>
+          <el-tooltip content="逐个检测所有站点的 Cookie/令牌" placement="bottom" :show-after="400">
+            <el-button class="toolbar-btn" :icon="Monitor" :loading="isCheckingAll" @click="handleCheckAllCookies">
+              <span class="btn-label">一键检测Cookie</span>
+            </el-button>
+          </el-tooltip>
         </template>
       </div>
       <!-- 站点配置导入：隐藏的原生文件选择框，由「导入」按钮触发 -->
@@ -169,7 +154,117 @@
 
     <!-- 2. 中间可滚动内容区域 -->
     <div class="settings-view" v-loading="isSitesLoading">
+      <!-- 手机端不渲染 16 列的表格：横向拖拽认不出站点，改卡片列表（全局 .pt-m-card） -->
+      <div v-if="isMobile" class="settings-card-list pt-mobile-cards">
+        <div v-if="!mobileSites.length" class="pt-m-card__empty">
+          {{ searchQuery || activeTagFilters.length ? '没有符合筛选条件的站点' : '当前筛选下暂无站点' }}
+        </div>
+        <div
+          v-for="site in mobileSites"
+          :key="String(site.id ?? site.site)"
+          class="pt-m-card site-m-card"
+          @click="handleOpenDialog(site)"
+        >
+          <div class="pt-m-card__head">
+            <div class="pt-m-card__head-main">
+              <el-checkbox
+                class="pt-m-card__checkbox"
+                :model-value="isSiteSelected(site)"
+                @change="toggleSiteSelection(site, $event)"
+                @click.stop
+              />
+              <div class="site-m-card-title">
+                <span class="pt-m-card__title">{{ site.nickname || site.site }}</span>
+                <div class="pt-m-card__sub">
+                  {{ site.site }}
+                  <template v-if="site.base_url"> · {{ site.base_url }}</template>
+                </div>
+              </div>
+            </div>
+            <el-tag :type="site.can_publish ? 'success' : 'info'" size="small" effect="light">
+              {{ site.can_publish ? '可发种' : '不可发' }}
+            </el-tag>
+          </div>
+
+          <div class="pt-m-card__tags">
+            <el-tooltip v-if="siteRoleInfo(site)" :content="siteRoleInfo(site)?.tip || ''" placement="top">
+              <span class="role-tag" :class="`role-${getSiteRole(site)}`">
+                {{ siteRoleInfo(site)?.label }}
+              </span>
+            </el-tooltip>
+            <el-tag :type="Number(site.publish_mode) === 1 ? 'warning' : 'info'" size="small" effect="plain">
+              {{ Number(site.publish_mode) === 1 ? '候选' : '直发' }}
+            </el-tag>
+            <el-tooltip
+              v-if="site.dupe_supported"
+              :content="site.dupe_check_enabled ? dupeRuleSummary(site) : 'Dupe 校验未开启'"
+              placement="top"
+            >
+              <el-tag :type="site.dupe_check_enabled ? dupeTagType(site) : 'info'" size="small">
+                {{ site.dupe_check_enabled ? `Dupe ${dupeTagText(site)}` : 'Dupe 关' }}
+              </el-tag>
+            </el-tooltip>
+            <el-tag v-if="site.tags?.length" size="small" type="info" effect="plain">
+              {{ site.tags.join(' · ') }}
+            </el-tag>
+          </div>
+
+          <div class="pt-m-card__rows">
+            <div class="pt-m-card__row">
+              <span class="pt-m-card__label">Cookie</span>
+              <span class="pt-m-card__value" :class="site.has_cookie ? 'is-ok' : 'is-bad'">
+                {{ site.has_cookie ? '已配置' : '未配置' }}
+                <span class="site-m-card-dim">· Passkey {{ passkeyText(site) }}</span>
+              </span>
+            </div>
+            <div v-if="site.group" class="pt-m-card__row">
+              <span class="pt-m-card__label">官组</span>
+              <span class="pt-m-card__value">{{ site.group }}</span>
+            </div>
+            <div v-if="site.forbidden_transfer_sites?.length" class="pt-m-card__row">
+              <span class="pt-m-card__label">禁转</span>
+              <span class="pt-m-card__value">{{ site.forbidden_transfer_sites.join(' · ') }}</span>
+            </div>
+            <div class="pt-m-card__row">
+              <span class="pt-m-card__label">限速</span>
+              <span class="pt-m-card__value">
+                {{ speedLimitText(site) }}
+                <span class="site-m-card-dim">
+                  · 分享率 {{ site.ratio_threshold ? `≥ ${site.ratio_threshold}` : '不限' }}
+                </span>
+              </span>
+            </div>
+            <div class="pt-m-card__row">
+              <span class="pt-m-card__label">排序</span>
+              <span class="pt-m-card__value">
+                {{ Number(site.sort_order) > 0 ? site.sort_order : '—' }}
+              </span>
+            </div>
+          </div>
+
+          <div class="pt-m-card__actions" @click.stop>
+            <el-button size="small" type="primary" plain :icon="Edit" @click="handleOpenDialog(site)">
+              编辑
+            </el-button>
+            <el-button
+              v-if="site.dupe_supported"
+              size="small"
+              type="warning"
+              plain
+              :icon="Filter"
+              @click="handleOpenDupeDialog(site)"
+            >
+              Dupe
+            </el-button>
+            <el-button size="small" type="danger" plain :icon="Delete" @click="handleDelete(site)">
+              删除
+            </el-button>
+          </div>
+        </div>
+      </div>
+
       <el-table
+        v-else
         :data="isSortMode ? dragSortedSites : paginatedSites"
         class="settings-table glass-table"
         :class="{ 'sort-mode-table': isSortMode }"
@@ -211,8 +306,12 @@
           width="100"
           sortable="custom"
           :sort-orders="['ascending', 'descending']"
+          show-overflow-tooltip
         />
+        <!-- 手机端只留「能认出这个站 + 能不能发 + 凭据有没有配 + 操作」，
+             其余排序 / 发种方式 / 限速等列在 375px 上只会把表格挤成横向拖拽 -->
         <el-table-column
+          v-if="!isMobile"
           prop="sort_order"
           label="排序"
           width="70"
@@ -228,21 +327,22 @@
         <el-table-column
           prop="support_role"
           label="支持"
-          width="100"
+          width="72"
           align="center"
           sortable="custom"
           :sort-orders="['ascending', 'descending']"
         >
           <template #default="scope">
-            <span v-if="getSiteRole(scope.row) === 'both'" class="role-tag role-both">
-              源站/目标站
-            </span>
-            <span v-else-if="getSiteRole(scope.row) === 'source'" class="role-tag role-source">
-              源站
-            </span>
-            <span v-else-if="getSiteRole(scope.row) === 'target'" class="role-tag role-target">
-              目标站
-            </span>
+            <!-- 单字 + tooltip：源站/目标站整串在 100px 里挤，改成 源 / 标 / 双 -->
+            <el-tooltip
+              v-if="siteRoleInfo(scope.row)"
+              :content="siteRoleInfo(scope.row)?.tip || ''"
+              placement="top"
+            >
+              <span class="role-tag" :class="`role-${getSiteRole(scope.row)}`">
+                {{ siteRoleInfo(scope.row)?.label }}
+              </span>
+            </el-tooltip>
           </template>
         </el-table-column>
         <el-table-column
@@ -259,6 +359,7 @@
           </template>
         </el-table-column>
         <el-table-column
+          v-if="!isMobile"
           prop="publish_mode"
           label="发种方式"
           width="100"
@@ -272,6 +373,7 @@
           </template>
         </el-table-column>
         <el-table-column
+          v-if="!isMobile"
           prop="dupe_check_enabled"
           label="Dupe 校验"
           width="100"
@@ -307,6 +409,7 @@
           :sort-orders="['ascending', 'descending']"
         />
         <el-table-column
+          v-if="!isMobile"
           prop="base_url"
           label="域名"
           width="170"
@@ -315,13 +418,14 @@
           :sort-orders="['ascending', 'descending']"
         />
         <el-table-column
+          v-if="!isMobile"
           prop="group"
           label="官组"
           show-overflow-tooltip
           sortable="custom"
           :sort-orders="['ascending', 'descending']"
         />
-        <el-table-column prop="tags" label="标签" min-width="150">
+        <el-table-column v-if="!isMobile" prop="tags" label="标签" min-width="150">
           <template #default="scope">
             <div v-if="scope.row.tags?.length" class="site-tag-list">
               <span
@@ -336,7 +440,12 @@
             <span v-else>-</span>
           </template>
         </el-table-column>
-        <el-table-column prop="forbidden_transfer_sites" label="禁转站点" min-width="150">
+        <el-table-column
+          v-if="!isMobile"
+          prop="forbidden_transfer_sites"
+          label="禁转站点"
+          min-width="150"
+        >
           <template #default="scope">
             <div v-if="scope.row.forbidden_transfer_sites?.length" class="site-tag-list">
               <el-tag
@@ -352,6 +461,7 @@
           </template>
         </el-table-column>
         <el-table-column
+          v-if="!isMobile"
           prop="speed_limit"
           label="限速"
           width="100"
@@ -380,6 +490,7 @@
           </template>
         </el-table-column>
         <el-table-column
+          v-if="!isMobile"
           prop="ratio_threshold"
           label="分享率阈值"
           width="120"
@@ -395,6 +506,7 @@
           </template>
         </el-table-column>
         <el-table-column
+          v-if="!isMobile"
           prop="seed_speed_limit"
           label="出种限速"
           width="110"
@@ -422,7 +534,7 @@
           :sort-orders="['ascending', 'descending']"
         >
           <template #default="scope">
-            <el-tag :type="scope.row.has_cookie ? 'success' : 'danger'">
+            <el-tag :type="scope.row.has_cookie ? 'success' : 'danger'" size="small">
               {{ scope.row.has_cookie ? '已配置' : '未配置' }}
             </el-tag>
           </template>
@@ -439,20 +551,31 @@
             <el-tag
               v-if="['hddolby', 'm-team', 'hdtime'].includes(scope.row.site)"
               :type="scope.row.has_passkey ? 'success' : 'danger'"
+              size="small"
             >
               {{ scope.row.has_passkey ? '已配置' : '未配置' }}
             </el-tag>
             <!-- 可乐站：读源数据只认 Cookie，API 密钥仅在发种时才需要，故缺密钥不算错误 -->
-            <el-tag v-else-if="scope.row.site === 'colapt'" :type="scope.row.has_passkey ? 'success' : 'info'">
+            <el-tag
+              v-else-if="scope.row.site === 'colapt'"
+              :type="scope.row.has_passkey ? 'success' : 'info'"
+              size="small"
+            >
               {{ scope.row.has_passkey ? '已配置' : '可选' }}
             </el-tag>
-            <el-tag v-else type="success"> 自动获取 </el-tag>
+            <el-tag v-else type="success" size="small"> 自动获取 </el-tag>
           </template>
         </el-table-column>
-        <el-table-column label="操作" width="260" align="center" fixed="right">
+        <!-- 手机端三个操作只留图标（120px），否则操作列独占 260px、把左侧信息全挤没 -->
+        <el-table-column
+          label="操作"
+          :width="isMobile ? 120 : 260"
+          align="center"
+          fixed="right"
+        >
           <template #default="scope">
             <el-button type="primary" :icon="Edit" link @click="handleOpenDialog(scope.row)">
-              编辑
+              <span class="op-label">编辑</span>
             </el-button>
             <el-button
               v-if="scope.row.dupe_supported"
@@ -461,10 +584,10 @@
               link
               @click.stop="handleOpenDupeDialog(scope.row)"
             >
-              Dupe 设置
+              <span class="op-label">Dupe 设置</span>
             </el-button>
             <el-button type="danger" :icon="Delete" link @click.stop="handleDelete(scope.row)">
-              删除
+              <span class="op-label">删除</span>
             </el-button>
           </template>
         </el-table-column>
@@ -479,12 +602,26 @@
         <el-radio-button label="all">所有站点</el-radio-button>
       </el-radio-group>
       <div class="pagination-container">
-        <div class="page-size-text">{{ pagination.pageSize }} 条/页</div>
+        <!-- 每页条数可调：65 个站在 30 条/页下要翻三页，手机上更明显 -->
+        <el-select
+          v-model="pagination.pageSize"
+          size="small"
+          class="page-size-select"
+          @change="handlePageSizeChange"
+        >
+          <el-option
+            v-for="size in PAGE_SIZE_OPTIONS"
+            :key="size"
+            :label="`${size} 条/页`"
+            :value="size"
+          />
+        </el-select>
         <el-pagination
           v-model:current-page="pagination.currentPage"
           v-model:page-size="pagination.pageSize"
           :total="pagination.total"
-          layout="total, prev, pager, next, jumper"
+          :layout="isMobile ? 'prev, pager, next' : 'total, prev, pager, next, jumper'"
+          :pager-count="isMobile ? 5 : 7"
           background
         />
       </div>
@@ -583,6 +720,13 @@
           <el-switch v-model="siteForm.can_publish" />
           <div class="form-tip">关闭后，该站点在发种选择时将置灰不可选择。</div>
         </el-form-item>
+        <el-form-item label="允许发布分集" prop="allow_episode_publish">
+          <el-switch v-model="siteForm.allow_episode_publish" />
+          <div class="form-tip">
+            默认关闭。关闭时，带「分集」标签的种子在发布前会被直接拦截（前端无法单次放行）；
+            仅当该站接受分集资源时才打开。
+          </div>
+        </el-form-item>
         <el-form-item label="发种方式" prop="publish_mode">
           <el-select v-model="siteForm.publish_mode" style="width: 100%">
             <el-option :value="0" label="正式发种（提交种子文件）" />
@@ -629,7 +773,9 @@
                     ? '浏览器 F12 → Network → Fetch/XHR 里复制任意 /api/v1 请求的完整 Cookie（必须含 reelcore_session=，只有 reelcore_session_marker 是无效的）'
                     : siteForm.site === 'm-team'
                       ? 'M-Team 无需 Cookie；令牌请填下方 Passkey 栏'
-                      : '从浏览器获取的Cookie字符串'
+                      : siteForm.site === 'piggo'
+                        ? '猪猪无需 Cookie；存取令牌请填下方 Passkey 栏（个人中心 → 安全设定 → 存取令牌）'
+                        : '从浏览器获取的Cookie字符串'
               "
             ></el-input>
             <div class="cookie-check-row">
@@ -638,7 +784,7 @@
                 :loading="isCheckingCookie"
                 @click="handleCheckCookie"
               >
-                {{ siteForm.site === 'm-team' ? '检验令牌' : '检验 Cookie' }}
+                {{ siteForm.site === 'm-team' || siteForm.site === 'piggo' ? '检验令牌' : '检验 Cookie' }}
               </el-button>
               <span v-if="cookieCheckResult" class="cookie-check-result" :class="cookieCheckResult.valid ? 'is-ok' : 'is-bad'">
                 {{ cookieCheckResult.valid ? '✓ ' : '✗ ' }}{{ cookieCheckResult.reason }}
@@ -657,11 +803,13 @@
             :placeholder="
               siteForm.site === 'm-team'
                 ? '控制台 → 实验室 → 存取令牌（36 位 UUID）'
-                : siteForm.site === 'colapt'
-                  ? '站点「账号 → API 密钥」生成的 Key（需 torrent.upload 权限）'
-                  : siteForm.site === 'rousi'
-                    ? '肉丝无需填 Passkey（PeerGo 平台只认上面的会话 Cookie）'
-                    : '站点的Passkey'
+                : siteForm.site === 'piggo'
+                  ? '个人中心 → 安全设定 → 存取令牌（32 位十六进制，等同账号密码）'
+                  : siteForm.site === 'colapt'
+                    ? '站点「账号 → API 密钥」生成的 Key（需 torrent.upload 权限）'
+                    : siteForm.site === 'rousi'
+                      ? '肉丝无需填 Passkey（PeerGo 平台只认上面的会话 Cookie）'
+                      : '站点的Passkey'
             "
           ></el-input>
           <div
@@ -687,6 +835,15 @@
             style="color: #409eff; font-weight: bold"
           >
             馒头这里要填「存取令牌」而不是站点 Passkey：控制台 → 实验室 → 存取令牌，生成结果是 36 位 UUID（形如 57b1fa6c-4444-3333-2222-1b1111111111）。填成站点 Passkey（32 位）发种会报 code=1「key無效」。
+          </div>
+          <div
+            v-else-if="siteForm.site === 'piggo'"
+            class="form-tip"
+            style="color: #409eff; font-weight: bold"
+          >
+            猪猪改版成 Vue SPA 后没有 Cookie 登录态：这里要填「存取令牌」（个人中心 → 安全设定 →
+            存取令牌，32 位十六进制，等同账号密码），Cookie 栏留空即可。站点数据抓取与「检验令牌」都走实验室接口
+            /v1/api/me；若站点有未读的必读公告，接口会返回 403，到前台读完再刷新即可。
           </div>
           <div
             v-else-if="siteForm.site === 'rousi'"
@@ -879,6 +1036,68 @@
       </template>
     </el-dialog>
 
+    <!-- CookieCloud 设置：工具栏图标唤起，「保存并同步」= 先存配置再拉一次 Cookie -->
+    <el-dialog
+      v-model="cookieCloudDialogVisible"
+      title="CookieCloud 设置"
+      width="520px"
+      :close-on-click-modal="false"
+      class="cookie-cloud-dialog"
+      @closed="fetchCookieCloudSettings"
+    >
+      <el-form :model="cookieCloudForm" label-position="top">
+        <el-form-item label="CookieCloud 地址">
+          <el-input
+            v-model="cookieCloudForm.url"
+            placeholder="http://127.0.0.1:8088"
+            clearable
+          />
+          <div class="form-tip">
+            填<b>服务器能访问到</b>的地址，不是浏览器能打开就行。CookieCloud 跑在别的机器 / 容器里时，
+            要填宿主机 IP 和映射出去的端口。
+          </div>
+        </el-form-item>
+        <el-form-item label="KEY（UUID）">
+          <el-input v-model="cookieCloudForm.key" placeholder="KEY (UUID)" clearable />
+          <div class="form-tip">CookieCloud 插件「设置」里显示的 UUID。</div>
+        </el-form-item>
+        <el-form-item label="端对端密码">
+          <el-input
+            v-model="cookieCloudForm.e2e_password"
+            type="password"
+            show-password
+            clearable
+            placeholder="端对端加密密码（没设置就留空）"
+          />
+          <div class="form-tip">插件里配了端对端密码才需要填，留空表示明文同步。</div>
+        </el-form-item>
+      </el-form>
+      <div class="cookie-cloud-extension">
+        <el-link
+          href="https://github.com/weishouxian/PTNexus/releases/latest/download/pt-nexus-browser-extension.zip"
+          target="_blank"
+          rel="noopener noreferrer"
+          type="primary"
+        >
+          下载浏览器插件
+        </el-link>
+        <span class="form-tip">没装 CookieCloud 时，可用它把浏览器里的站点 Cookie 推上来。</span>
+      </div>
+      <template #footer>
+        <span class="dialog-footer">
+          <el-button @click="cookieCloudDialogVisible = false">取消</el-button>
+          <el-button
+            type="primary"
+            :icon="Refresh"
+            :loading="isCookieActionLoading"
+            @click="handleSaveAndSync"
+          >
+            保存并同步
+          </el-button>
+        </span>
+      </template>
+    </el-dialog>
+
     <!-- 批量打标签对话框：作用于列表页勾选的站点 -->
     <el-dialog
       v-model="batchTagDialogVisible"
@@ -947,6 +1166,7 @@ import axios from 'axios'
 import { ElMessageBox } from 'element-plus'
 import {
   Close,
+  Cloudy,
   Delete,
   Download,
   Edit,
@@ -958,6 +1178,7 @@ import {
   Search,
   Upload,
 } from '@element-plus/icons-vue'
+import { useIsMobile } from '@/utils/useIsMobile'
 import { ElMessage } from '@/utils/uiNotify'
 import { siteTagKey, siteTagKeys } from '@/utils/siteTag'
 import { siteTagStyle } from '@/utils/siteTagColor'
@@ -979,6 +1200,8 @@ type SiteConfig = {
   has_cookie?: boolean
   has_passkey?: boolean
   can_publish?: boolean | number
+  /** 是否允许发布「分集」资源（默认不允许，发布前会拦截带「分集」标签的种子） */
+  allow_episode_publish?: boolean | number
   /** 发种方式：0=正式发种 / 1=候选申请（无直发权限时提交候选） */
   publish_mode?: number | string | null
   /** 是否参与定时/一键 Cookie 检测 */
@@ -1033,6 +1256,8 @@ type SiteForm = {
   ratio_threshold: number
   seed_speed_limit: number
   can_publish: boolean
+  /** 是否允许发布分集：默认 false（发布前拦截带「分集」标签的种子） */
+  allow_episode_publish: boolean
   /** 发种方式：0=正式发种（提交种子文件）/ 1=候选申请（无种子文件，站点审核） */
   publish_mode: number
   check_cookie_enabled: boolean
@@ -1257,6 +1482,27 @@ const sitesStatusList = ref<SiteStatus[]>([]) // 存储源/目标站点状态信
 const isSitesLoading = ref(false)
 const isCookieActionLoading = ref(false) // [新增] 用于新的"同步Cookie"按钮的加载状态
 const cookieCloudForm = ref<CookieCloudForm>({ url: '', key: '', e2e_password: '' })
+/** CookieCloud 设置弹窗：配置是低频操作，工具栏只留一个图标 */
+const cookieCloudDialogVisible = ref(false)
+const isMobile = useIsMobile()
+
+/** 地址与 KEY 都填了才算配置完成（图标据此决定是否告警） */
+const cookieCloudConfigured = computed(
+  () => Boolean(cookieCloudForm.value.url?.trim() && cookieCloudForm.value.key?.trim()),
+)
+
+const cookieCloudSummary = computed(() => {
+  if (!cookieCloudConfigured.value) return 'CookieCloud 未配置：点开填写地址与 KEY'
+  const host = (() => {
+    try {
+      return new URL(cookieCloudForm.value.url).host
+    } catch {
+      return cookieCloudForm.value.url
+    }
+  })()
+  return `CookieCloud 已配置（${host}），点开可修改或重新同步`
+})
+
 const searchQuery = ref('')
 const siteFilter = ref('existing_supported')
 
@@ -1272,11 +1518,18 @@ const defaultSort = computed(() => ({
 }))
 
 // --- 分页状态 ---
+/** 每页条数可选项 */
+const PAGE_SIZE_OPTIONS = [20, 30, 50, 100]
 const pagination = ref<PaginationState>({
   currentPage: 1,
   pageSize: 30,
   total: 0,
 })
+
+/** 改每页条数后回到第一页，否则会停在越界的页码上显示空表 */
+const handlePageSizeChange = () => {
+  pagination.value.currentPage = 1
+}
 
 // --- 对话框状态 ---
 const dialogVisible = ref(false)
@@ -1296,6 +1549,7 @@ const siteForm = ref<SiteForm>({
   ratio_threshold: 3.0,
   seed_speed_limit: 5,
   can_publish: true,
+  allow_episode_publish: false,
   publish_mode: 0,
   check_cookie_enabled: true,
   sort_order: 0,
@@ -1483,6 +1737,18 @@ const getSiteRole = (site: SiteConfig): 'none' | 'both' | 'source' | 'target' =>
   if (status.is_source) return 'source'
   if (status.is_target) return 'target'
   return 'none'
+}
+
+/** 支持列的精简文案：窄列放不下「源站/目标站」，改单字 + tooltip，卡片里复用同一份 */
+const SITE_ROLE_META: Record<'both' | 'source' | 'target', { label: string; tip: string }> = {
+  both: { label: '双', tip: '源站 + 目标站：既能作为转种/发布的来源，也能接收发布' },
+  source: { label: '源', tip: '源站：只能作为转种/发布的来源' },
+  target: { label: '标', tip: '目标站：只接收发布，不作为来源' },
+}
+
+const siteRoleInfo = (site: SiteConfig) => {
+  const role = getSiteRole(site)
+  return role === 'none' ? null : SITE_ROLE_META[role]
 }
 
 const isSiteConfigComplete = (site: SiteConfig) => {
@@ -2002,6 +2268,8 @@ const normalizeSiteForm = (site: SiteConfig): SiteForm => ({
   seed_speed_limit:
     typeof site.seed_speed_limit === 'number' ? site.seed_speed_limit : Number(site.seed_speed_limit) || 5,
   can_publish: site.can_publish == null ? true : Boolean(site.can_publish),
+  allow_episode_publish:
+    site.allow_episode_publish == null ? false : Boolean(site.allow_episode_publish),
   publish_mode: Number(site.publish_mode) === 1 ? 1 : 0,
   check_cookie_enabled:
     site.check_cookie_enabled == null ? true : Boolean(site.check_cookie_enabled),
@@ -2059,6 +2327,7 @@ const handleSaveAndSync = async () => {
       }
       ElMessage.success(`配置已保存. ${message || '同步完成！'}`)
       await fetchSites() // 同步成功后刷新站点列表
+      cookieCloudDialogVisible.value = false
     } else {
       ElMessage.error(syncResponse.data.message || '同步失败，但配置已保存。')
     }
@@ -2100,12 +2369,14 @@ const handleCheckCookie = async () => {
   const cookie = String(siteForm.value.cookie || '').trim()
   const passkey = String(siteForm.value.passkey || '').trim()
   const isMTeam = siteForm.value.site === 'm-team'
+  // 猪猪与馒头一样只认令牌（猪猪的令牌填在 Passkey 栏，Cookie 栏留空）。
+  const needsToken = isMTeam || siteForm.value.site === 'piggo'
   if (!baseUrl) {
     ElMessage.warning('请先填写站点域名（base_url），再检验。')
     return
   }
   if (!cookie && !passkey) {
-    ElMessage.warning(isMTeam ? '令牌为空，无法检验。' : 'Cookie 为空，无法检验。')
+    ElMessage.warning(needsToken ? '令牌为空，无法检验。' : 'Cookie 为空，无法检验。')
     return
   }
   isCheckingCookie.value = true
@@ -2283,6 +2554,40 @@ const handleSelectionChange = (rows: SiteConfig[]) => {
   selectedSites.value = Array.isArray(rows) ? rows : []
 }
 
+// ───────── 手机端卡片列表 ─────────
+/** 卡片列表与表格共用同一页数据，底部翻页照常生效 */
+const mobileSites = computed(() => paginatedSites.value)
+
+/** 卡片勾选框：批量打标签在手机端也要能用，所以按 id 维护同一份 selectedSites */
+const isSiteSelected = (site: SiteConfig) =>
+  selectedSites.value.some((item) => String(item.id) === String(site.id))
+
+const toggleSiteSelection = (site: SiteConfig, checked: unknown) => {
+  if (Boolean(checked)) {
+    if (!isSiteSelected(site)) selectedSites.value = [...selectedSites.value, site]
+  } else {
+    selectedSites.value = selectedSites.value.filter(
+      (item) => String(item.id) !== String(site.id),
+    )
+  }
+}
+
+/** Passkey 列的展示口径抽成函数，卡片与表格共用（站点差异见 isSiteConfigComplete） */
+const passkeyText = (site: SiteConfig): string => {
+  if (['hddolby', 'm-team', 'hdtime', 'colapt'].includes(String(site.site))) {
+    return site.has_passkey ? '已配置' : String(site.site) === 'colapt' ? '可选' : '未配置'
+  }
+  return '自动获取'
+}
+
+/** 限速文案：0 表示本次运行临时不限速（重启恢复默认） */
+const speedLimitText = (site: SiteConfig): string => {
+  const limit = Number(site.speed_limit ?? 0)
+  if (limit === 0) return '临时不限速'
+  if (limit > 999) return '不限速'
+  return `${limit} MB/s`
+}
+
 const openBatchTagDialog = () => {
   if (!selectedSites.value.length) {
     ElMessage.warning('请先勾选要操作的站点。')
@@ -2458,6 +2763,36 @@ const handleDelete = (site: SiteConfig) => {
   background-color: transparent;
 }
 
+/* 手机端卡片列表：视觉全走全局 .pt-m-card，这里只管容器与几处文案色 */
+.settings-card-list {
+  height: 100%;
+  box-sizing: border-box;
+  /* 自己在容器里滚，避免长列表把页脚顶出视口 */
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.site-m-card {
+  cursor: pointer;
+}
+
+.site-m-card-title {
+  min-width: 0;
+}
+
+.site-m-card-dim {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.site-m-card .is-ok {
+  color: var(--el-color-success);
+}
+
+.site-m-card .is-bad {
+  color: var(--el-color-danger);
+}
+
 .settings-footer {
   display: flex;
   justify-content: space-between;
@@ -2465,21 +2800,63 @@ const handleDelete = (site: SiteConfig) => {
   padding: 16px 24px;
 }
 
-.cookie-cloud-form {
+/* CookieCloud 换成图标按钮后左侧只剩「图标 + 文字标签」，与右侧操作组同一行 */
+.toolbar-head {
   display: flex;
   align-items: center;
-  gap: 16px;
-  flex-wrap: wrap;
-  flex: 1;
+  gap: 8px;
+  flex: 0 0 auto;
 }
 
-.cookie-cloud-form .el-form-item {
-  margin-bottom: 0;
+.toolbar-head-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  white-space: nowrap;
+}
+
+/* 工具栏图标按钮：与 SiteDataView 顶部同尺寸（34×34，未配置时红色描边 + 右上角小圆点） */
+.toolbar-icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  position: relative;
+}
+
+.toolbar-icon-btn :deep(.el-icon) {
+  font-size: 16px;
+  margin-right: 0;
+}
+
+.toolbar-icon-dot {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--el-color-danger);
+}
+
+/* 操作按钮标签：手机端靠 .btn-label 隐藏文字，只留图标 */
+.toolbar-btn-wrap {
+  display: inline-flex;
 }
 
 .browser-extension-link {
   margin-left: 8px;
   white-space: nowrap;
+}
+
+.cookie-cloud-extension {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.cookie-cloud-extension .form-tip {
+  margin-top: 0;
 }
 
 /* 排序 / 批量打标签 / 导入 / 导出 / 检测间隔 / 一键检测Cookie：固定在同一行，不折行 */
@@ -2511,9 +2888,8 @@ const handleDelete = (site: SiteConfig) => {
   gap: 10px;
 }
 
-.page-size-text {
-  font-size: 14px;
-  color: var(--el-text-color-regular);
+.page-size-select {
+  width: 108px;
 }
 
 .form-tip {
@@ -2766,40 +3142,76 @@ const handleDelete = (site: SiteConfig) => {
   .top-actions {
     flex-direction: column;
     align-items: stretch;
-    gap: 10px;
+    gap: 8px;
+    padding: 8px 10px;
   }
 
-  .cookie-cloud-form {
-    width: 100%;
-    flex-direction: column;
-    align-items: stretch;
-    gap: 10px;
+  /* 手机端 CookieCloud 只剩一个图标，文字标签省掉（tooltip 里有完整说明） */
+  .toolbar-head {
+    justify-content: flex-start;
   }
 
-  .cookie-cloud-form .el-form-item {
-    width: 100%;
-    margin-right: 0;
+  .toolbar-head-label {
+    display: none;
   }
 
-  .cookie-cloud-form :deep(.el-input),
-  .cookie-cloud-form :deep(.el-input__wrapper) {
-    width: 100% !important;
+  .toolbar-icon-btn {
+    width: 32px;
+    height: 32px;
   }
 
+  /* 六个操作按钮收成一行图标：文字藏起来、宽度固定 32px，短标签走 tooltip */
   .right-action-group {
     width: 100%;
     flex-wrap: wrap;
     justify-content: flex-start;
     margin-left: 0;
+    gap: 6px;
+  }
+
+  .toolbar-btn {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+  }
+
+  .toolbar-btn .btn-label {
+    display: none;
+  }
+
+  .toolbar-btn :deep(.el-icon) {
+    margin-right: 0 !important;
+    font-size: 15px;
+  }
+
+  /* 检测间隔是唯一还需要输入的控件：给 96px，与图标同高 */
+  .health-interval-input {
+    width: 96px;
+    flex: 0 0 96px;
+  }
+
+  .health-interval-input :deep(.el-input__wrapper) {
+    padding: 0 6px;
+  }
+
+  .health-interval-input :deep(.el-input-group__append) {
+    padding: 0 6px;
   }
 
   .search-input {
     width: 100%;
   }
 
+  /* 搜索框的 placeholder 已经说明功能，「标签筛选」这行小标题白占一行 */
   .tag-filter-row {
     flex-wrap: wrap;
     align-items: stretch;
+    padding: 6px 10px;
+  }
+
+  .tag-filter-row-label,
+  .tag-filter-row-hint {
+    display: none;
   }
 
   .tag-filter-select {
@@ -2810,20 +3222,37 @@ const handleDelete = (site: SiteConfig) => {
     overflow: auto;
   }
 
+  /* 手机端只留 6 列（选择 / 昵称 / 支持 / 可发种 / Cookie / Passkey / 操作），
+     不再需要 1080px 的桌面最小宽度 */
   .settings-table {
-    min-width: 1080px;
+    min-width: 0;
+  }
+
+  /* 操作列只剩三个图标，压缩按钮间距 */
+  .settings-table :deep(.op-label) {
+    display: none;
+  }
+
+  .settings-table :deep(.el-table__row .cell > .el-button + .el-button) {
+    margin-left: 12px;
   }
 
   .settings-footer {
     flex-direction: column;
     align-items: stretch;
-    gap: 10px;
-    padding: 10px 12px;
+    gap: 8px;
+    padding: 8px 10px;
   }
 
   .pagination-container {
     overflow-x: auto;
     justify-content: space-between;
+    gap: 8px;
+  }
+
+  .page-size-select {
+    width: 92px;
+    flex: 0 0 92px;
   }
 }
 </style>
@@ -2860,8 +3289,18 @@ const handleDelete = (site: SiteConfig) => {
   overscroll-behavior: contain;
 }
 
+/* CookieCloud 设置弹窗：内容不高，只需在手机上收窄到可用宽度 */
+.cookie-cloud-dialog .el-dialog__body {
+  padding-top: 12px;
+}
+
+.cookie-cloud-dialog .el-form-item {
+  margin-bottom: 14px;
+}
+
 @media (max-width: 768px) {
-  .site-edit-dialog {
+  .site-edit-dialog,
+  .cookie-cloud-dialog {
     width: calc(100vw - 16px) !important;
     max-width: calc(100vw - 16px) !important;
   }

@@ -18,6 +18,14 @@ import (
 // queued / running / dispatched（排队或执行中）与 invalidated（种子被删导致作废）不计入。
 var publishStatCountedStatuses = []string{"success", "edited", "exists", "failed", "pre_check_limit"}
 
+// publishStatTimeColumn 是「站点发布数」用来归日的时间列。
+//
+// 必须用 finished_at（出结果的时刻）而不是 created_at（入队时刻）：定时发种/批量转种会一次性
+// 把整批任务入队，再按间隔一条条发出去，一条任务常常在入队的第二天才真正发完。
+// 按 created_at 归日时，今天的发布会全部算到入队那天，当天的报表就是空的。
+// finished_at 为空说明这条记录还没出结果（排队中），此时回退 created_at 只为兼容历史数据。
+const publishStatTimeColumn = "COALESCE(finished_at, created_at)"
+
 // PublishStatsDaily 是「站点发布数」的按天汇总表：每个站点每天一行。
 //
 // 为什么单独建表：publish_logs 是逐条日志，长期会很大；报表页只需要「某站某天发布成功/已存在/失败各多少」，
@@ -76,14 +84,15 @@ func (r *StatsRepository) MigratePublishStatsDaily() error {
 // 失败场景：数据库未初始化返回空列表；查询失败返回错误。
 // 副作用：无（只读）。
 //
-// 说明：target_site 存的是站点昵称，调用方负责映射回站点代码。
+// 说明：① target_site 存的是站点昵称，调用方负责映射回站点代码；
+// ② 日期按 publishStatTimeColumn（完成时间）归日，不是入队时间，见该常量说明。
 func (r *StatsRepository) QueryPublishLogDailyStatus(start, end string) ([]PublishLogDailyStatusRow, error) {
 	if r == nil || r.store == nil || r.store.DB == nil {
 		return nil, nil
 	}
 	placeholders := make([]string, 0, len(publishStatCountedStatuses))
 	args := make([]any, 0, len(publishStatCountedStatuses)+2)
-	// created_at 在三种方言下都能和 "YYYY-MM-DD HH:MM:SS" 字符串比较：
+	// 时间列在三种方言下都能和 "YYYY-MM-DD HH:MM:SS" 字符串比较：
 	// sqlite 是 TEXT 字典序，mysql / postgresql 走隐式类型转换。
 	args = append(args, strings.TrimSpace(start), strings.TrimSpace(end))
 	for _, status := range publishStatCountedStatuses {
@@ -97,10 +106,10 @@ func (r *StatsRepository) QueryPublishLogDailyStatus(start, end string) ([]Publi
 		       status,
 		       COUNT(*) AS total
 		FROM publish_logs
-		WHERE created_at >= ? AND created_at <= ? AND status IN (%s)
+		WHERE %s >= ? AND %s <= ? AND status IN (%s)
 		GROUP BY stat_date, target_site, status
 		ORDER BY stat_date
-	`, r.publishTimeGroupExpr("day"), strings.Join(placeholders, ","))
+	`, r.publishTimeGroupExpr("day"), publishStatTimeColumn, publishStatTimeColumn, strings.Join(placeholders, ","))
 
 	rows := make([]PublishLogDailyStatusRow, 0)
 	if err := r.store.DB.Raw(query, args...).Scan(&rows).Error; err != nil {
@@ -229,10 +238,10 @@ func (r *StatsRepository) EarliestPublishDate() (string, error) {
 	}
 	var earliest sql.NullString
 	if err := r.store.DB.Raw(fmt.Sprintf(`
-		SELECT MIN(created_at)
+		SELECT MIN(%s)
 		FROM publish_logs
 		WHERE status IN (%s)
-	`, strings.Join(placeholders, ",")), args...).Scan(&earliest).Error; err != nil {
+	`, publishStatTimeColumn, strings.Join(placeholders, ",")), args...).Scan(&earliest).Error; err != nil {
 		return "", err
 	}
 	if !earliest.Valid {
@@ -247,10 +256,12 @@ func (r *StatsRepository) EarliestPublishDate() (string, error) {
 	return trimmed[:10], nil
 }
 
-// publishTimeGroupExpr 返回 publish_logs.created_at 按时间桶分组的表达式。
+// publishTimeGroupExpr 返回 publish_logs 按时间桶分组的表达式。
 // 参数/返回：granularity 为 day（YYYY-MM-DD）或 month（YYYY-MM）。
 // 失败场景：无。
 // 副作用：无，仅拼接 SQL 片段。
+//
+// 时间列固定用 publishStatTimeColumn（完成时间优先），保证分桶与 WHERE 区间筛选同一口径。
 func (r *StatsRepository) publishTimeGroupExpr(granularity string) string {
 	format := "%Y-%m-%d"
 	if strings.EqualFold(strings.TrimSpace(granularity), "month") {
@@ -258,13 +269,13 @@ func (r *StatsRepository) publishTimeGroupExpr(granularity string) string {
 	}
 	switch r.store.DBType {
 	case "mysql":
-		return "DATE_FORMAT(created_at, '" + format + "')"
+		return "DATE_FORMAT(" + publishStatTimeColumn + ", '" + format + "')"
 	case "postgresql":
 		pgFormat := strings.ReplaceAll(format, "%Y", "YYYY")
 		pgFormat = strings.ReplaceAll(pgFormat, "%m", "MM")
 		pgFormat = strings.ReplaceAll(pgFormat, "%d", "DD")
-		return "TO_CHAR(created_at, '" + pgFormat + "')"
+		return "TO_CHAR(" + publishStatTimeColumn + ", '" + pgFormat + "')"
 	default:
-		return "STRFTIME('" + format + "', created_at)"
+		return "STRFTIME('" + format + "', " + publishStatTimeColumn + ")"
 	}
 }

@@ -1408,6 +1408,23 @@ onUnmounted(() => {
     overflow-x: hidden;
   }
 
+  .report-tabs :deep(.el-tabs__header) {
+    margin-bottom: 8px;
+  }
+
+  /* 采集状态条：窄屏下「前往设置调整」独占一行，不要靠 margin-left:auto 顶到最右 */
+  .collect-bar {
+    gap: 8px;
+    padding: 8px 10px;
+  }
+
+  .collect-hint {
+    margin-left: 0;
+    flex-basis: 100%;
+    font-size: 11px;
+    line-height: 1.35;
+  }
+
   /* 移动端由页面整体滚动，Tab 内容区不能再裁剪 */
   .report-tabs :deep(.el-tabs__content) {
     overflow: visible;

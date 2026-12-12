@@ -38,6 +38,10 @@ type FetchRepairDeps struct {
 	RefreshMediainfo func(payload map[string]any) (map[string]any, int)
 	PTGenTokens      map[string]string
 	RootConfig       map[string]any
+	// ResourceInfoLookup / ResourceInfoSave 是资源信息库的查询与回写入口（由 persist 侧注入）。
+	// 为 nil 时抓取流程退化为「无条件请求 PTGen」的旧行为。
+	ResourceInfoLookup processingshared.ResourceInfoLookupFunc
+	ResourceInfoSave   processingshared.ResourceInfoSaveFunc
 }
 
 // ParallelFetchRepairInput 表示并发修复输入。
@@ -294,7 +298,6 @@ func runContentRepairTask(input ParallelFetchRepairInput, deps FetchRepairDeps) 
 
 	repairContentDuringFetch(
 		input.TaskID,
-		input.SourceSite,
 		input.TorrentName,
 		input.Subtitle,
 		&localReview,
@@ -311,15 +314,6 @@ func runContentRepairTask(input ParallelFetchRepairInput, deps FetchRepairDeps) 
 		DoubanLink: localDouban,
 		TMDbLink:   localTMDb,
 	}
-}
-
-func isNovaHDSourceSite(siteName string) bool {
-	normalized := strings.ToLower(strings.TrimSpace(siteName))
-	if normalized == "" {
-		return false
-	}
-	compact := strings.NewReplacer(" ", "", "-", "", "_", "", ".", "").Replace(normalized)
-	return strings.Contains(compact, "novahd")
 }
 
 func runScreenshotsRepairTask(input ParallelFetchRepairInput, deps FetchRepairDeps) screenshotsRepairResult {
@@ -344,19 +338,19 @@ func runScreenshotsRepairTask(input ParallelFetchRepairInput, deps FetchRepairDe
 	}
 }
 
-// repairContentDuringFetch 用 PTGen 统一获取海报与正文，并按「PTGen 覆盖源站」口径回写外链。
+// repairContentDuringFetch 获取海报与正文：资源信息库优先，库内没有再走 PTGen。
 // 参数/返回：reviewData 原地更新海报/正文；imdbLink/doubanLink/tmdbLink 原地更新；无返回值。
 // 失败场景：PTGen 与全部兜底都取不到时保留源站内容，仅写 warning 日志，不中断抓取。
-// 副作用：会发起 PTGen/豆瓣/TMDb/IMDb 网络请求；可能重写正文里的旧外链文本。
+// 副作用：会发起 PTGen/豆瓣/TMDb/IMDb 网络请求；可能重写正文里的旧外链文本；可能写 resource_info。
 //
-// 口径：
-//   - PTGen 返回海报 → 覆盖源站海报（仍做图床规范化与可达性兜底）。
-//   - PTGen 返回正文 → 覆盖源站正文；NovaHD 例外，保留源站正文（其详情页正文已是完整豆瓣格式）。
-//   - PTGen 返回任一外链 → 覆盖源站外链，并同步替换正文里的旧链接文本，避免字段与正文不一致。
+// 口径（用户确认）：
+//   - 先按豆瓣ID > IMDbID > TMDbID 查资源信息库，命中且有海报/正文时直接复用，不再为该字段请求 PTGen。
+//   - 库里没有的字段才请求 PTGen：PTGen 返回海报/正文 → 覆盖源站对应字段（原有口径不变）。
+//   - PTGen 返回任一外链 → 覆盖源站外链，并同步替换正文里的旧链接文本。
+//   - 本次 PTGen 拉到的海报/正文强覆盖写回资源信息库，供后续种子复用。
 //   - 取不到的一律保留源站内容，不降级为空。
 func repairContentDuringFetch(
 	taskID string,
-	sourceSite string,
 	torrentName string,
 	subtitle string,
 	reviewData *parser.ReviewExtractedData,
@@ -378,20 +372,60 @@ func repairContentDuringFetch(
 	siteBody := strings.TrimSpace(reviewData.Body)
 	siteBodyComplete := siteBody != "" && checkIntroBodyCompleteness(siteBody).IsComplete
 
+	// 1) 资源信息库优先：命中且带内容时直接复用，避免同一作品反复请求 PTGen。
+	libraryPoster, libraryBody := "", ""
+	var libraryContent *processingshared.ResourceInfoContent
+	if deps.ResourceInfoLookup != nil {
+		libraryContent = deps.ResourceInfoLookup(
+			strings.TrimSpace(stringValue(doubanLink)),
+			strings.TrimSpace(stringValue(imdbLink)),
+			strings.TrimSpace(stringValue(tmdbLink)),
+		)
+	}
+	if libraryContent != nil {
+		libraryPoster = strings.TrimSpace(libraryContent.Poster)
+		libraryBody = strings.TrimSpace(libraryContent.Summary)
+	}
+	if libraryPoster != "" {
+		reviewData.Poster = libraryPoster
+		logx.Infof(fetchRepairContentLogModule, "海报复用资源信息库 task_id=%s", taskID)
+		emitLog(deps, taskID, "获取海报", "已复用资源信息库海报", "success")
+	}
+	if libraryBody != "" {
+		reviewData.Body = libraryBody
+		logx.Infof(fetchRepairContentLogModule, "正文复用资源信息库 task_id=%s len=%d", taskID, len([]rune(libraryBody)))
+		emitLog(deps, taskID, "获取正文", "已复用资源信息库简介", "success")
+	}
+	// 库内 ID 能还原标准外链，顺手补齐源站没给的外链（只补空）。
+	if libraryContent != nil {
+		fillExternalLinkIfEmpty(imdbLink, libraryContent.ImdbID, "imdb", reviewData)
+		fillExternalLinkIfEmpty(doubanLink, libraryContent.DoubanID, "douban", reviewData)
+		fillExternalLinkIfEmpty(tmdbLink, libraryContent.TmdbID, "tmdb", reviewData)
+	}
+
 	logx.Infof(
 		fetchRepairContentLogModule,
-		"内容获取开始 task_id=%s title=%s site_poster=%t site_poster_reachable=%t site_body_complete=%t imdb=%s douban=%s tmdb=%s",
+		"内容获取开始 task_id=%s title=%s site_poster=%t site_poster_reachable=%t site_body_complete=%t library_poster=%t library_body=%t imdb=%s douban=%s tmdb=%s",
 		taskID,
 		CompactLogText(torrentName, 120),
 		sitePosterURL != "",
 		sitePosterReachable,
 		siteBodyComplete,
+		libraryPoster != "",
+		libraryBody != "",
 		CompactLogText(strings.TrimSpace(stringValue(imdbLink)), 120),
 		CompactLogText(strings.TrimSpace(stringValue(doubanLink)), 120),
 		CompactLogText(strings.TrimSpace(stringValue(tmdbLink)), 120),
 	)
-	emitLog(deps, taskID, "获取内容", "正在通过 PTGen 获取海报与正文...", "processing")
 
+	// 2) 海报与正文都已在库内命中 → 不再请求 PTGen。
+	if libraryPoster != "" && libraryBody != "" {
+		logx.Infof(fetchRepairContentLogModule, "跳过 PTGen：海报与正文均来自资源信息库 task_id=%s", taskID)
+		emitLog(deps, taskID, "获取内容", "海报与简介均复用资源信息库，跳过 PTGen", "info")
+		return
+	}
+
+	emitLog(deps, taskID, "获取内容", "正在通过 PTGen 获取海报与正文...", "processing")
 	sourceInfo := map[string]any{
 		"imdb_link":   strings.TrimSpace(stringValue(imdbLink)),
 		"douban_link": strings.TrimSpace(stringValue(doubanLink)),
@@ -416,27 +450,28 @@ func repairContentDuringFetch(
 		emitLog(deps, taskID, "覆盖外链", "已按 PTGen 结果覆盖外链："+strings.Join(names, "、"), "success")
 	}
 
-	if poster := strings.TrimSpace(result.Poster); poster != "" {
-		reviewData.Poster = NormalizePosterBBCodeWithConfig(poster, deps.RootConfig)
+	switch {
+	case libraryPoster != "":
+		logx.Infof(fetchRepairContentLogModule, "海报保留资源信息库结果，PTGen 结果不覆盖 task_id=%s", taskID)
+	case strings.TrimSpace(result.Poster) != "":
+		reviewData.Poster = NormalizePosterBBCodeWithConfig(result.Poster, deps.RootConfig)
 		logx.Infof(fetchRepairContentLogModule, "海报按 PTGen 覆盖 task_id=%s", taskID)
 		emitLog(deps, taskID, "获取海报", "已使用 PTGen 海报覆盖源站海报", "success")
-	} else if sitePosterReachable {
+	case sitePosterReachable:
 		logx.Infof(fetchRepairContentLogModule, "PTGen 未返回海报，保留源站海报 task_id=%s url=%s", taskID, CompactLogText(sitePosterURL, 200))
 		emitLog(deps, taskID, "获取海报", "PTGen 未返回海报，沿用源站海报", "info")
-	} else {
+	default:
 		logx.Warnf(fetchRepairContentLogModule, "海报缺失且 PTGen 未返回 task_id=%s site_poster=%t", taskID, sitePosterURL != "")
 		emitLog(deps, taskID, "获取海报", "未获取到可用海报，保留源站结果", "warning")
 	}
 
 	body := strings.TrimSpace(result.Intro)
-	keepSiteBody := isNovaHDSourceSite(sourceSite)
 	switch {
-	case body != "" && keepSiteBody:
-		logx.Infof(fetchRepairContentLogModule, "NovaHD 正文保留源站 task_id=%s ptgen_body_len=%d", taskID, len([]rune(body)))
-		emitLog(deps, taskID, "获取正文", "NovaHD 正文沿用源站内容", "info")
+	case libraryBody != "":
+		logx.Infof(fetchRepairContentLogModule, "正文保留资源信息库结果，PTGen 结果不覆盖 task_id=%s", taskID)
 	case body != "":
 		reviewData.Body = body
-		logx.Infof(fetchRepairContentLogModule, "正文按 PTGen 覆盖 task_id=%s len=%d", taskID, len([]rune(body)))
+		logx.Infof(fetchRepairContentLogModule, "正文按 PTGen 覆盖 task_id=%s len=%d discarded_site_body_len=%d", taskID, len([]rune(body)), len([]rune(siteBody)))
 		emitLog(deps, taskID, "获取正文", "已使用 PTGen 正文覆盖源站正文", "success")
 	case siteBodyComplete:
 		logx.Infof(fetchRepairContentLogModule, "PTGen 未返回正文，保留源站正文 task_id=%s len=%d", taskID, len([]rune(siteBody)))
@@ -448,6 +483,72 @@ func repairContentDuringFetch(
 
 	if fetchErr != "" {
 		logx.Warnf(fetchRepairContentLogModule, "PTGen 内容获取未完全成功 task_id=%s err=%s", taskID, fetchErr)
+	}
+
+	// 3) 本次 PTGen 结果写回资源信息库（强覆盖），后续同作品的种子直接命中。
+	if deps.ResourceInfoSave != nil && (strings.TrimSpace(result.Poster) != "" || body != "") {
+		deps.ResourceInfoSave(processingshared.ResourceInfoPTGenInput{
+			Poster:     strings.TrimSpace(reviewData.Poster),
+			Body:       strings.TrimSpace(reviewData.Body),
+			DoubanLink: strings.TrimSpace(stringValue(doubanLink)),
+			IMDbLink:   strings.TrimSpace(stringValue(imdbLink)),
+			TMDbLink:   strings.TrimSpace(stringValue(tmdbLink)),
+			Title:      strings.TrimSpace(reviewData.Title),
+			Source:     strings.TrimSpace(reviewData.Source),
+		})
+	}
+}
+
+// fillExternalLinkIfEmpty 用资源信息库里的 ID 还原标准外链，仅在源站没给该链接时填入。
+// 参数/返回：target 为外链指针；externalID 为库内 ID；kind 取 imdb/douban/tmdb；reviewData 同步字段。
+// 失败场景：externalID 为空、target 已有值或 kind 未知时不做任何事。
+// 副作用：可能写入 target 与 reviewData 的对应外链字段。
+func fillExternalLinkIfEmpty(target *string, externalID, kind string, reviewData *parser.ReviewExtractedData) {
+	if target == nil {
+		return
+	}
+	id := strings.TrimSpace(externalID)
+	if id == "" || strings.TrimSpace(*target) != "" {
+		return
+	}
+	mediaType := ""
+	if reviewData != nil {
+		mediaType = reviewData.Type
+	}
+	doubanID, imdbID, tmdbID := "", "", ""
+	switch kind {
+	case "douban":
+		doubanID = id
+	case "imdb":
+		imdbID = id
+	case "tmdb":
+		tmdbID = id
+	default:
+		return
+	}
+	douban, imdb, tmdb := processingshared.BuildResourceLinks(doubanID, imdbID, tmdbID, mediaType)
+	link := ""
+	switch kind {
+	case "douban":
+		link = douban
+	case "imdb":
+		link = imdb
+	case "tmdb":
+		link = tmdb
+	}
+	if link == "" {
+		return
+	}
+	*target = link
+	if reviewData != nil {
+		switch kind {
+		case "douban":
+			reviewData.DoubanLink = link
+		case "imdb":
+			reviewData.IMDbLink = link
+		case "tmdb":
+			reviewData.TMDbLink = link
+		}
 	}
 }
 

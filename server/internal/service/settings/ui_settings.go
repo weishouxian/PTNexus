@@ -1,7 +1,6 @@
 package settings
 
 import (
-	"fmt"
 	"strings"
 )
 
@@ -177,13 +176,8 @@ func (s *SettingsService) TriggerIYUUQuery() map[string]any {
 	s.logMu.RUnlock()
 
 	if trigger == nil {
-		message := fmt.Sprintf("IYUU 触发器未配置（%s）", nowString())
-		s.logMu.Lock()
-		s.iyuuLogs = append(s.iyuuLogs, message)
-		if len(s.iyuuLogs) > 500 {
-			s.iyuuLogs = s.iyuuLogs[len(s.iyuuLogs)-500:]
-		}
-		s.logMu.Unlock()
+		message := "IYUU 触发器未配置，请重启服务后再试"
+		s.AppendIYUULog("ERROR", message)
 		return map[string]any{"success": false, "message": message}
 	}
 
@@ -192,28 +186,26 @@ func (s *SettingsService) TriggerIYUUQuery() map[string]any {
 	message := strings.TrimSpace(toString(result["message"], ""))
 	if message == "" {
 		if success {
-			message = fmt.Sprintf("IYUU 查询任务触发成功（%s）", nowString())
+			message = "IYUU 查询任务已触发"
 		} else {
-			message = fmt.Sprintf("IYUU 查询任务触发失败（%s）", nowString())
+			message = "IYUU 查询任务触发失败"
 		}
 	}
-	logMessage := fmt.Sprintf("[%s] %s", map[bool]string{true: "SUCCESS", false: "ERROR"}[success], message)
-
-	s.logMu.Lock()
-	s.iyuuLogs = append(s.iyuuLogs, logMessage)
-	if len(s.iyuuLogs) > 500 {
-		s.iyuuLogs = s.iyuuLogs[len(s.iyuuLogs)-500:]
+	level := "ERROR"
+	if success {
+		level = "SUCCESS"
 	}
-	s.logMu.Unlock()
+	s.AppendIYUULog(level, message)
 
 	result["message"] = message
 	return result
 }
 
-func (s *SettingsService) GetIYUULogs() []string {
+// GetIYUULogs 返回 IYUU 查询日志（新→旧由前端决定，这里保持追加顺序）。
+func (s *SettingsService) GetIYUULogs() []IYUUQueryLogEntry {
 	s.logMu.RLock()
 	defer s.logMu.RUnlock()
-	copied := make([]string, len(s.iyuuLogs))
+	copied := make([]IYUUQueryLogEntry, len(s.iyuuLogs))
 	copy(copied, s.iyuuLogs)
 	return copied
 }

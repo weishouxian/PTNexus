@@ -39,7 +39,9 @@ const (
 	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 )
 
-// taskPathCandidates 是任务页的候选路径，按顺序试探。
+// taskPathCandidates 是标准 NexusPHP 站点的任务页候选路径，按顺序试探。
+// 非标准路径的站点（例如彩虹岛用 /selfassess.php）登记在 task_paths.go，
+// 由 taskPathCandidatesFor 拼成「站点专属路径 + 标准路径」的完整候选。
 var taskPathCandidates = []string{defaultTaskPath, "/tasks.php"}
 
 // SiteTaskRow 是「站点任务」页每一行的数据结构（站点 + 最近一次任务快照）。
@@ -53,7 +55,8 @@ type SiteTaskRow struct {
 
 	LastRunAt   string `json:"last_run_at"`
 	LastMessage string `json:"last_message"`
-	// LastClaimed 是最近一次「站点级抓取并领取」领到的数量（任务级执行记在计划里）。
+	// LastClaimed 是最近一次站点级执行领到的数量。站点级现在只抓取不领取（fetch_only），
+	// 新数据恒为 0；字段保留用于兼容历史记录，任务级领取数记在计划行上。
 	LastClaimed int `json:"last_claimed"`
 
 	TaskPath       string `json:"task_path"`
@@ -133,6 +136,10 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 	if s.configRepo != nil {
 		if configs, err := s.configRepo.List(); err == nil {
 			for _, config := range configs {
+				// 签到计划已下线：表里可能还有历史行，但既不占「已设计划」计数，也不出现在计划列表。
+				if isSigninPlan(config.TaskID) {
+					continue
+				}
 				planCounts[strings.ToLower(strings.TrimSpace(config.SiteCode))]++
 			}
 		}
@@ -155,21 +162,23 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 	for _, target := range targets {
 		key := strings.ToLower(strings.TrimSpace(target.SiteCode))
 		state := states[key]
-		// 签到快照算一次、两处复用：任务行与行内签到列必须同源，否则会出现
-		// 「签到列显示可签到、任务列表里却没有签到行」的矛盾。
+		// 签到快照只用于行内展示（签到能力列），不再参与任务行拼装 ——
+		// 「自动领取任务」里不再出现「每日签到」这一行任务。
 		signin := signinSnapshotFor(caps[key], state)
 		row := SiteTaskRow{
-			SiteCode:       target.SiteCode,
-			Nickname:       firstNonEmptyText(target.Nickname, target.SiteCode),
-			BaseURL:        target.BaseURL,
-			LastRunAt:      state.LastRunAt,
-			LastMessage:    state.LastMessage,
-			LastClaimed:    state.LastClaimed,
-			TaskPath:       state.TaskPath,
+			SiteCode:    target.SiteCode,
+			Nickname:    firstNonEmptyText(target.Nickname, target.SiteCode),
+			BaseURL:     target.BaseURL,
+			LastRunAt:   state.LastRunAt,
+			LastMessage: state.LastMessage,
+			LastClaimed: state.LastClaimed,
+			// 还没抓到过任务页时，按站点登记的首选路径展示 —— 否则前端「打开任务页」
+			// 会一律回落到 /task.php，彩虹岛这类非标准路径的站点点开就是 404。
+			TaskPath:       firstNonEmptyText(state.TaskPath, defaultTaskPathFor(target.SiteCode)),
 			TasksFetchedAt: state.TasksFetchedAt,
-			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖；
-			// 每日签到同理，它的「有没有」取决于签到清单（signin_targets.go）。
-			Tasks:     mergeSiteTasks(signin, state, decodeTasks(state.TasksJSON)),
+			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖。
+			// 签到已不在自动领取任务里展示，所以这里只拼注册型内置动作。
+			Tasks:     mergeBuiltinTasks(state.SiteCode, decodeTasks(state.TasksJSON)),
 			Signin:    signin,
 			PlanCount: planCounts[key],
 			Running:   s.isRunning(target.SiteCode),
@@ -182,12 +191,16 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 }
 
 // RunNow 立即执行指定站点（异步）。
-// 参数/返回：siteCodes 为空表示全部已配置站点；返回实际启动的站点数。
+// 参数/返回：siteCodes 为空表示全部已配置站点，fetchOnly 为 true 时只抓取任务页不领取；
+// 返回实际启动的站点数。
 // 失败场景：无（单站失败只体现在该站的状态列）。
-// 副作用：后台抓取站点任务页并领取可领取任务，同时写库。
+// 副作用：后台抓取站点任务页；fetchOnly=false 时还会领取可领取任务。两种情况都写库。
 //
 // 为什么异步：一轮要访问站点多次，同步接口会让前端等到超时；页面改为轮询列表看 running/结果。
-func (s *Service) RunNow(siteCodes []string) int {
+//
+// 为什么要有 fetchOnly：站点级的唯一入口本来是「抓取并领取」，配计划前想先看任务清单
+// 就得点它，结果把站点上所有可领取任务一并领了。抓取快照与领取动作必须能分开。
+func (s *Service) RunNow(siteCodes []string, fetchOnly bool) int {
 	if s == nil || s.stateRepo == nil {
 		return 0
 	}
@@ -214,7 +227,7 @@ func (s *Service) RunNow(siteCodes []string) int {
 		if target.Cookie == "" {
 			continue
 		}
-		if s.startRun(target, false) {
+		if s.startRun(target, false, fetchOnly) {
 			started++
 		}
 	}
@@ -222,11 +235,11 @@ func (s *Service) RunNow(siteCodes []string) int {
 }
 
 // startRun 在后台跑一轮（同一站点同时只允许一轮）。
-// 参数/返回：target 为站点快照，scheduled 表示是否由调度器按计划触发（决定是否推进轮次）；
-// 返回是否真正启动（已在执行时返回 false）。
+// 参数/返回：target 为站点快照，scheduled 表示是否由调度器按计划触发（决定是否推进轮次），
+// fetchOnly 表示本轮只抓取任务页、不提交领取请求；返回是否真正启动（已在执行时返回 false）。
 // 失败场景：无（失败写该站状态）。
 // 副作用：写库并访问站点。
-func (s *Service) startRun(target siteTarget, scheduled bool) bool {
+func (s *Service) startRun(target siteTarget, scheduled, fetchOnly bool) bool {
 	key := strings.ToLower(target.SiteCode)
 	if !s.acquire(key) {
 		return false
@@ -243,7 +256,7 @@ func (s *Service) startRun(target siteTarget, scheduled bool) bool {
 
 		ctx, cancel := context.WithTimeout(context.Background(), taskRunTimeout)
 		defer cancel()
-		s.runOnce(ctx, target, scheduled)
+		s.runOnce(ctx, target, scheduled, fetchOnly)
 	}()
 	return true
 }
@@ -286,7 +299,8 @@ func (s *Service) releaseSlot() {
 }
 
 // runOnce 执行一轮「抓任务页 → 领取 → 复核 → 落库」。
-func (s *Service) runOnce(ctx context.Context, target siteTarget, scheduled bool) {
+// fetchOnly 为 true 时省掉领取与复核，只把任务快照落库。
+func (s *Service) runOnce(ctx context.Context, target siteTarget, scheduled, fetchOnly bool) {
 	state, err := s.stateRepo.GetBySiteCode(target.SiteCode)
 	if err != nil {
 		logx.Warnf(logModule, "读取站点任务配置失败 site=%s err=%v", target.Nickname, err)
@@ -296,9 +310,9 @@ func (s *Service) runOnce(ctx context.Context, target siteTarget, scheduled bool
 	state.Nickname = firstNonEmptyText(target.Nickname, state.Nickname)
 
 	start := time.Now()
-	result := s.execute(ctx, target, state.TaskPath)
-	logx.Infof(logModule, "任务执行完成 site=%s status=%s claimed=%d tasks=%d cost=%s msg=%s",
-		target.Nickname, result.Status, result.Claimed, len(result.Tasks), time.Since(start).Round(time.Second), result.Message)
+	result := s.execute(ctx, target, state.TaskPath, fetchOnly)
+	logx.Infof(logModule, "任务执行完成 site=%s status=%s claimed=%d tasks=%d fetch_only=%t cost=%s msg=%s",
+		target.Nickname, result.Status, result.Claimed, len(result.Tasks), fetchOnly, time.Since(start).Round(time.Second), result.Message)
 
 	state.TaskPath = firstNonEmptyText(result.TaskPath, state.TaskPath)
 	state.TasksJSON = encodeTasks(result.Tasks)
@@ -335,10 +349,11 @@ type runResult struct {
 }
 
 // execute 抓取任务页、领取可领取任务并复核。
-// 参数/返回：target 为站点快照，preferPath 为上次成功使用的路径（空则按候选顺序试）。
+// 参数/返回：target 为站点快照，preferPath 为上次成功使用的路径（空则按候选顺序试），
+// fetchOnly 为 true 时只抓取并解析任务页，不提交任何领取请求。
 // 失败场景：Cookie 失效、站点无任务页、解析失败；这些都以 Status=fail 返回。
-// 副作用：向站点发起多次请求。
-func (s *Service) execute(ctx context.Context, target siteTarget, preferPath string) runResult {
+// 副作用：向站点发起多次请求（fetchOnly 时只发抓取请求）。
+func (s *Service) execute(ctx context.Context, target siteTarget, preferPath string, fetchOnly bool) runResult {
 	base := normalizeBaseURL(target.BaseURL)
 	if base == "" {
 		return runResult{Status: "fail", Message: "站点缺少域名（base_url）"}
@@ -347,13 +362,13 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 		return runResult{Status: "fail", Message: "未配置 Cookie，任务页需要登录态"}
 	}
 
-	pageURL, page, path, err := fetchTaskPage(ctx, base, target.Cookie, preferPath)
+	pageURL, page, path, err := fetchTaskPage(ctx, target.SiteCode, base, target.Cookie, preferPath)
 	if err != nil {
 		return runResult{Status: "fail", Message: err.Error()}
 	}
 	dumpTaskPage(target.SiteCode, path, page)
 
-	tasks, parseErr := parseTaskPage(page, pageURL)
+	tasks, parseErr := parseTaskPageForSite(target.SiteCode, page, pageURL)
 	if parseErr != nil {
 		return runResult{Status: "fail", Message: parseErr.Error(), TaskPath: path}
 	}
@@ -364,10 +379,22 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 			TaskPath: path,
 		}
 	}
+	if fetchOnly {
+		// 只抓取模式：抓完就结束，不构造领取请求、不碰站点的 ajax 接口。
+		// 这样「先看有哪些任务，再挑一个设计划」不会顺带把其他任务全领了。
+		return runResult{
+			Status:   "ok",
+			Message:  fmt.Sprintf("已抓取 %d 个任务（可领取 %d 个，本次未领取）", len(tasks), countClaimable(tasks)),
+			TaskPath: path,
+			Tasks:    tasks,
+		}
+	}
 
 	claimed := 0
 	skipped := 0
 	throttled := false
+	// 单轮领取上限按站点算：彩虹岛考核任务一次只能报一个，多报要白扣报名费（见 siteClaimBudgets）。
+	claimBudget := siteClaimBudget(target.SiteCode)
 	// busy 表示站点已经有进行中的任务（任务中心只允许一个）：本轮剩下的不用再请求了。
 	busy := false
 	failures := make([]string, 0, 2)
@@ -376,7 +403,7 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 		if task.Status != "claimable" {
 			continue
 		}
-		if claimed >= maxClaimsPerRun {
+		if claimed >= claimBudget {
 			break
 		}
 		if throttled {
@@ -442,8 +469,8 @@ func (s *Service) execute(ctx context.Context, target siteTarget, preferPath str
 
 	// 复核：重新抓一次任务页，用站点返回的真实状态覆盖本地乐观标记（领取请求被站点拒绝时能看出来）。
 	if claimed > 0 {
-		if _, refreshed, _, err := fetchTaskPage(ctx, base, target.Cookie, path); err == nil {
-			if latest, err := parseTaskPage(refreshed, pageURL); err == nil {
+		if _, refreshed, _, err := fetchTaskPage(ctx, target.SiteCode, base, target.Cookie, path); err == nil {
+			if latest, err := parseTaskPageForSite(target.SiteCode, refreshed, pageURL); err == nil {
 				tasks = mergeClaimed(tasks, latest)
 			}
 		}
@@ -555,6 +582,15 @@ func judgeClaimResponse(status int, body []byte) error {
 	if isLoginPage(text) {
 		return fmt.Errorf("Cookie 已失效（站点返回登录页）")
 	}
+	// 彩虹岛考核任务（selfassess.php 报名）的两个站点级回答：
+	// 同一时间只允许一个进行中的考核任务，撞上了不是本次请求出错，按 busy 结束本轮；
+	// 报名费不够则记跳过，免得每轮刷一条红色失败。
+	if strings.Contains(text, "不能同时领取多个任务") {
+		return claimBusyError{reason: "站点已有进行中的考核任务"}
+	}
+	if strings.Contains(text, "魔力") && strings.Contains(text, "不足") {
+		return claimSkippedError{reason: "魔力值不足，未报名"}
+	}
 	for _, keyword := range []string{"领取失败", "操作失败", "任务不存在", "任务已结束", "无法领取", "不能领取", "权限不足", "非法请求"} {
 		if strings.Contains(text, keyword) {
 			return fmt.Errorf("站点提示：%s", truncateRunes(snippet(text), 80))
@@ -612,16 +648,16 @@ func mergeClaimed(before, after []Task) []Task {
 }
 
 // fetchTaskPage 按候选路径抓取任务页。
-// 参数/返回：base 为站点根地址，cookie 为登录态，preferPath 为上次成功路径；
-// 返回页面地址、HTML 与命中的路径。
+// 参数/返回：siteCode 用于取该站点的任务页候选路径（见 task_paths.go），base 为站点根地址，
+// cookie 为登录态，preferPath 为上次成功路径；返回页面地址、HTML 与命中的路径。
 // 失败场景：所有候选路径都不可用或返回登录页。
-// 副作用：向站点发起 1~2 次 GET。
-func fetchTaskPage(ctx context.Context, base, cookie, preferPath string) (string, string, string, error) {
+// 副作用：向站点发起 1~N 次 GET。
+func fetchTaskPage(ctx context.Context, siteCode, base, cookie, preferPath string) (string, string, string, error) {
 	candidates := make([]string, 0, len(taskPathCandidates)+1)
 	if path := strings.TrimSpace(preferPath); path != "" {
 		candidates = append(candidates, path)
 	}
-	for _, path := range taskPathCandidates {
+	for _, path := range taskPathCandidatesFor(siteCode) {
 		if path == strings.TrimSpace(preferPath) {
 			continue
 		}

@@ -48,6 +48,10 @@ type MigrateService struct {
 	// liveBatches 记录运行中的「立即发布」批次上下文（进度回写器 + 基础 payload），
 	// 供进度页对 dispatched 记录做单站取消 / 单站立即发布时复用发布链路与进度回写。
 	liveBatches map[string]*liveBatchContext
+
+	// 加种补偿线程（发布成功但没进下载器的记录，按退避阶梯自动重新加种）。
+	autoAddStartOnce sync.Once
+	autoAddStopCh    chan struct{}
 }
 
 // liveBatchContext 保存一个运行中的立即发布批次的站外操作所需上下文。

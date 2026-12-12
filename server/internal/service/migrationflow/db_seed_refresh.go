@@ -7,6 +7,7 @@ import (
 	"github.com/pt-nexus/server/internal/platform/logx"
 	processingpersist "github.com/pt-nexus/server/internal/service/processing/persist"
 	processingrepair "github.com/pt-nexus/server/internal/service/processing/repair"
+	processingshared "github.com/pt-nexus/server/internal/service/processing/shared"
 )
 
 const cachedSeedRefreshLogModule = "迁移-缓存补全"
@@ -89,51 +90,107 @@ func (s *MigrateService) refreshCachedSeedIfIncomplete(seed processingpersist.DB
 }
 
 // refreshCachedSeedContent 补全缓存行里缺失的海报/正文/外链，只填空值不覆盖已有内容。
+//
+// 取数顺序（用户确认）：
+//  1. 先查资源信息库（按豆瓣ID > IMDbID > TMDbID），命中就把库内海报/正文/外链补进来；
+//  2. 补齐后仍缺的字段才请求 PTGen；
+//  3. 本次 PTGen 拉到的数据强覆盖写回资源信息库，供后续种子复用。
+//
 // 参数/返回：返回 true 表示写入了新数据。
 // 失败场景：PTGen 取不到内容时仅记日志。
-// 副作用：会发起外部网络请求并写库。
+// 副作用：会发起外部网络请求并写库（seed_parameters + resource_info）。
 func (s *MigrateService) refreshCachedSeedContent(
 	seed processingpersist.DBSeedLookupResult,
 	row map[string]any,
 	contentName string,
 	rootConfig map[string]any,
 ) bool {
-	sourceInfo := map[string]any{
-		"imdb_link":   strings.TrimSpace(toStringAny(row["imdb_link"])),
-		"douban_link": strings.TrimSpace(toStringAny(row["douban_link"])),
-		"tmdb_link":   strings.TrimSpace(toStringAny(row["tmdb_link"])),
+	// 记录补齐前的值，后面统一按 diff 落库，避免多路写入互相覆盖。
+	before := map[string]string{}
+	for _, key := range []string{"poster", "body", "douban_link", "imdb_link", "tmdb_link"} {
+		before[key] = strings.TrimSpace(toStringAny(row[key]))
 	}
-	result, errMsg := processingrepair.FetchMovieInfoBundle(
-		contentName,
-		strings.TrimSpace(toStringAny(row["subtitle"])),
-		sourceInfo,
-		s.ptgenTokens(),
-		processingrepair.PTGenNodeSettingsFromRootConfig(rootConfig),
-	)
-	if errMsg != "" {
-		logx.Warnf(cachedSeedRefreshLogModule, "缓存海报/正文补全未完全成功 seed_id=%s err=%s", seed.SeedID, errMsg)
+
+	bridge := processingpersist.NewResourceInfoBridge(s.repo)
+	libraryHit := false
+	if bridge != nil {
+		info := bridge.Lookup(
+			strings.TrimSpace(toStringAny(row["douban_link"])),
+			strings.TrimSpace(toStringAny(row["imdb_link"])),
+			strings.TrimSpace(toStringAny(row["tmdb_link"])),
+		)
+		if info != nil {
+			posterFilled, bodyFilled := processingpersist.FillRowFromResourceInfo(row, info)
+			if posterFilled || bodyFilled {
+				libraryHit = true
+				logx.Infof(cachedSeedRefreshLogModule, "缓存内容命中资源信息库 seed_id=%s 补齐=%s", seed.SeedID, seedContentFilledLabel(posterFilled, bodyFilled))
+			}
+		}
+	}
+
+	// 资源库补齐后仍缺字段才请求 PTGen。
+	if strings.TrimSpace(toStringAny(row["poster"])) == "" || strings.TrimSpace(toStringAny(row["body"])) == "" {
+		sourceInfo := map[string]any{
+			"imdb_link":   strings.TrimSpace(toStringAny(row["imdb_link"])),
+			"douban_link": strings.TrimSpace(toStringAny(row["douban_link"])),
+			"tmdb_link":   strings.TrimSpace(toStringAny(row["tmdb_link"])),
+		}
+		result, errMsg := processingrepair.FetchMovieInfoBundle(
+			contentName,
+			strings.TrimSpace(toStringAny(row["subtitle"])),
+			sourceInfo,
+			s.ptgenTokens(),
+			processingrepair.PTGenNodeSettingsFromRootConfig(rootConfig),
+		)
+		if errMsg != "" {
+			logx.Warnf(cachedSeedRefreshLogModule, "缓存海报/正文补全未完全成功 seed_id=%s err=%s", seed.SeedID, errMsg)
+		}
+		ptgenPoster := ""
+		if poster := strings.TrimSpace(result.Poster); poster != "" && strings.TrimSpace(toStringAny(row["poster"])) == "" {
+			normalized, _ := processingrepair.NormalizePosterBBCodeWithConfigDetailed(poster, rootConfig)
+			row["poster"] = normalized
+			ptgenPoster = normalized
+		}
+		ptgenBody := ""
+		if body := strings.TrimSpace(result.Intro); body != "" && strings.TrimSpace(toStringAny(row["body"])) == "" {
+			row["body"] = body
+			ptgenBody = body
+		}
+		// 外链只补空：缓存里已有的人工确认过的链接不覆盖。
+		for _, pair := range [][2]string{
+			{"imdb_link", result.IMDb},
+			{"douban_link", result.Douban},
+			{"tmdb_link", result.TMDb},
+		} {
+			if link := strings.TrimSpace(pair[1]); link != "" && strings.TrimSpace(toStringAny(row[pair[0]])) == "" {
+				row[pair[0]] = link
+			}
+		}
+		// 本次 PTGen 结果强覆盖写回资源信息库。
+		if bridge != nil && (ptgenPoster != "" || ptgenBody != "") {
+			bridge.SavePTGen(processingshared.ResourceInfoPTGenInput{
+				Poster:      ptgenPoster,
+				Body:        ptgenBody,
+				DoubanLink:  strings.TrimSpace(toStringAny(row["douban_link"])),
+				IMDbLink:    strings.TrimSpace(toStringAny(row["imdb_link"])),
+				TMDbLink:    strings.TrimSpace(toStringAny(row["tmdb_link"])),
+				Title:       strings.TrimSpace(toStringAny(row["title"])),
+				Source:      strings.TrimSpace(toStringAny(row["source"])),
+				Screenshots: strings.TrimSpace(toStringAny(row["screenshots"])),
+			})
+		}
 	}
 
 	updates := map[string]any{}
-	if poster := strings.TrimSpace(result.Poster); poster != "" && strings.TrimSpace(toStringAny(row["poster"])) == "" {
-		normalized, _ := processingrepair.NormalizePosterBBCodeWithConfigDetailed(poster, rootConfig)
-		updates["poster"] = normalized
-	}
-	if body := strings.TrimSpace(result.Intro); body != "" && strings.TrimSpace(toStringAny(row["body"])) == "" {
-		updates["body"] = body
-	}
-	// 外链只补空：缓存里已有的人工确认过的链接不覆盖。
-	if link := strings.TrimSpace(result.IMDb); link != "" && strings.TrimSpace(toStringAny(row["imdb_link"])) == "" {
-		updates["imdb_link"] = link
-	}
-	if link := strings.TrimSpace(result.Douban); link != "" && strings.TrimSpace(toStringAny(row["douban_link"])) == "" {
-		updates["douban_link"] = link
-	}
-	if link := strings.TrimSpace(result.TMDb); link != "" && strings.TrimSpace(toStringAny(row["tmdb_link"])) == "" {
-		updates["tmdb_link"] = link
+	for key, old := range before {
+		now := strings.TrimSpace(toStringAny(row[key]))
+		if now == "" || now == old {
+			continue
+		}
+		updates[key] = now
 	}
 	if len(updates) == 0 {
-		return false
+		return libraryHit
 	}
 
 	updates["updated_at"] = time.Now().Format("2006-01-02 15:04:05")
@@ -141,8 +198,22 @@ func (s *MigrateService) refreshCachedSeedContent(
 		logx.Warnf(cachedSeedRefreshLogModule, "缓存海报/正文写库失败 seed_id=%s err=%v", seed.SeedID, err)
 		return false
 	}
-	logx.Infof(cachedSeedRefreshLogModule, "缓存海报/正文补全完成 seed_id=%s fields=%d", seed.SeedID, len(updates)-1)
+	logx.Infof(cachedSeedRefreshLogModule, "缓存海报/正文补全完成 seed_id=%s fields=%d library=%t", seed.SeedID, len(updates)-1, libraryHit)
 	return true
+}
+
+// seedContentFilledLabel 生成「资源信息库补了哪些内容」的日志文案。
+func seedContentFilledLabel(posterFilled, bodyFilled bool) string {
+	switch {
+	case posterFilled && bodyFilled:
+		return "海报+简介"
+	case posterFilled:
+		return "海报"
+	case bodyFilled:
+		return "简介"
+	default:
+		return "无"
+	}
 }
 
 // refreshCachedSeedScreenshots 重新截图并写回缓存行（数量取「设置-图床设置-获取图片数量」）。

@@ -3,24 +3,57 @@
     <!-- 筛选栏：统计粒度 + 区间 + 站点过滤 -->
     <div class="publish-toolbar glass-card glass-rounded">
       <div class="toolbar-row">
+        <div class="selected-time" :title="`当前统计区间：${timeLabel}`">
+          <el-icon class="selected-time-icon"><Calendar /></el-icon>
+          <span class="selected-time-text">{{ timeLabel }}</span>
+        </div>
+        <span class="toolbar-sep" aria-hidden="true"></span>
         <el-radio-group v-model="mode" size="small" @change="onModeChange">
           <el-radio-button label="day">按日</el-radio-button>
           <el-radio-button label="month">按月</el-radio-button>
         </el-radio-group>
         <span class="toolbar-sep" aria-hidden="true"></span>
-        <el-radio-group v-model="preset" size="small" @change="onPresetChange">
-          <template v-if="mode === 'day'">
-            <el-radio-button label="today">当日</el-radio-button>
+        <template v-if="mode === 'day'">
+          <!-- 单日视图的游标：前一天 / 当日 / 后一天 都作用在当前选定日期上 -->
+          <div class="period-cursor">
+            <el-button size="small" @click="shiftAnchor(-1)">前一天</el-button>
+            <el-button
+              size="small"
+              :type="preset === 'day' ? 'primary' : 'default'"
+              @click="backToToday"
+            >
+              当日
+            </el-button>
+            <el-button size="small" :disabled="!canGoNextDay" @click="shiftAnchor(1)">
+              后一天
+            </el-button>
+          </div>
+          <el-radio-group v-model="preset" size="small" @change="onPresetChange">
             <el-radio-button label="7">近 7 天</el-radio-button>
             <el-radio-button label="30">近 30 天</el-radio-button>
-          </template>
-          <template v-else>
-            <el-radio-button label="thisMonth">本月</el-radio-button>
+          </el-radio-group>
+        </template>
+        <template v-else>
+          <!-- 月份游标：前一月 / 本月 / 后一月，语义与按日的前一天/当日/后一天一致 -->
+          <div class="period-cursor">
+            <el-button size="small" @click="shiftMonthAnchor(-1)">前一月</el-button>
+            <el-button
+              size="small"
+              :type="preset === 'month' ? 'primary' : 'default'"
+              @click="backToThisMonth"
+            >
+              本月
+            </el-button>
+            <el-button size="small" :disabled="!canGoNextMonth" @click="shiftMonthAnchor(1)">
+              后一月
+            </el-button>
+          </div>
+          <el-radio-group v-model="preset" size="small" @change="onPresetChange">
             <el-radio-button label="3m">近 3 个月</el-radio-button>
             <el-radio-button label="thisYear">今年</el-radio-button>
             <el-radio-button label="lastYear">去年</el-radio-button>
-          </template>
-        </el-radio-group>
+          </el-radio-group>
+        </template>
         <el-select
           v-model="selectedTags"
           multiple
@@ -62,7 +95,7 @@
         <span>已存在 <b class="is-exists">{{ summary.exists }}</b></span>
         <span>失败 <b class="is-failed">{{ summary.failed }}</b></span>
         <span class="muted">覆盖 {{ summary.sites }} 个站点</span>
-        <span v-if="data" class="muted range-text">{{ data.from }} ~ {{ data.to }}</span>
+        <span v-if="data" class="muted range-text">{{ formatRange(data.from, data.to, mode) }}</span>
       </div>
     </div>
 
@@ -72,7 +105,7 @@
           <span class="chart-title">站点发布数</span>
           <span class="chart-hint">{{ chartHint }}</span>
         </div>
-        <span v-if="data" class="chart-range">{{ data.from }} ~ {{ data.to }}</span>
+        <span v-if="data" class="chart-range">{{ formatRange(data.from, data.to, mode) }}</span>
       </div>
       <div v-show="hasData" ref="chartRef" class="publish-chart"></div>
       <el-empty
@@ -89,16 +122,16 @@ import { computed, nextTick, onMounted, onUnmounted, ref } from 'vue'
 import * as echarts from 'echarts'
 import type { BarSeriesOption, EChartsOption, EChartsType } from 'echarts'
 import axios from 'axios'
-import { Refresh } from '@element-plus/icons-vue'
+import { Calendar, Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from '@/utils/uiNotify'
 import { siteMatchesAnyTagKey, siteTagKey } from '@/utils/siteTag'
 
 /** 统计粒度：按日看几天，按月看几个自然月 */
 type ReportMode = 'day' | 'month'
-/** 按日粒度下的区间：当日 / 近 7 天 / 近 30 天 */
-type DayPreset = 'today' | '7' | '30'
-/** 按月粒度下的区间：本月 / 近 3 个月 / 今年 / 去年 */
-type MonthPreset = 'thisMonth' | '3m' | 'thisYear' | 'lastYear'
+/** 按日粒度下的区间：单日（游标所在那天） / 近 7 天 / 近 30 天 */
+type DayPreset = 'day' | '7' | '30'
+/** 按月粒度下的区间：单月（游标所在月） / 近 3 个月 / 今年 / 去年 */
+type MonthPreset = 'month' | '3m' | 'thisYear' | 'lastYear'
 type Preset = DayPreset | MonthPreset
 
 type PublishSiteStat = {
@@ -136,29 +169,37 @@ type PublishStatsData = {
 }
 
 const MODE_KEY = 'ptnexus.report.publish.mode'
-// key 带 v3：区间选项重做过（按日 / 按月两套），换 key 让存过旧值的用户也能落到新默认值。
-const PRESET_KEY = 'ptnexus.report.publish.preset.v3'
+// key 带 v4：按日区间改成「游标 + 单日/7天/30天」，旧的 today/yesterday 已无对应项。
+const PRESET_KEY = 'ptnexus.report.publish.preset.v4'
+const PRESET_KEY_LEGACY = 'ptnexus.report.publish.preset.v3'
 const SITE_KEY = 'ptnexus.report.publish.sites'
 const TAG_KEY = 'ptnexus.report.publish.tags'
 
-const DAY_PRESETS: DayPreset[] = ['today', '7', '30']
-const MONTH_PRESETS: MonthPreset[] = ['thisMonth', '3m', 'thisYear', 'lastYear']
+const DAY_PRESETS: DayPreset[] = ['day', '7', '30']
+const MONTH_PRESETS: MonthPreset[] = ['month', '3m', 'thisYear', 'lastYear']
 
 /** 成功 / 已存在 / 失败 三段的颜色，和发种日志页的状态色保持一致 */
 const COLOR_SUCCESS = '#67c23a'
 const COLOR_EXISTS = '#409eff'
 const COLOR_FAILED = '#f56c6c'
 
-/** 切换粒度时的默认区间：按日看近 7 天，按月看本月 */
-const defaultPreset = (value: ReportMode): Preset => (value === 'day' ? '7' : 'thisMonth')
+/** 切换粒度时的默认区间：按日看近 7 天，按月看当月 */
+const defaultPreset = (value: ReportMode): Preset => (value === 'day' ? '7' : 'month')
 
 const readMode = (): ReportMode => (localStorage.getItem(MODE_KEY) === 'day' ? 'day' : 'month')
 
 /** 存的区间必须属于当前粒度，否则（比如从「按月·今年」切到按日）回落到该粒度的默认值 */
 const readPreset = (value: ReportMode): Preset => {
-  const stored = localStorage.getItem(PRESET_KEY) || ''
-  if (value === 'day' && (DAY_PRESETS as string[]).includes(stored)) return stored as DayPreset
-  if (value === 'month' && (MONTH_PRESETS as string[]).includes(stored)) return stored as MonthPreset
+  const stored = localStorage.getItem(PRESET_KEY) || localStorage.getItem(PRESET_KEY_LEGACY) || ''
+  // 旧版 today / yesterday 归为「单日」；thisMonth / lastMonth 归为「单月」
+  const normalized =
+    stored === 'today' || stored === 'yesterday'
+      ? 'day'
+      : stored === 'thisMonth' || stored === 'lastMonth'
+        ? 'month'
+        : stored
+  if (value === 'day' && (DAY_PRESETS as string[]).includes(normalized)) return normalized as DayPreset
+  if (value === 'month' && (MONTH_PRESETS as string[]).includes(normalized)) return normalized as MonthPreset
   return defaultPreset(value)
 }
 
@@ -174,8 +215,52 @@ const readStoredList = (key: string): string[] => {
   }
 }
 
+const formatLocalDate = (date: Date) => {
+  const year = date.getFullYear()
+  const month = `${date.getMonth() + 1}`.padStart(2, '0')
+  const day = `${date.getDate()}`.padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+const todayStr = () => formatLocalDate(new Date())
+
+/** 在 YYYY-MM-DD 上加减天数（用本地时间，跨月跨年由 Date 处理） */
+const shiftLocalDate = (day: string, delta: number): string => {
+  const [year, month, date] = day.split('-').map(Number)
+  const shifted = new Date(year, (month || 1) - 1, date || 1)
+  shifted.setDate(shifted.getDate() + delta)
+  return formatLocalDate(shifted)
+}
+
+const currentMonthStr = () => todayStr().slice(0, 7)
+
+/** 在 YYYY-MM 上加减月份 */
+const shiftLocalMonth = (month: string, delta: number): string => {
+  const [year, mon] = month.split('-').map(Number)
+  const shifted = new Date(year, (mon || 1) - 1 + delta, 1)
+  return `${shifted.getFullYear()}-${`${shifted.getMonth() + 1}`.padStart(2, '0')}`
+}
+
+/** 某个月的最后一刻（YYYY-MM-DD，月末） */
+const monthEndStr = (month: string): string => {
+  const [year, mon] = month.split('-').map(Number)
+  return formatLocalDate(new Date(year, mon || 1, 0))
+}
+
+/** 旧版存过「上一月」的用户，游标直接落在上个月（其余情况都从当月开始） */
+const initialAnchorMonth = (): string => {
+  const stored = localStorage.getItem(PRESET_KEY) || localStorage.getItem(PRESET_KEY_LEGACY) || ''
+  return stored === 'lastMonth' ? shiftLocalMonth(currentMonthStr(), -1) : currentMonthStr()
+}
+
 const mode = ref<ReportMode>(readMode())
 const preset = ref<Preset>(readPreset(mode.value))
+/** 「按日」的游标：当前选定的那一天；单日视图取它本身，近 7/30 天以它为区间终点 */
+const anchorDate = ref<string>(todayStr())
+const canGoNextDay = computed(() => anchorDate.value < todayStr())
+/** 「按月」的游标：当前选定的那个月（YYYY-MM）；单月取它本身，近 3 个月以它为区间终点 */
+const anchorMonth = ref<string>(initialAnchorMonth())
+const canGoNextMonth = computed(() => anchorMonth.value < currentMonthStr())
 const selectedSites = ref<string[]>(readStoredList(SITE_KEY))
 const selectedTags = ref<string[]>(readStoredList(TAG_KEY))
 
@@ -226,13 +311,6 @@ const summary = computed(() => {
   return result
 })
 
-const formatLocalDate = (date: Date) => {
-  const year = date.getFullYear()
-  const month = `${date.getMonth() + 1}`.padStart(2, '0')
-  const day = `${date.getDate()}`.padStart(2, '0')
-  return `${year}-${month}-${day}`
-}
-
 /** 图表说明跟着视图走：按月是逐月成功数 + 汇总柱，按日是按站点堆叠柱 */
 const chartHint = computed(() => {
   if (mode.value === 'month') {
@@ -245,34 +323,113 @@ const chartHint = computed(() => {
 
 /**
  * 把粒度 + 区间换算成接口参数。
- * 所有「当月 / 今年」类区间都以今天为终点，不查未来日期，否则结算会写入一堆空行。
+ * 按日以 anchorDate（游标）为基准：单日就取那一天，近 7/30 天以它为区间终点，
+ * 所以「前一天 / 后一天」既能翻单日，也能把整个窗口往前/往后挪。
+ * 按月同理以 anchorMonth 为基准：单月取整月、近 3 个月以它为终点；
+ * 游标落在当前月/今天时终点一律收到今天，不查未来日期（否则结算会写入一堆空行）。
+ * 「今年 / 去年」是固定的自然年，与游标无关。
  */
 const resolveQuery = (): { from: string; to: string } => {
   const today = new Date()
   const to = formatLocalDate(today)
 
   if (mode.value === 'day') {
-    // 当日算 1 天；近 7 天 = 含今天在内共 7 天，近 30 天同理
-    const days = preset.value === '30' ? 30 : preset.value === '7' ? 7 : 1
-    const start = new Date(today)
-    start.setDate(today.getDate() - (days - 1))
-    return { from: formatLocalDate(start), to }
+    // 单日：就看游标那一天（含当天，游标默认是今天）
+    if (preset.value === 'day') {
+      return { from: anchorDate.value, to: anchorDate.value }
+    }
+    // 近 7 天 / 近 30 天：含游标当天在内共 7 / 30 天
+    const days = preset.value === '30' ? 30 : 7
+    return { from: shiftLocalDate(anchorDate.value, -(days - 1)), to: anchorDate.value }
   }
 
   const year = today.getFullYear()
-  const month = today.getMonth()
+
+  // 单月：游标那一整月；若游标就是本月，终点收到今天（不查未来日期）
+  if (preset.value === 'month') {
+    const end = monthEndStr(anchorMonth.value)
+    return { from: `${anchorMonth.value}-01`, to: end > to ? to : end }
+  }
+  // 近 3 个月：含游标所在月在内共 3 个自然月，同样不越过今天
+  if (preset.value === '3m') {
+    const end = monthEndStr(anchorMonth.value)
+    return { from: `${shiftLocalMonth(anchorMonth.value, -2)}-01`, to: end > to ? to : end }
+  }
+
   switch (preset.value) {
-    case '3m':
-      // 含当月在内的近 3 个自然月
-      return { from: formatLocalDate(new Date(year, month - 2, 1)), to }
     case 'thisYear':
       return { from: `${year}-01-01`, to }
     case 'lastYear':
       return { from: `${year - 1}-01-01`, to: `${year - 1}-12-31` }
     default:
-      // 本月：1 号到今天
-      return { from: formatLocalDate(new Date(year, month, 1)), to }
+      // 兜底等同单月
+      return { from: `${anchorMonth.value}-01`, to }
   }
+}
+
+/**
+ * 区间文案：范围只有一天/一个月时只显示一个值（2026-12-11 / 2026-12），
+ * 跨天/跨月才用 `~` 连起来。按月统一收敛到「年-月」，不显示日。
+ */
+const formatRange = (from: string, to: string, granularity: ReportMode): string => {
+  if (!from) return ''
+  const end = to || from
+  if (granularity === 'month') {
+    const fromMonth = from.slice(0, 7)
+    const toMonth = end.slice(0, 7)
+    return fromMonth === toMonth ? fromMonth : `${fromMonth} ~ ${toMonth}`
+  }
+  return from === end ? from : `${from} ~ ${end}`
+}
+
+/** 工具栏最左侧显示的「当前统计时间」，跟实际查询用的是同一套换算 */
+const timeLabel = computed(() => {
+  const query = resolveQuery()
+  return formatRange(query.from, query.to, mode.value)
+})
+
+/** 前后翻一天：游标移动到目标日并重新查询；不允许翻到未来 */
+const shiftAnchor = (delta: number) => {
+  const next = shiftLocalDate(anchorDate.value, delta)
+  if (next > todayStr()) return
+  anchorDate.value = next
+  void load()
+}
+
+/** 「当日」= 游标回到今天，并且切回单日视图 */
+const backToToday = () => {
+  anchorDate.value = todayStr()
+  if (preset.value !== 'day') {
+    preset.value = 'day'
+    localStorage.setItem(PRESET_KEY, preset.value)
+  }
+  void load()
+}
+
+/**
+ * 前后翻一个月：游标移动后重新查询。
+ * 「近 3 个月」跟着游标整体平移；「今年 / 去年」是固定的自然年、跟游标无关，
+ * 这时按游标落到对应月份的单月视图，避免出现「点了没反应」。
+ */
+const shiftMonthAnchor = (delta: number) => {
+  const next = shiftLocalMonth(anchorMonth.value, delta)
+  if (next > currentMonthStr()) return
+  anchorMonth.value = next
+  if (preset.value === 'thisYear' || preset.value === 'lastYear') {
+    preset.value = 'month'
+    localStorage.setItem(PRESET_KEY, preset.value)
+  }
+  void load()
+}
+
+/** 「本月」= 游标回到当月，并且切回单月视图 */
+const backToThisMonth = () => {
+  anchorMonth.value = currentMonthStr()
+  if (preset.value !== 'month') {
+    preset.value = 'month'
+    localStorage.setItem(PRESET_KEY, preset.value)
+  }
+  void load()
 }
 
 /** 各月柱子的配色：12 个月互不相同的定性色板（避开橙黄，把橙色留给「汇总」） */
@@ -519,11 +676,16 @@ const load = async () => {
   }
 }
 
-/** 换粒度：区间落到该粒度的默认值（按日→近 7 天，按月→本月），避免「按日 + 今年」这种不搭的组合 */
+/** 换粒度：区间落到该粒度的默认值（按日→近 7 天，按月→当月），游标一并回到今天/当月 */
 const onModeChange = () => {
   localStorage.setItem(MODE_KEY, mode.value)
   preset.value = defaultPreset(mode.value)
   localStorage.setItem(PRESET_KEY, preset.value)
+  if (mode.value === 'day') {
+    anchorDate.value = todayStr()
+  } else {
+    anchorMonth.value = currentMonthStr()
+  }
   void load()
 }
 
@@ -584,6 +746,31 @@ onUnmounted(() => {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+/* 当前统计时间：放在粒度/区间之前，一眼看到现在看的是哪一天/哪个月 */
+.selected-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--el-fill-color-light);
+  color: var(--el-text-color-primary);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.selected-time-icon {
+  font-size: 13px;
+  color: var(--el-color-primary);
+}
+
+/* 前后翻一组（前一天/当日/后一天、前一月/本月/后一月）当成一个整体 */
+.period-cursor {
+  display: inline-flex;
+  align-items: center;
 }
 
 /* 粒度与区间是两组按钮，加一道细线避免看成一整排 */
@@ -694,9 +881,50 @@ onUnmounted(() => {
     gap: 10px;
   }
 
+  .publish-toolbar {
+    padding: 8px 10px;
+  }
+
+  /* 区间按钮最多 5 个（本月/上一月/近3个月/今年/去年），
+     el-radio-group 默认不换行，窄屏会横向溢出，这里放开换行 */
+  .toolbar-row {
+    gap: 8px;
+  }
+
+  .toolbar-row :deep(.el-radio-group) {
+    display: flex;
+    flex-wrap: wrap;
+    row-gap: 6px;
+  }
+
+  .toolbar-row :deep(.el-radio-button__inner) {
+    padding: 5px 9px;
+  }
+
+  /* 刷新按钮跟筛选器一样铺满一行，避免和下拉挤在半行 */
+  .toolbar-row > .el-button {
+    width: 100%;
+    margin-left: 0;
+  }
+
+  .publish-summary {
+    gap: 6px 14px;
+    line-height: 1.5;
+  }
+
   .publish-chart-card {
     flex: none;
     padding: 10px 8px;
+  }
+
+  .chart-head {
+    gap: 4px;
+  }
+
+  /* 口径说明在手机上占三行，字号收紧一档，不整段隐藏（口径不能丢） */
+  .chart-hint {
+    font-size: 11px;
+    line-height: 1.35;
   }
 
   .publish-chart {

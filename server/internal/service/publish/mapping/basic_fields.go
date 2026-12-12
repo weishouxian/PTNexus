@@ -179,6 +179,35 @@ func tagKeyCandidates(tag string) []string {
 	return []string{trimmed, "tag." + trimmed}
 }
 
+// tagEquivalentTags 定义"站点没有该标签时按语义等价替代"的标签关系。
+// 说明：一部分站点（0ff.cc 自由农场、铂金家 hddolby、家园 hdhome、好多视界 hdvideo、
+// 幸运 luckpt、UBits）的上传表单没有「分集」标签，只用「连载」表达连载中的剧集。
+// 这类站点在 mappings.tag 里只配了 tag.连载，分集资源就会一个标签都落不上，
+// 因此在映射层做等价兜底（站点同时配了 tag.分集 时仍优先用分集，不会重复打标签）。
+var tagEquivalentTags = map[string][]string{
+	"tag.分集": {"tag.连载"},
+}
+
+// tagLookupCandidates 返回标签在映射表中的全部候选键：先自身，再语义等价标签。
+// 参数/返回：tag 为标签文本；返回候选键列表（含/不含 tag. 前缀两种写法），空标签返回 nil。
+// 失败场景：无。
+// 副作用：无。
+func tagLookupCandidates(tag string) []string {
+	candidates := tagKeyCandidates(tag)
+	if len(candidates) == 0 {
+		return nil
+	}
+	key := strings.ToLower(strings.TrimSpace(tag))
+	if !strings.HasPrefix(key, "tag.") {
+		key = "tag." + key
+	}
+	for _, equivalent := range tagEquivalentTags[key] {
+		candidates = append(candidates, tagKeyCandidates(equivalent)...)
+	}
+	return candidates
+}
+
+// applySourceOrProcessing 处理产地字段：优先按 source 映射，未配置 source 字段时按内容分级映射。
 func applySourceOrProcessing(siteCfg *SitePublishConfig, mapped map[string]string, sourceValue string) {
 	trimmed := strings.TrimSpace(sourceValue)
 	if trimmed == "" || mapped == nil {
@@ -243,7 +272,7 @@ func applyTags(mappingKey string, siteCfg *SitePublishConfig, mapped map[string]
 	tagIDs := make([]string, 0, len(allTags))
 	seen := map[string]struct{}{}
 	for _, tag := range allTags {
-		candidates := tagKeyCandidates(tag)
+		candidates := tagLookupCandidates(tag)
 		mappedID := ""
 		for _, candidate := range candidates {
 			if mappedValue := pickMappedValueWithFallback(mappingKey, tagMapping, candidate, false, false); strings.TrimSpace(mappedValue) != "" {
@@ -298,7 +327,7 @@ func applyCheckboxTags(siteCfg *SitePublishConfig, mapped map[string]string, upl
 
 	value := resolveCheckboxTagValue(siteCfg)
 	for _, tag := range allTags {
-		for _, candidate := range tagKeyCandidates(tag) {
+		for _, candidate := range tagLookupCandidates(tag) {
 			field, ok := pickMappingValueIgnoreCase(siteCfg.CheckboxTags, candidate)
 			if !ok {
 				continue

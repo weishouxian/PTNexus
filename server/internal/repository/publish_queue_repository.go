@@ -291,8 +291,36 @@ func (r *PublishQueueRepository) LatestQueuedScheduledAt(downloaderID string) (*
 	return &parsed, nil
 }
 
-// parsePublishQueueTime 解析队列时间列的文本值，兼容各驱动/各写入路径产生的形态。
-// 参数/返回：raw 为数据库读到的原始文本；返回解析结果与是否成功。
+// LatestQueuedWave 返回指定下载器队列「队尾计划时间」以及该时间点上仍未结束的任务数。
+// 参数/返回：latest 为空表示队列没有带计划时间的待执行任务；count 为该波已占用名额。
+// 失败场景：查询失败返回 error。
+// 副作用：只读。
+// 用途：自动发种逐条入队时判断队尾那一波是否还有空位——未排满就复用同一计划时间，
+// 让「每波 N 个」真正凑成一批；否则每条都往后推一个间隔，并发名额永远不会被填满。
+func (r *PublishQueueRepository) LatestQueuedWave(downloaderID string) (*time.Time, int, error) {
+	latest, err := r.LatestQueuedScheduledAt(downloaderID)
+	if err != nil || latest == nil {
+		return latest, 0, err
+	}
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return latest, 0, nil
+	}
+	row := struct {
+		Total int64 `gorm:"column:total"`
+	}{}
+	err = r.store.DB.Table("publish_queue_tasks").
+		Select("COUNT(*) AS total").
+		Where("status IN ?", []string{PublishQueueStatusQueued, PublishQueueStatusRunning, PublishQueueStatusDispatched}).
+		Where("COALESCE(downloader_id, '') = ?", strings.TrimSpace(downloaderID)).
+		Where("scheduled_at = ?", latest.Format(PublishQueueTimeLayout)).
+		Scan(&row).Error
+	if err != nil {
+		return latest, 0, err
+	}
+	return latest, int(row.Total), nil
+}
+
+// parsePublishQueueTime 解析队列时间列的文本值，兼容各驱动/各写入路径产生的形态。// 参数/返回：raw 为数据库读到的原始文本；返回解析结果与是否成功。
 // 兼容形态：
 //   - Go 写入路径的 "2006-01-02 15:04:05"（含毫秒变体）；
 //   - MySQL 在 parseTime=True 时读出的 RFC3339 "2006-01-02T15:04:05+08:00"；
@@ -692,6 +720,48 @@ func (r *PublishQueueRepository) CancelQueuedTasksByTorrentIDs(torrentIDs []stri
 		return 0, result.Error
 	}
 	return result.RowsAffected, nil
+}
+
+// CancelAllQueuedTasks 批量取消待发布任务（仅 queued 状态），供进度页「取消所有待发布」使用。
+// 参数/返回：downloaderIDs 为空表示不限下载器；reason 为取消原因；返回被取消的任务 ID 列表。
+// 失败场景：仓储未初始化、ID 查询或批量更新失败时返回 error。
+// 副作用：把 queued 任务改为 cancelled，并清空 next_run_at/started_at、写入 finished_at 与 last_error。
+//
+// running/dispatched 表示已在执行或已派发给执行器，这里不中断，避免与发布线程状态竞争；
+// 单条 dispatched 的取消仍走 CancelDispatchedTask 的联动路径。
+func (r *PublishQueueRepository) CancelAllQueuedTasks(downloaderIDs []string, reason string) ([]int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil, errors.New("publish queue repo is nil")
+	}
+
+	ids := make([]int64, 0)
+	query := r.store.DB.Table("publish_queue_tasks").
+		Where("status = ?", PublishQueueStatusQueued)
+	if scoped := normalizeQueueQueryValues(downloaderIDs); len(scoped) > 0 {
+		query = query.Where("downloader_id IN ?", scoped)
+	}
+	if err := query.Order("id ASC").Pluck("id", &ids).Error; err != nil {
+		return nil, err
+	}
+	if len(ids) == 0 {
+		return ids, nil
+	}
+
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	result := r.store.DB.Table("publish_queue_tasks").
+		Where("id IN ? AND status = ?", ids, PublishQueueStatusQueued).
+		Updates(map[string]any{
+			"status":      PublishQueueStatusCancelled,
+			"next_run_at": nil,
+			"started_at":  nil,
+			"finished_at": nowText,
+			"last_error":  strings.TrimSpace(reason),
+			"updated_at":  nowText,
+		})
+	if result.Error != nil {
+		return nil, result.Error
+	}
+	return ids, nil
 }
 
 // PromoteQueuedTaskToNow 把 queued 任务的可执行时间提前到当前时刻，使队列下一轮扫描立即领取执行。

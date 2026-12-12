@@ -96,7 +96,7 @@ func (r *SiteRepository) ListSites(filterByTorrents string) ([]map[string]any, e
 	groupColumn := r.store.GroupColumn()
 	selectFields := fmt.Sprintf(`
 		s.id, s.nickname, s.site, s.base_url, s.special_tracker_domain, s.%s, s.speed_limit,
-		s.ratio_threshold, s.seed_speed_limit, s.can_publish, s.forbidden_transfer_sites,
+		s.ratio_threshold, s.seed_speed_limit, s.can_publish, s.allow_episode_publish, s.forbidden_transfer_sites,
 		s.dupe_check_enabled, s.dupe_size_tolerance_bytes, s.dupe_rules, s.audio_track_policy, s.tags, s.sort_order,
 		s.check_cookie_enabled, s.publish_mode,
 		CASE WHEN s.cookie IS NOT NULL AND s.cookie != '' THEN 1 ELSE 0 END as has_cookie,
@@ -153,6 +153,8 @@ func (r *SiteRepository) ListSites(filterByTorrents string) ([]map[string]any, e
 	}
 	for _, s := range sites {
 		s["can_publish"] = toIntWithDefault(s["can_publish"], 1) != 0
+		// 分集发布开关：默认关闭（未配置 / 老库缺列都按不允许处理）。
+		s["allow_episode_publish"] = toIntWithDefault(s["allow_episode_publish"], 0) != 0
 		s["check_cookie_enabled"] = toIntWithDefault(s["check_cookie_enabled"], 1) != 0
 		// 发种方式：0=正式发种 / 1=候选申请；非法值一律按正式发种处理。
 		s["publish_mode"] = normalizeSitePublishMode(s["publish_mode"])
@@ -182,6 +184,11 @@ func (r *SiteRepository) UpdateSiteDetails(data map[string]any) (bool, error) {
 	}
 	seedSpeedLimit := toIntWithDefault(data["seed_speed_limit"], 5)
 	canPublish := toIntWithDefault(data["can_publish"], 1)
+	// 分集发布开关默认不允许（0）：站点没传该字段时不得放行分集发布。
+	allowEpisodePublish := 0
+	if toIntWithDefault(data["allow_episode_publish"], 0) != 0 {
+		allowEpisodePublish = 1
+	}
 	forbiddenTransferSites := encodeSiteStringList(data["forbidden_transfer_sites"])
 	dupeCheckEnabled := 0
 	if toIntWithDefault(data["dupe_check_enabled"], 0) != 0 {
@@ -223,6 +230,7 @@ func (r *SiteRepository) UpdateSiteDetails(data map[string]any) (bool, error) {
 			ratio_threshold = ?,
 			seed_speed_limit = ?,
 			can_publish = ?,
+			allow_episode_publish = ?,
 			forbidden_transfer_sites = ?,
 			dupe_check_enabled = ?,
 			dupe_size_tolerance_bytes = ?,
@@ -248,6 +256,7 @@ func (r *SiteRepository) UpdateSiteDetails(data map[string]any) (bool, error) {
 		ratioThreshold,
 		seedSpeedLimit,
 		canPublish,
+		allowEpisodePublish,
 		forbiddenTransferSites,
 		dupeCheckEnabled,
 		dupeSizeTolerance,

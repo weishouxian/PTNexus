@@ -50,6 +50,16 @@ func (s *Service) ClearLogs() (int64, error) {
 //
 // 日志文案统一由调用方拼好（含资源名与站点名），这里只做裁剪与去重后的落库。
 func (s *Service) appendLog(item *repository.AutoSeedItem, stage, status, message string) {
+	s.appendRuleLog(nil, item, stage, status, message)
+}
+
+// appendRuleLog 写一条自动发种日志，并补齐「下载器 / 源站」归属。
+//
+// 参数/返回：rule 为规则（可为 nil，RSS 拉取等规则级事件使用）；item 为自动发种记录（可为 nil）；
+// stage/status/message 同 appendLog。
+// 失败场景：写库失败只记进程日志，不阻断主流程。
+// 副作用：向 auto_seed_logs 追加一行；前端按全局下载器筛选日志依赖这里填的 downloader_id。
+func (s *Service) appendRuleLog(rule *repository.AutoSeedRule, item *repository.AutoSeedItem, stage, status, message string) {
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return
@@ -63,11 +73,26 @@ func (s *Service) appendLog(item *repository.AutoSeedItem, stage, status, messag
 		Status:  status,
 		Message: message,
 	}
+	if rule != nil {
+		record.DownloaderID = strings.TrimSpace(rule.DownloaderID)
+		record.SourceSite = strings.TrimSpace(rule.SourceSite)
+		record.Name = strings.TrimSpace(rule.Name)
+	}
 	if item != nil {
 		record.ItemID = item.ID
-		record.TorrentID = strings.TrimSpace(item.TorrentID)
-		record.Name = strings.TrimSpace(item.Name)
-		record.SourceSite = strings.TrimSpace(item.SourceSite)
+		if torrentID := strings.TrimSpace(item.TorrentID); torrentID != "" {
+			record.TorrentID = torrentID
+		}
+		if name := strings.TrimSpace(item.Name); name != "" {
+			record.Name = name
+		}
+		if site := strings.TrimSpace(item.SourceSite); site != "" {
+			record.SourceSite = site
+		}
+		// 记录自身的下载器优先：规则改过下载器后，历史日志仍应跟着当时的记录走。
+		if downloaderID := strings.TrimSpace(item.DownloaderID); downloaderID != "" {
+			record.DownloaderID = downloaderID
+		}
 	}
 	if status == repository.AutoSeedLogStatusFailed {
 		logx.Warnf(moduleAutoSeedLog, "%s", message)

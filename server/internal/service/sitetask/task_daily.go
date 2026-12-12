@@ -85,6 +85,8 @@ func (s *Service) TaskSummary(day string) (TaskDaySummary, error) {
 	if err != nil {
 		return TaskDaySummary{}, err
 	}
+	// 签到计划已下线：历史行不进今日汇总（既不占「需执行」，也不占「下一任务」）。
+	configs = excludeSigninPlans(configs)
 	// 不按任务过滤：今日汇总要的是全部计划的当天记录，而 ListLogsBetween 不分页，
 	// 用 QueryLogs 会撞上 200 条上限（按小时跑的计划一天就能写满）。
 	logs, err := s.configRepo.ListLogsBetween("", date+" 00:00:00", date+" 23:59:59")

@@ -49,12 +49,19 @@
   /* 手机上任何弹窗打开时都把顶部导航条隐藏（visibility 保留占位，不引起跳动）。
      iOS Safari 会把带 backdrop-filter 的导航合成到独立图层，绘制在 fixed 遮罩之上：
      遮罩本身是全屏的，弹窗也从屏幕顶部开始，但导航条压在最上面把标题栏切掉了。
-     弹窗是模态的，此时导航也不该被点，直接让位最稳。 */
+     弹窗是模态的，此时导航也不该被点，直接让位最稳。
+
+     ⚠️ 只能匹配「可见」的弹窗。Element Plus 关闭 dialog 后 DOM 不销毁，
+        overlay 只是加了个内联 display:none；写成 body:has(.el-dialog) 会一直命中，
+        结果开过一次任意弹窗（编辑站点 / CookieCloud / 批量打标签）之后，
+        顶部导航永久 visibility:hidden —— 表现就是「头部整条空白、怎么滚都不回来，
+        刷新页面才恢复」。 */
   body:has(.filter-overlay) .app-nav-wrapper,
   body:has(.modal-overlay) .app-nav-wrapper,
   body:has(.auto-cross-seed-overlay) .app-nav-wrapper,
   body:has(.log-viewer__overlay) .app-nav-wrapper,
-  body:has(.el-dialog) .app-nav-wrapper {
+  body:has(.el-overlay:not([style*="display: none"]):not([style*="display:none"]) .el-dialog)
+    .app-nav-wrapper {
     visibility: hidden !important;
     backdrop-filter: none !important;
     -webkit-backdrop-filter: none !important;
@@ -74,7 +81,10 @@
     margin: 0 !important;
   }
 
-  body:has(.el-dialog.is-fullscreen) .el-overlay-dialog {
+  /* 同上：dialog 关闭后 DOM 还在，必须确认是「可见」的那一个，
+     否则点开过一次全屏弹窗（如导入站点的全屏对话框），之后所有弹窗的 padding 都被清零。 */
+  body:has(.el-overlay:not([style*="display: none"]):not([style*="display:none"]) .el-dialog.is-fullscreen)
+    .el-overlay-dialog {
     padding: 0 !important;
   }
 
@@ -84,6 +94,175 @@
 
   .el-drawer {
     max-width: 100vw;
+  }
+
+  /* 手机端主内容区必须能纵向滚动：
+     App.vue 里 .main-content{overflow:hidden} 写在 .mobile-nav-content{overflow:auto} 之后，
+     同特异性下 hidden 胜出 ⇒ 整页滚动被禁，依赖整页滚动的页面（如自动发种手机卡片）内容被裁掉。 */
+  .main-content,
+  .main-content.mobile-nav-content {
+    overflow-y: auto !important;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 手机端把玻璃拟态降级成实色：
+     多层 backdrop-filter 叠在长列表上会让 iOS / 低端 Android 滚动明显掉帧，
+     而且窄屏里透出来的底色也帮不上阅读。 */
+  .glass-card,
+  .glass-table,
+  .glass-pagination,
+  .glass-nav {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .glass-card {
+    background-color: rgba(255, 255, 255, 0.94) !important;
+  }
+
+  .glass-table {
+    background-color: rgba(255, 255, 255, 0.98) !important;
+  }
+
+  /* 移动端筛选折叠：组件 MobileFilterCollapse
+     桌面端根与 body 都是 display:contents（直接参与父 flex 布局，不产生额外盒子），
+     手机端由 is-mobile 切成块级，默认折叠，展开后控件纵向铺满。 */
+  /* 折叠壳要独占一行，所以承载它的工具栏容器必须允许换行 */
+  .toolbar,
+  .tab-toolbar,
+  .toolbar-left,
+  .toolbar-right,
+  .page-actions,
+  .name-header-container,
+  .record-filters,
+  .card-head-right {
+    flex-wrap: wrap;
+  }
+
+  .mobile-filter.is-mobile {
+    display: block;
+    width: 100%;
+    /* 放在 .toolbar / .toolbar-left / .card-head-right 这类 flex 容器里时独占一行 */
+    flex: 1 1 100%;
+  }
+
+  .mobile-filter__toggle {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
+    margin: 0 0 8px;
+    padding: 8px 12px;
+    border: 1px solid var(--el-border-color);
+    border-radius: 8px;
+    background: var(--el-fill-color-blank);
+    color: var(--el-text-color-regular);
+    font-size: 13px;
+    line-height: 1.4;
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .mobile-filter__toggle:active {
+    background: var(--el-fill-color-light);
+  }
+
+  .mobile-filter__arrow {
+    flex: none;
+    transition: transform 0.18s ease;
+    transform: rotate(-90deg);
+  }
+
+  .mobile-filter.is-open .mobile-filter__arrow {
+    transform: rotate(0deg);
+  }
+
+  .mobile-filter__label {
+    font-weight: 600;
+  }
+
+  .mobile-filter__hint {
+    margin-left: auto;
+    color: var(--el-text-color-secondary);
+    font-size: 12px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .mobile-filter.is-mobile .mobile-filter__body {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+    width: 100%;
+  }
+
+  /* 展开后的控件一律满宽，避免残留桌面端固定宽度在窄屏溢出 */
+  .mobile-filter.is-mobile .mobile-filter__body > * {
+    flex: 1 1 100%;
+    width: 100% !important;
+    margin-right: 0 !important;
+    margin-left: 0 !important;
+  }
+
+  /* 开关保持自身宽度，不要拉满整行 */
+  .mobile-filter.is-mobile .mobile-filter__body > .el-switch {
+    flex: none;
+    width: auto !important;
+  }
+
+  .mobile-filter.is-mobile .mobile-filter__body > .el-button-group {
+    display: flex;
+    flex-wrap: wrap;
+  }
+
+  /* 图标模式（iconOnly）：折叠头收成一个小图标，和卡片标题挤在同一行；
+     展开时整块撑满一行，图标贴右、筛选控件在下方。 */
+  .mobile-filter.is-mobile.is-icon {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    width: auto;
+    flex: 0 0 auto;
+  }
+
+  .mobile-filter.is-mobile.is-icon.is-open {
+    flex: 1 1 100%;
+    width: 100%;
+  }
+
+  .mobile-filter.is-mobile.is-icon .mobile-filter__toggle {
+    position: relative;
+    justify-content: center;
+    gap: 0;
+    width: 32px;
+    height: 32px;
+    margin: 0;
+    padding: 0;
+    border-radius: 8px;
+    font-size: 16px;
+  }
+
+  .mobile-filter.is-mobile.is-icon .mobile-filter__toggle.is-active,
+  .mobile-filter.is-mobile.is-icon.is-open .mobile-filter__toggle {
+    border-color: var(--el-color-primary);
+    color: var(--el-color-primary);
+    background: var(--el-color-primary-light-9);
+  }
+
+  /* 「有筛选生效」的红点：折叠状态下也能一眼看出列表被筛过了 */
+  .mobile-filter__dot {
+    position: absolute;
+    top: 4px;
+    right: 4px;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--el-color-danger);
+  }
+
+  .mobile-filter.is-mobile.is-icon .mobile-filter__body {
+    margin-top: 8px;
   }
 
   .search-and-controls {
@@ -152,6 +331,133 @@
     max-height: calc(100vh - 20px) !important;
     height: calc(100dvh - 24px) !important;
     max-height: calc(100dvh - 24px) !important;
+  }
+}
+
+/* ===== 小屏卡片列表（表格 → 卡片）=====
+   桌面端照旧用 el-table，手机端把同一份数据渲染成卡片：
+   页面里写 <el-table v-if="!isMobile"> 与 <div v-else class="pt-mobile-cards">，
+   由 isMobile（utils/useIsMobile.ts）决定渲染哪一份，这里只管卡片的视觉。 */
+.pt-mobile-cards {
+  display: none;
+}
+
+@media (max-width: 768px) {
+  .pt-mobile-cards {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 10px;
+    overflow: visible;
+  }
+
+  .pt-m-card {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 10px 12px;
+    background: var(--el-bg-color, #fff);
+    border: 1px solid var(--el-border-color-lighter, #ebeef5);
+    border-radius: 10px;
+    /* 卡片在手机上数量多，阴影只留极轻的一层，避免整页发灰 */
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+    min-width: 0;
+  }
+
+  .pt-m-card__head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 8px;
+  }
+
+  .pt-m-card__head-main {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 auto;
+  }
+
+  .pt-m-card__title {
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--el-text-color-primary);
+    word-break: break-word;
+  }
+
+  .pt-m-card__sub {
+    font-size: 12px;
+    line-height: 1.3;
+    color: var(--el-text-color-secondary);
+    word-break: break-word;
+  }
+
+  .pt-m-card__tags {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .pt-m-card__rows {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+
+  .pt-m-card__row {
+    display: flex;
+    gap: 8px;
+    font-size: 12px;
+    line-height: 1.4;
+  }
+
+  .pt-m-card__label {
+    flex: 0 0 60px;
+    color: var(--el-text-color-secondary);
+  }
+
+  .pt-m-card__value {
+    flex: 1 1 auto;
+    min-width: 0;
+    color: var(--el-text-color-primary);
+    word-break: break-word;
+  }
+
+  /* 卡片底部操作：均分一行，点按区域够大 */
+  .pt-m-card__actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding-top: 2px;
+  }
+
+  .pt-m-card__actions .el-button {
+    flex: 1 1 0;
+    margin-left: 0 !important;
+    min-width: 0;
+  }
+
+  .pt-m-card__checkbox {
+    margin-top: 1px;
+    flex: 0 0 auto;
+  }
+
+  .pt-m-card__empty {
+    padding: 32px 12px;
+    text-align: center;
+    font-size: 13px;
+    color: var(--el-text-color-secondary);
+  }
+
+  /* 卡片内的长文本（失败原因等）默认折两行，避免一条记录占满一屏 */
+  .pt-m-card__clamp {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
   }
 }
 

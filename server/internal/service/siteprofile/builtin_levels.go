@@ -9,6 +9,8 @@ type builtinLevelSpec struct {
 	Privileges   string
 	// KeepAlive 标记该级是否为保号线（站点没有「永远保留账号」表述时保持 false）。
 	KeepAlive bool
+	// Special 标记隐藏等级（VIP / 工作组 / 管理组）：前端只在「当前角色正好是这一级」时显示。
+	Special bool
 }
 
 // qingwapLevelSpecs 是 青蛙（qingwapt / www.qingwapt.com）的等级体系。
@@ -578,6 +580,84 @@ func applyBuiltinRequirementOverrides(siteCode string, levels []UserLevel) {
 	}
 }
 
+// piggoLevelSpecs 是 猪猪（piggo / piggo.me）的等级体系。
+//
+// 为什么要内置：站点改版成 Vue SPA 后没有 faq.php / rules.php 可抓，实验室接口只回当前等级名
+// （data.user.class.name），没有等级列表端点（/classes、/levels 等实测全 404）。
+// 数值由用户 2026-12-09 提供（站点等级页原文），口径要点：
+//   - 阶梯最下面是「烤乳猪」（无额外门槛），「乳猪」才要求分享率 ≥ 0.400 ——
+//     与 PT-depiler 内置表（乳猪在前、烤乳猪是降级档）顺序相反，以站点为准；
+//   - 下载量单位是 GiB，二师兄的门槛站点写的是 3074 GiB（不是 3072），照抄；
+//   - 每级还有一条降级线（分享率掉到 X 以下自动降级），写在 Requirements 末尾；
+//   - 邀请奖励只写在「第一次升上来」的那几级。
+//
+// 隐藏等级（VIP / 工作组 / 管理组）不能靠做种量升上去，全部标 Special：
+// 前端默认不展示，只有当前角色正好是这一级时才显示（例如当前是「保种员」就只多出这一行）。
+//
+// 保号：站点写明「天蓬元帅及以上账号永久保留」，因此保号线落在天蓬元帅。
+// 「香猪及以上封存账号后不会被删除」是封存豁免，不算保号（与 NexusPHP 同口径）。
+var piggoLevelSpecs = []builtinLevelSpec{
+	{
+		Name:         "烤乳猪",
+		Requirements: "阶梯最低一级，没有额外门槛。",
+	},
+	{
+		Name:         "乳猪",
+		Requirements: "分享率 ≥ 0.400。",
+	},
+	{
+		Name:         "猪仔",
+		Requirements: "注册满 4 周，做种积分 ≥ 40000，下载量 ≥ 100 GiB，分享率 ≥ 2.000；分享率掉到 1.950 以下会降级。",
+	},
+	{
+		Name:         "香猪",
+		Requirements: "注册满 8 周，做种积分 ≥ 80000，下载量 ≥ 300 GiB，分享率 ≥ 2.500；分享率掉到 2.450 以下会降级。",
+	},
+	{
+		Name:         "野猪",
+		Requirements: "注册满 15 周，做种积分 ≥ 150000，下载量 ≥ 500 GiB，分享率 ≥ 3.000；分享率掉到 2.950 以下会降级。",
+		Privileges:   "第一次升上来送 1 个邀请。",
+	},
+	{
+		Name:         "猪王",
+		Requirements: "注册满 25 周，做种积分 ≥ 250000，下载量 ≥ 1024 GiB，分享率 ≥ 3.500；分享率掉到 3.450 以下会降级。",
+	},
+	{
+		Name:         "猪妖",
+		Requirements: "注册满 40 周，做种积分 ≥ 400000，下载量 ≥ 2048 GiB，分享率 ≥ 4.000；分享率掉到 3.950 以下会降级。",
+		Privileges:   "第一次升上来送 2 个邀请。",
+	},
+	{
+		Name:         "二师兄",
+		Requirements: "注册满 60 周，做种积分 ≥ 600000，下载量 ≥ 3074 GiB，分享率 ≥ 4.500；分享率掉到 4.450 以下会降级。",
+	},
+	{
+		Name:         "净坛使者",
+		Requirements: "注册满 80 周，做种积分 ≥ 800000，下载量 ≥ 4096 GiB，分享率 ≥ 5.000；分享率掉到 4.950 以下会降级。",
+		Privileges:   "第一次升上来送 3 个邀请。",
+	},
+	{
+		Name:         "天蓬元帅",
+		Requirements: "注册满 100 周，做种积分 ≥ 1000000，下载量 ≥ 6144 GiB，分享率 ≥ 6.000；分享率掉到 5.950 以下会降级。",
+		Privileges:   "第一次升上来送 5 个邀请；天蓬元帅及以上账号永久保留。",
+		KeepAlive:    true,
+	},
+	// 以下为隐藏等级：只在当前角色正好是这一级时显示。
+	{Name: "VIP", Special: true},
+	{Name: "官窑大使", Special: true},
+	{Name: "荣誉会员", Special: true},
+	{Name: "养老族", Special: true},
+	{Name: "卓越养老族", Special: true},
+	{Name: "客服", Special: true},
+	{Name: "保种员", Special: true},
+	{Name: "发布员", Special: true},
+	{Name: "审核员", Special: true},
+	{Name: "Moderator", Special: true},
+	{Name: "Administrator", Special: true},
+	{Name: "SysOp", Special: true},
+	{Name: "主管", Special: true},
+}
+
 // builtinSiteLevels 返回站点内置的等级体系（青蛙、朱雀、YemaPT 这类「站点自己抓不到等级表」的站）。
 // 参数/返回：siteCode 为站点代码或昵称；返回等级列表与是否存在内置表。
 // 失败场景：无。
@@ -598,6 +678,8 @@ func builtinSiteLevels(siteCode string) ([]UserLevel, bool) {
 		specs = myptLevelSpecs
 	case code == "colapt" || strings.Contains(code, "可乐"):
 		specs = colaptLevelSpecs
+	case code == "piggo" || strings.Contains(code, "猪猪"):
+		specs = piggoLevelSpecs
 	default:
 		return nil, false
 	}
@@ -610,6 +692,7 @@ func builtinSiteLevels(siteCode string) ([]UserLevel, bool) {
 			Privileges:   spec.Privileges,
 			// 只有站点明确写了「永久保留账号」的那一级才标保号，其余交给用户手动指定。
 			KeepAlive: spec.KeepAlive,
+			Special:   spec.Special,
 		})
 	}
 	return levels, true

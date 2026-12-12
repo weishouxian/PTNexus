@@ -102,6 +102,10 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 				Seeders:       row.Seeders,
 				DownloaderIDs: []string{},
 				OfficialSite:  strings.TrimSpace(row.OfficialSite),
+				SeriesKey:     row.SeriesKey,
+				SeriesSeason:  row.SeriesSeason,
+				SeriesEpisodes: row.SeriesEpisodes,
+				SeriesPack:    row.SeriesPack,
 			}
 			aggregated[key] = item
 		}
@@ -235,6 +239,10 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 			"medium":                   basics.Medium,
 			"source":                   basics.Source,
 			"tags":                     append([]string{}, basics.Tags...),
+			"series_key":               value.SeriesKey,
+			"series_season":            value.SeriesSeason,
+			"series_episodes":          value.SeriesEpisodes,
+			"series_pack":              value.SeriesPack == 1,
 		}
 		allItems = append(allItems, item)
 	}

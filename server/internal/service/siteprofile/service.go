@@ -19,7 +19,7 @@ const (
 	logModule        = "站点数据"
 	defaultUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0"
 	maxResponseBytes = 4 << 20
-	// 单站抓取超时：首页 + 资料页 + 做种列表兜底最多 4 次请求。
+	// 单站抓取超时：首页 + 资料页 + 做种/下载中/发种数列表兜底最多 6 次请求。
 	fetchTimeoutEach = 45 * time.Second
 	// 并发抓取数：站点普遍 30~90 个，取 6 既能压住总耗时，也不至于被站点限频。
 	refreshConcurrency = 6
@@ -37,20 +37,32 @@ type SiteTarget struct {
 
 // Profile 是抓取结果（未落库的中间结构）。
 type Profile struct {
-	UserID     string
-	Username   string
-	UserClass  string
-	Uploaded   int64
-	Downloaded int64
-	Ratio      float64
-	Bonus      float64
+	UserID    string
+	Username  string
+	UserClass string
+	Uploaded  int64
+	// TrueUploaded / TrueDownloaded 是「实际」流量：部分站把促销（免费/2x）产生的流量
+	// 从统计里剔除，另存一份真实值（NexusPHP 资料页的「实际上传量」、猪猪的 true_uploaded）。
+	TrueUploaded   int64
+	Downloaded     int64
+	TrueDownloaded int64
+	Ratio          float64
+	// TrueRatio 是「实际分享率」，站点没给该字段时保持 0。
+	TrueRatio float64
+	Bonus     float64
 	// SeedBonus 为「做种积分」（做种时长/体积累积的积分，部分站叫「做种得分」），与魔力值是两套体系。
 	SeedBonus float64
-	Seeding   int64
-	Leeching  int64
-	Invites   int64
-	JoinDate  string
-	Source    string
+	// BonusPerHour 是「时魔」（每小时魔力），只有接口直接给该值的站点才有（如猪猪）。
+	BonusPerHour float64
+	Seeding      int64
+	// SeedingSize 是做种体积（字节）：资料页「做种体积」/ 接口的 seeding_size。
+	SeedingSize int64
+	Leeching    int64
+	// Uploads 是发种数（已发布种子数量）：资料页「发种数」/ 接口的 uploads。
+	Uploads  int64
+	Invites  int64
+	JoinDate string
+	Source   string
 	// Notice 是抓取成功但数据不完整时的说明（如站点未开放统计接口），落库后作为 Message 展示。
 	Notice string
 	// Levels 为该站完整等级体系（含权限、升级条件与保号等级标记）。
@@ -410,6 +422,11 @@ func (s *Service) Refresh(ctx context.Context, siteCodes []string) ([]SiteData, 
 // fetchProfile 按站点类型选择抓取通道。
 func fetchProfile(ctx context.Context, target SiteTarget, cachedLevels []UserLevel) (Profile, error) {
 	if endpoint, ok := detectJSONChannel(target.SiteCode, target.BaseURL); ok {
+		// 猪猪的接口信封带业务码、403 还可能是「必读公告未读」，错误口径与通用通道不同，
+		// 单独走 piggo.go，避免把公告拦截报成令牌失效。
+		if endpoint.Channel == jsonChannelPiggo {
+			return fetchPiggoProfile(ctx, target, cachedLevels)
+		}
 		return fetchJSONProfile(ctx, target, endpoint)
 	}
 	return fetchNexusPHPProfile(ctx, target, cachedLevels)
@@ -473,6 +490,17 @@ func fetchNexusPHPProfile(ctx context.Context, target SiteTarget, cachedLevels [
 		logx.Warnf(logModule, "资料页未解析出流量 site=%s cells=%d labels=%s", target.Nickname, cells.size(), cellLabels(cells))
 	}
 
+	// 时魔：资料页一般不写，只在「魔力值/积分」页（mybonus.php）里。
+	// 这一步是 PTD 的第 3 个请求；失败不阻断（该页多数站要求登录态，个别站还会限频），
+	// 取不到就保持 0，前端按「站点未提供」处理。
+	if profile.BonusPerHour == 0 {
+		if bonusHTML := fetchPageHTML(ctx, base+"/mybonus.php", headers); bonusHTML != "" {
+			if perHour, ok := parseBonusPerHour(bonusHTML); ok {
+				profile.BonusPerHour = perHour
+			}
+		}
+	}
+
 	// 资料页没给做种/下载中数量时，用站点内置的种子列表接口计数。
 	// 接口必须带 userid，取不到自己 uid 的站点（如城市）会跳过，避免传空 id 拉到别人的列表。
 	if userID != "" {
@@ -481,6 +509,11 @@ func fetchNexusPHPProfile(ctx context.Context, target SiteTarget, cachedLevels [
 		}
 		if !detail.LeechingParsed {
 			profile.Leeching = countUserTorrents(ctx, base, headers, userID, "leeching")
+		}
+		// 发种数：绝大多数 NexusPHP 皮肤的资料页没有这一行，用同一条 ajax 接口的
+		// uploaded 类型计数（PT-depiler 的 NexusPHP 定义也是这么兜的）。
+		if !detail.UploadsParsed {
+			profile.Uploads = countUserTorrents(ctx, base, headers, userID, "uploaded")
 		}
 	}
 	// 等级体系：FAQ 给权限、rules 给门槛，7 天内抓过的直接复用缓存。
@@ -686,27 +719,42 @@ func parseLevelsJSON(raw string) []UserLevel {
 	return levels
 }
 
-// countUserTorrents 统计当前账号「做种中 / 下载中」的种子数。
+// countUserTorrents 统计当前账号「做种中 / 下载中 / 已发布」的种子数。
 //
-// 两个接口名都要试：标准 NexusPHP 是 `getusertorrentlistajax.php`（无下划线），
-// 梓喵（azusa）这类改过皮肤的站用 `getusertorrentlist_ajax.php`，前者直接 404。
-// 后者返回的是摘要（`<b>100</b> 条记录 | 总大小：300.19 GB`）而不是种子行，
-// 所以两种格式都解析；「没有记录」视为明确的 0 并结束探测。
+// 三个接口名都要试：标准 NexusPHP 是 `getusertorrentlistajax.php`（无下划线），
+// 梓喵（azusa）这类改过皮肤的站用 `getusertorrentlist_ajax.php`，两者都 404 的站
+// （如猫站）还有整页版的 `getusertorrentlist.php`。
+//
+// 摘要优先于数行：列表接口一页最多 100 行，先数行会把 1ptba 的「901 条记录」读成 100；
+// 摘要文本有两种写法（`<b>100</b> 条记录` / `1217 条记录 Total: ...`），都能解析。
+// 「没有记录」视为明确的 0 并结束探测。
+//
+// 列表接口普遍带防盗链，人人（audiences）不带 Referer 会返回 200 空响应。
 //
 // 失败时返回 0（不阻断整体结果）。
 func countUserTorrents(ctx context.Context, base string, headers map[string]string, userID, kind string) int64 {
-	paths := []string{"/getusertorrentlistajax.php", "/getusertorrentlist_ajax.php"}
+	listHeaders := headers
+	if headers != nil {
+		listHeaders = make(map[string]string, len(headers)+1)
+		for key, value := range headers {
+			listHeaders[key] = value
+		}
+		if _, ok := listHeaders["Referer"]; !ok {
+			listHeaders["Referer"] = base + "/userdetails.php?id=" + url.QueryEscape(userID)
+		}
+	}
+	paths := []string{"/getusertorrentlistajax.php", "/getusertorrentlist_ajax.php", "/getusertorrentlist.php"}
 	for _, path := range paths {
 		listURL := base + path + "?userid=" + url.QueryEscape(userID) + "&type=" + url.QueryEscape(kind)
-		body, status, err := doRequest(ctx, http.MethodGet, listURL, headers, nil)
+		body, status, err := doRequest(ctx, http.MethodGet, listURL, listHeaders, nil)
 		if err != nil || status < 200 || status >= 300 {
 			continue
 		}
 		text := string(body)
-		if count := countTorrentRows(text); count > 0 {
+		if count, ok := parseTorrentListSummary(text); ok {
 			return count
 		}
-		if count, ok := parseTorrentListSummary(text); ok {
+		if count := countTorrentRows(text); count > 0 {
 			return count
 		}
 		if strings.Contains(text, "没有记录") || strings.Contains(text, "沒有記錄") {
@@ -723,26 +771,32 @@ func (s *Service) save(target SiteTarget, profile Profile, status, message strin
 	}
 	levelsJSON := encodeLevelsCache(profile.Levels)
 	record := repository.SiteProfile{
-		SiteCode:   target.SiteCode,
-		Nickname:   target.Nickname,
-		BaseURL:    target.BaseURL,
-		UserID:     firstNonEmpty(profile.UserID, target.UserID),
-		Username:   profile.Username,
-		UserClass:  profile.UserClass,
-		Uploaded:   profile.Uploaded,
-		Downloaded: profile.Downloaded,
-		Ratio:      profile.Ratio,
-		Bonus:      profile.Bonus,
-		SeedBonus:  profile.SeedBonus,
-		Seeding:    profile.Seeding,
-		Leeching:   profile.Leeching,
-		Invites:    profile.Invites,
-		JoinDate:   profile.JoinDate,
-		Source:     profile.Source,
-		Status:     status,
-		Message:    firstNonEmpty(message, profile.Notice),
-		LevelsJSON: levelsJSON,
-		FetchedAt:  time.Now().Format("2006-01-02 15:04:05"),
+		SiteCode:       target.SiteCode,
+		Nickname:       target.Nickname,
+		BaseURL:        target.BaseURL,
+		UserID:         firstNonEmpty(profile.UserID, target.UserID),
+		Username:       profile.Username,
+		UserClass:      profile.UserClass,
+		Uploaded:       profile.Uploaded,
+		Downloaded:     profile.Downloaded,
+		TrueUploaded:   profile.TrueUploaded,
+		TrueDownloaded: profile.TrueDownloaded,
+		TrueRatio:      profile.TrueRatio,
+		Ratio:          profile.Ratio,
+		Bonus:          profile.Bonus,
+		SeedBonus:      profile.SeedBonus,
+		BonusPerHour:   profile.BonusPerHour,
+		Seeding:        profile.Seeding,
+		SeedingSize:    profile.SeedingSize,
+		Leeching:       profile.Leeching,
+		Uploads:        profile.Uploads,
+		Invites:        profile.Invites,
+		JoinDate:       profile.JoinDate,
+		Source:         profile.Source,
+		Status:         status,
+		Message:        firstNonEmpty(message, profile.Notice),
+		LevelsJSON:     levelsJSON,
+		FetchedAt:      time.Now().Format("2006-01-02 15:04:05"),
 	}
 	if err := s.profileRepo.Upsert(record); err != nil {
 		logx.Warnf(logModule, "写入站点数据失败 site=%s err=%v", target.Nickname, err)

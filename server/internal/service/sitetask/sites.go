@@ -17,9 +17,52 @@ import (
 //
 // 这里只兜「脚本里看不出接口」的站点：给它们注册一个手工适配器，把按钮翻译成具体请求。
 // 未注册的站点仍走通用逻辑（表单/链接），按钮型任务会明确报「暂不支持自动领取」。
+//
+// 另外，页面结构不是「任务表格」的站点（彩虹岛 selfassess.php 是价格卡 + 报名表单），
+// 通用解析认不出任务，这类站点在 siteTaskParsers 里注册专属解析器。
+
+// siteTaskParser 把「非表格形态」的任务页解析成任务快照。
+type siteTaskParser func(page, pageURL string) ([]Task, error)
+
+// siteTaskParsers 按站点代码注册专属解析器（键统一小写，未注册的走通用 parseTaskPage）。
+var siteTaskParsers = map[string]siteTaskParser{
+	"chdbits": parseChdbitsSelfAssess,
+}
+
+// parseTaskPageForSite 优先用站点专属解析器，没有时退回通用解析。
+// 参数/返回：siteCode 为站点代码，page 为页面 HTML，pageURL 为页面地址；返回任务快照。
+// 失败场景：解析器报错时原样返回；站点未注册时与 parseTaskPage 一致。
+// 副作用：无。
+func parseTaskPageForSite(siteCode, page, pageURL string) ([]Task, error) {
+	code := strings.ToLower(strings.TrimSpace(siteCode))
+	if parser, ok := siteTaskParsers[code]; ok {
+		return parser(page, pageURL)
+	}
+	return parseTaskPage(page, pageURL)
+}
 
 // siteClaimAdapter 把「按钮型领取」翻译成具体请求。
 type siteClaimAdapter func(baseURL, pageURL string, task *Task) (*claimPlan, error)
+
+// siteClaimBudgets 是「站点级领取」的单轮上限（未登记的站点用 maxClaimsPerRun）。
+//
+// 为什么要按站点收紧：彩虹岛的考核任务是「报名」，同一时间只能有一个进行中，
+// 而且报名要扣魔力值（Master 报名费 10 万魔力）。一次页面里有 5 个可报名任务，
+// 若按通用逻辑一路领下去，站点没拦住就是白扣 5 份报名费 —— 单轮只报一个最稳妥。
+var siteClaimBudgets = map[string]int{
+	"chdbits": 1,
+}
+
+// siteClaimBudget 返回站点单轮最多领取多少个任务。
+// 参数/返回：siteCode 为站点代码；返回上限（至少为 1）。
+// 失败场景：无。
+// 副作用：无。
+func siteClaimBudget(siteCode string) int {
+	if budget, ok := siteClaimBudgets[strings.ToLower(strings.TrimSpace(siteCode))]; ok && budget > 0 {
+		return budget
+	}
+	return maxClaimsPerRun
+}
 
 // siteClaimAdapters 按站点代码注册（键统一小写）。
 var siteClaimAdapters = map[string]siteClaimAdapter{

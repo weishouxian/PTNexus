@@ -45,6 +45,9 @@ func (h *TorrentDataHandler) Data(c *gin.Context) {
 		SortOrder:        c.Query("sortOrder"),
 		ExcludeExisting:  boolQuery(c, "exclude_existing"),
 		OnlyCompleted:    boolQuery(c, "only_completed"),
+		// 剧集坐标筛选：删种保护的「查看该资源全部种子」跳转参数。
+		SeriesKey:    strings.TrimSpace(c.Query("series_key")),
+		SeriesSeason: intQuery(c, "series_season", 0),
 	}
 	result, err := h.service.GetData(params)
 	if err != nil {

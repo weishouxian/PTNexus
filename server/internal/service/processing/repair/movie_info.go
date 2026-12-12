@@ -320,6 +320,25 @@ func fetchPTGenFormat(links MovieInfoResult, tokens map[string]string, ptgenNode
 	lastErr := ""
 	for idx, candidate := range candidates {
 		logURL := sanitizePTGenCandidateForLog(candidate.URL)
+		// 有套餐额度的节点（豆影）先在本地过一遍配额：超限就跳过，直接换下一个候选。
+		// 不做这一步的话，自动发种一轮几十条就能把当天 200 次打爆，之后整天都查不到豆瓣信息。
+		if ok, reason := ptgenQuotaTake(candidate.NodeID, time.Now()); !ok {
+			usedMinute, usedDay := ptgenQuotaUsage(candidate.NodeID, time.Now())
+			lastErr = fmt.Sprintf("%s 已被本地频次限制跳过（%s）", candidate.NodeName, reason)
+			logx.Warnf(
+				ptgenLogModule,
+				"PTGen 节点被本地频次限制跳过 流程ID=%s 候选=%d/%d 节点=%s 原因=%s 已用(分钟/天)=%d/%d 地址=%s",
+				traceID,
+				idx+1,
+				len(candidates),
+				candidate.NodeName,
+				reason,
+				usedMinute,
+				usedDay,
+				logURL,
+			)
+			continue
+		}
 		logx.Infof(
 			ptgenLogModule,
 			"发起 PTGen 请求 流程ID=%s 候选=%d/%d 节点=%s 地址=%s",
@@ -1252,6 +1271,11 @@ func lookupDoubanByIMDb(imdb string, tokens map[string]string, ptgenNodes []PTGe
 		}
 	}
 	if !enabled {
+		return "", false
+	}
+	// 豆影有每日/每分钟额度，这里同样先过配额：超限就不查，交给上层回退逻辑。
+	if ok, reason := ptgenQuotaTake("doubaninfo", time.Now()); !ok {
+		logx.Infof(movieInfoLogModule, "豆瓣反查跳过（豆影已达本地频次限制）imdb=%s 原因=%s", id, reason)
 		return "", false
 	}
 

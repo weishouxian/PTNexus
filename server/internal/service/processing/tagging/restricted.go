@@ -4,7 +4,7 @@ import "strings"
 
 // StandardEpisodeTag 是「分集」受限标签的标准形式。
 // 分集与其余受限标签（禁转/限转）性质不同：禁转/限转由用户在界面上确认后放行，
-// 而分集默认禁止发布，只在站点 YAML 显式声明 allow_episode_publish 时才允许。
+// 而分集默认禁止发布，只在站点管理里为该站打开「允许发布分集」时才允许。
 const StandardEpisodeTag = "tag.分集"
 
 // StandardLimitedTransferTag 是「限转」受限标签的标准形式。

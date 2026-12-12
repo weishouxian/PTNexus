@@ -577,13 +577,43 @@ func extractUploadNotice(text string) string {
 		return ""
 	}
 
-	if notice := extractUploadHeadingNotice(trimmed); notice != "" {
-		return notice
+	notice := extractUploadHeadingNotice(trimmed)
+	if notice == "" {
+		notice = extractUploadStdMsgNotice(trimmed)
 	}
-	if notice := extractUploadStdMsgNotice(trimmed); notice != "" {
-		return notice
+	if notice == "" {
+		notice = extractUploadPermissionNotice(trimmed)
 	}
-	return extractUploadPermissionNotice(trimmed)
+	return normalizeUploadNotice(notice)
+}
+
+// reUploadSiteEekNotice 匹配站点只回一个裸 "eek" 的错误页（如「上传失败！eek」）。
+// 背景：三月传媒（march）的 NexusPHP takeupload.php 在读取/解析上传的种子文件失败时
+// bark('eek')，此时页面标题是「上传失败！」、正文只有 eek。实测该站 0 字节种子会正常
+// 报「空文件！」，而任何非空种子（含站点自己下发的合法种子）一律 eek ⇒ 问题出在站点端
+// 读取种子内容（种子文件大小上限 max_torrent_size / PHP upload_max_filesize 被设成 0
+// 或极小、上传临时目录不可读），与发种字段、参数无关，重试或改字段都不会通过。
+//
+// 只认「标题 + eek」这种裸词形态，避免把正文里正常提到 eek 的提示一起改写。
+var reUploadSiteEekNotice = regexp.MustCompile(`(?i)^(?:上传失败|错误|出错|异常)?[!！:：、\s]*eek$`)
+
+// uploadSiteEekHint 是把裸 eek 换成可执行说明后的文案，直接进发布日志与队列 last_error。
+const uploadSiteEekHint = "站点端种子解析异常（eek）：站点读不到上传的种子内容，多为站点种子文件大小上限（max_torrent_size）或 PHP upload_max_filesize 被设成 0/极小、上传临时目录不可读；与发种参数无关，请联系站点管理员"
+
+// normalizeUploadNotice 把站点端的无意义错误码换成可执行的中文说明。
+// 参数/返回：notice 为已提取的站点提示；命中裸 eek 时返回站点端异常说明，否则原样返回。
+// 失败场景：无失败场景。
+// 副作用：无。
+func normalizeUploadNotice(notice string) string {
+	trimmed := strings.TrimSpace(notice)
+	if trimmed == "" {
+		return ""
+	}
+	// 标题与正文之间可能带空格，先去空白再匹配，避免「上传失败！ eek」漏判。
+	if reUploadSiteEekNotice.MatchString(strings.Join(strings.Fields(trimmed), "")) {
+		return uploadSiteEekHint
+	}
+	return trimmed
 }
 
 // reUploadPermissionNotice 匹配「账号没有发种权限 / 资格不足」一类的确定性拒绝句式。

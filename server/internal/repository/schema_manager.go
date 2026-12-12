@@ -137,6 +137,9 @@ func (m *SchemaManager) EnsureSchema() error {
 	if err := m.backfillPublishLogHashes(); err != nil {
 		logx.Warnf(schemaLogModule, "回填 publish_logs.hash 失败 err=%v", err)
 	}
+	if err := m.backfillPublishLogFinishedAt(); err != nil {
+		logx.Warnf(schemaLogModule, "回填 publish_logs.finished_at 失败 err=%v", err)
+	}
 	if err := m.backfillTorrentFirstSeen(); err != nil {
 		logx.Warnf(schemaLogModule, "回填 torrents.first_seen 失败 err=%v", err)
 	}
@@ -179,6 +182,65 @@ func (m *SchemaManager) backfillTorrentFirstSeen() error {
 		UPDATE torrents SET first_seen = last_seen
 		WHERE first_seen IS NULL AND last_seen IS NOT NULL
 	`).Error
+}
+
+// backfillPublishLogFinishedAt 为历史发布日志补「出结果的时间」。
+// 参数/返回：无入参；返回查询或更新错误。
+// 失败场景：查询待回填行、更新 publish_logs 或清空汇总表失败时返回 error。
+// 副作用：把终态记录的 finished_at 写成 updated_at，并清空 publish_stats_daily 让报表按新口径重建。
+//
+// 为什么用 updated_at 兜底：升级前没有单独记完成时间，唯一能确定「这条是什么时候出的结果」的
+// 就是最后一次更新时刻。终态记录写完 status 后一般不再被改（除了「重新添加到下载器」这类人工操作），
+// 所以 updated_at 与真实完成时间基本一致；排队中的记录（finished_at 仍为 NULL）不参与回填。
+//
+// 为什么要清空 publish_stats_daily：汇总表是按旧口径（入队时间）算出来的，口径换成完成时间后
+// 历史行全部失真。它是纯派生数据，清空后报表查询时会按新口径重建。
+// 用「是否还有待补行」做闸门，保证这套动作只在升级后第一次启动执行。
+func (m *SchemaManager) backfillPublishLogFinishedAt() error {
+	if m == nil || m.store == nil || m.store.DB == nil {
+		return nil
+	}
+	if !m.store.DB.Migrator().HasTable(&PublishLogEntry{}) {
+		return nil
+	}
+	placeholders := make([]string, 0, len(terminalPublishLogStatuses))
+	args := make([]any, 0, len(terminalPublishLogStatuses))
+	for _, status := range terminalPublishLogStatuses {
+		placeholders = append(placeholders, "?")
+		args = append(args, status)
+	}
+	inClause := strings.Join(placeholders, ",")
+
+	type countRow struct {
+		Total int64 `gorm:"column:total"`
+	}
+	pending := countRow{}
+	if err := m.store.DB.Raw(`
+		SELECT COUNT(*) AS total FROM publish_logs
+		WHERE finished_at IS NULL AND status IN (`+inClause+`)
+	`, args...).Scan(&pending).Error; err != nil {
+		return err
+	}
+	if pending.Total == 0 {
+		return nil
+	}
+
+	if err := m.store.DB.Exec(`
+		UPDATE publish_logs SET finished_at = updated_at
+		WHERE finished_at IS NULL AND status IN (`+inClause+`)
+	`, args...).Error; err != nil {
+		return err
+	}
+	logx.Infof(schemaLogModule, "回填 publish_logs.finished_at 完成 rows=%d", pending.Total)
+
+	if !m.store.DB.Migrator().HasTable(&PublishStatsDaily{}) {
+		return nil
+	}
+	if err := m.store.DB.Exec(`DELETE FROM publish_stats_daily`).Error; err != nil {
+		return err
+	}
+	logx.Infof(schemaLogModule, "发布数汇总表已清空，下次查询报表时按完成时间重新结算")
+	return nil
 }
 
 // backfillPublishLogHashes 为历史发布日志回填 hash，供「一种多站」列表关联发布状态。
@@ -605,6 +667,7 @@ func (m *SchemaManager) createTableSQLs() []string {
 				ratio_threshold DOUBLE NOT NULL DEFAULT 3.0,
 				seed_speed_limit INT NOT NULL DEFAULT 5,
 				can_publish TINYINT(1) NOT NULL DEFAULT 1,
+				allow_episode_publish TINYINT(1) NOT NULL DEFAULT 0,
 				forbidden_transfer_sites LONGTEXT,
 				dupe_check_enabled TINYINT(1) NOT NULL DEFAULT 0,
 				dupe_size_tolerance_bytes BIGINT NOT NULL DEFAULT 1073741824,
@@ -705,9 +768,14 @@ func (m *SchemaManager) createTableSQLs() []string {
 				result_url LONGTEXT,
 				logs LONGTEXT,
 				auto_add_result LONGTEXT,
+				auto_add_status VARCHAR(24),
+				auto_add_attempts BIGINT NOT NULL DEFAULT 0,
+				auto_add_error TEXT,
+				auto_add_next_at DATETIME NULL,
 				cost_ms BIGINT NOT NULL DEFAULT 0,
 				created_at DATETIME NOT NULL,
-				updated_at DATETIME NOT NULL
+				updated_at DATETIME NOT NULL,
+				finished_at DATETIME NULL
 			) ENGINE=InnoDB ROW_FORMAT=Dynamic`,
 			`CREATE TABLE IF NOT EXISTS resource_info (
 				id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -853,6 +921,7 @@ func (m *SchemaManager) createTableSQLs() []string {
 				ratio_threshold DOUBLE PRECISION NOT NULL DEFAULT 3.0,
 				seed_speed_limit INTEGER NOT NULL DEFAULT 5,
 				can_publish INTEGER NOT NULL DEFAULT 1,
+				allow_episode_publish INTEGER NOT NULL DEFAULT 0,
 				forbidden_transfer_sites TEXT,
 				dupe_check_enabled INTEGER NOT NULL DEFAULT 0,
 				dupe_size_tolerance_bytes BIGINT NOT NULL DEFAULT 1073741824,
@@ -951,9 +1020,14 @@ func (m *SchemaManager) createTableSQLs() []string {
 				result_url TEXT,
 				logs TEXT,
 				auto_add_result TEXT,
+				auto_add_status VARCHAR(24),
+				auto_add_attempts BIGINT NOT NULL DEFAULT 0,
+				auto_add_error TEXT,
+				auto_add_next_at TIMESTAMP NULL,
 				cost_ms BIGINT NOT NULL DEFAULT 0,
 				created_at TIMESTAMP NOT NULL,
-				updated_at TIMESTAMP NOT NULL
+				updated_at TIMESTAMP NOT NULL,
+				finished_at TIMESTAMP NULL
 			)`,
 			`CREATE TABLE IF NOT EXISTS resource_info (
 				id BIGSERIAL PRIMARY KEY,
@@ -1098,6 +1172,7 @@ func (m *SchemaManager) createTableSQLs() []string {
 				ratio_threshold REAL NOT NULL DEFAULT 3.0,
 				seed_speed_limit INTEGER NOT NULL DEFAULT 5,
 				can_publish INTEGER NOT NULL DEFAULT 1,
+				allow_episode_publish INTEGER NOT NULL DEFAULT 0,
 				forbidden_transfer_sites TEXT,
 				dupe_check_enabled INTEGER NOT NULL DEFAULT 0,
 				dupe_size_tolerance_bytes BIGINT NOT NULL DEFAULT 1073741824,
@@ -1196,9 +1271,14 @@ func (m *SchemaManager) createTableSQLs() []string {
 				result_url TEXT,
 				logs TEXT,
 				auto_add_result TEXT,
+				auto_add_status TEXT,
+				auto_add_attempts INTEGER NOT NULL DEFAULT 0,
+				auto_add_error TEXT,
+				auto_add_next_at TEXT,
 				cost_ms INTEGER NOT NULL DEFAULT 0,
 				created_at TEXT NOT NULL,
-				updated_at TEXT NOT NULL
+				updated_at TEXT NOT NULL,
+				finished_at TEXT
 			)`,
 			`CREATE TABLE IF NOT EXISTS resource_info (
 				id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1304,6 +1384,12 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			// only_free：仅下载免费种。默认 0（关闭）—— 保持既有规则行为不变。
 			// 开启后，详情页未识别出「免费」的条目一律跳过下载（含无法判定的情况）。
 			{name: "only_free", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
+			// allow_episode：允许分集种子加入下载器。默认 0（分集不进下载器）——
+			// 该判定只认规则开关，不再看目标站是否开启分集发布。
+			{name: "allow_episode", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
+			// force_media_refresh：发布前强制刷新素材。默认 0（只补缺失）——
+			// 开启后入队前无视已有截图/媒体信息，重新截帧并从下载器文件提取 MediaInfo。
+			{name: "force_media_refresh", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
 		},
 		"auto_seed_items": {
 			{name: "rule_id", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "BIGINT NOT NULL DEFAULT 0", "postgresql": "BIGINT NOT NULL DEFAULT 0"}},
@@ -1363,6 +1449,13 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			{name: "is_hidden", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
 			{name: "hidden_reason", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(64)", "postgresql": "VARCHAR(64)"}},
 			{name: "hidden_at", definition: map[string]string{"sqlite": "TEXT NULL", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
+			// 剧集坐标：series_key 为「归一化主标题|年份」，series_season 为季号（0=未知），
+			// series_episodes 为集号集合的紧凑编码（如 "1-12,15"），series_pack 标记整季包/合集。
+			// 同步时由种子名解析写入，供「分集 ⇄ 合集」覆盖判定与按资源筛选复用。
+			{name: "series_key", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(255)", "postgresql": "VARCHAR(255)"}},
+			{name: "series_season", definition: map[string]string{"sqlite": "INTEGER DEFAULT 0", "mysql": "INT DEFAULT 0", "postgresql": "INTEGER DEFAULT 0"}},
+			{name: "series_episodes", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(512)", "postgresql": "VARCHAR(512)"}},
+			{name: "series_pack", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
 		},
 		"torrent_upload_stats": {
 			{name: "hash", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "VARCHAR(64) NOT NULL", "postgresql": "VARCHAR(64) NOT NULL"}},
@@ -1386,6 +1479,9 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			{name: "ratio_threshold", definition: map[string]string{"sqlite": "REAL NOT NULL DEFAULT 3.0", "mysql": "DOUBLE NOT NULL DEFAULT 3.0", "postgresql": "DOUBLE PRECISION NOT NULL DEFAULT 3.0"}},
 			{name: "seed_speed_limit", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 5", "mysql": "INT NOT NULL DEFAULT 5", "postgresql": "INTEGER NOT NULL DEFAULT 5"}},
 			{name: "can_publish", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 1", "mysql": "TINYINT(1) NOT NULL DEFAULT 1", "postgresql": "INTEGER NOT NULL DEFAULT 1"}},
+			// allow_episode_publish 是否允许发布「分集」资源：0=不允许（默认）/ 1=允许。
+			// 真源在「站点设置」页，不再从 sites_data.json 读取（该字段已从 JSON 移除）。
+			{name: "allow_episode_publish", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
 			{name: "forbidden_transfer_sites", definition: map[string]string{"sqlite": "TEXT", "mysql": "LONGTEXT", "postgresql": "TEXT"}},
 			{name: "dupe_check_enabled", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "TINYINT(1) NOT NULL DEFAULT 0", "postgresql": "INTEGER NOT NULL DEFAULT 0"}},
 			{name: "dupe_size_tolerance_bytes", definition: map[string]string{"sqlite": "BIGINT NOT NULL DEFAULT 1073741824", "mysql": "BIGINT NOT NULL DEFAULT 1073741824", "postgresql": "BIGINT NOT NULL DEFAULT 1073741824"}},
@@ -1543,6 +1639,9 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			// 无法可靠映射回列表行（列表按「种子名 + 体积」聚合）。补这两列后可按 hash 批量聚合发布状态。
 			{name: "hash", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(64)", "postgresql": "VARCHAR(64)"}},
 			{name: "name", definition: map[string]string{"sqlite": "TEXT", "mysql": "TEXT", "postgresql": "TEXT"}},
+			// finished_at：这条发布记录「出结果」的时刻。「站点发布数」按它归日——
+			// created_at 是入队时间，定时发种批量入队后按间隔慢慢发，按入队时间归日会让当天的报表变空。
+			{name: "finished_at", definition: map[string]string{"sqlite": "TEXT", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
 			{name: "source_site", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(255)", "postgresql": "VARCHAR(255)"}},
 			{name: "target_site", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(255)", "postgresql": "VARCHAR(255)"}},
 			{name: "downloader_id", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(64)", "postgresql": "VARCHAR(64)"}},
@@ -1552,6 +1651,14 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 			{name: "result_url", definition: map[string]string{"sqlite": "TEXT", "mysql": "LONGTEXT", "postgresql": "TEXT"}},
 			{name: "logs", definition: map[string]string{"sqlite": "TEXT", "mysql": "LONGTEXT", "postgresql": "TEXT"}},
 			{name: "auto_add_result", definition: map[string]string{"sqlite": "TEXT", "mysql": "LONGTEXT", "postgresql": "TEXT"}},
+			// 加种补偿状态列：把「发布成功但没进下载器」变成可查询、可统计、可自动补偿的状态，
+			// 而不是每次去解 auto_add_result 这段 JSON（三方言都没有统一的 JSON 函数）。
+			// 背景：qBittorrent 的 addTags 对不存在的 hash 也回 200，历史上把「加种失败」误判成
+			// 「下载器里已有该任务」，一条条记录显示成功、实际 0 做种（2026-12-05 人人站实测）。
+			{name: "auto_add_status", definition: map[string]string{"sqlite": "TEXT", "mysql": "VARCHAR(24)", "postgresql": "VARCHAR(24)"}},
+			{name: "auto_add_attempts", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "BIGINT NOT NULL DEFAULT 0", "postgresql": "BIGINT NOT NULL DEFAULT 0"}},
+			{name: "auto_add_error", definition: map[string]string{"sqlite": "TEXT", "mysql": "TEXT", "postgresql": "TEXT"}},
+			{name: "auto_add_next_at", definition: map[string]string{"sqlite": "TEXT", "mysql": "DATETIME NULL", "postgresql": "TIMESTAMP NULL"}},
 			{name: "cost_ms", definition: map[string]string{"sqlite": "INTEGER NOT NULL DEFAULT 0", "mysql": "BIGINT NOT NULL DEFAULT 0", "postgresql": "BIGINT NOT NULL DEFAULT 0"}},
 			{name: "created_at", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "DATETIME NOT NULL", "postgresql": "TIMESTAMP NOT NULL"}},
 			{name: "updated_at", definition: map[string]string{"sqlite": "TEXT NOT NULL", "mysql": "DATETIME NOT NULL", "postgresql": "TIMESTAMP NOT NULL"}},
@@ -1561,6 +1668,8 @@ func (m *SchemaManager) columnSpecs() map[string][]schemaColumnSpec {
 
 func (m *SchemaManager) indexSpecs() []schemaIndexSpec {
 	return []schemaIndexSpec{
+		// 剧集坐标索引：删种前「找覆盖这些集的合集」与列表页「按资源筛选」都靠它。
+		{table: "torrents", name: "idx_torrents_series_key", columns: []string{"series_key"}},
 		{table: "publish_queue_tasks", name: "idx_publish_queue_status_next", columns: []string{"status", "next_run_at"}},
 		{table: "publish_queue_tasks", name: "idx_publish_queue_group_id", columns: []string{"group_id"}},
 		{table: "publish_queue_tasks", name: "idx_publish_queue_created_at", columns: []string{"created_at"}},
@@ -1580,6 +1689,8 @@ func (m *SchemaManager) indexSpecs() []schemaIndexSpec {
 		{table: "publish_logs", name: "idx_publish_logs_task_site", columns: []string{"task_id", "target_site"}},
 		// 「一种多站」列表按 hash 批量聚合各目标站的发布状态。
 		{table: "publish_logs", name: "idx_publish_logs_hash_site", columns: []string{"hash", "target_site"}},
+		// 加种补偿：后台线程按「状态 + 下次补偿时间」领待补偿记录，列表页也按状态筛选。
+		{table: "publish_logs", name: "idx_publish_logs_auto_add", columns: []string{"auto_add_status", "auto_add_next_at"}},
 
 		{table: "scheduled_seed_tasks", name: "idx_sched_seed_status_next_run", columns: []string{"status", "next_run_at"}},
 		{table: "scheduled_seed_tasks", name: "idx_sched_seed_trigger_tag", columns: []string{"trigger_tag"}},

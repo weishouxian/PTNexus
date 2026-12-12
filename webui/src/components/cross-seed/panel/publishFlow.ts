@@ -869,7 +869,7 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
   }
 
   // 受限标签确认：若原始数据包含禁转/限转标签，弹出确认对话框。
-  // 分集标签不在此列 —— 它由站点配置决定能否发布，这里提示也无法放行。
+  // 分集标签不在此列 —— 它由站点管理里的「允许发布分集」决定能否发布，这里提示也无法放行。
   const confirmRestrictedTags = async (): Promise<boolean> => {
     const originalRestricted = initialRestrictedTags.value.filter((tag) =>
       isTransferRestrictedTag(tag),
@@ -914,7 +914,7 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
   }
 
   // 是否需要向后端申请禁转/限转的单次放行。
-  // 分集不在其中：后端对分集只认站点配置的 allow_episode_publish，不接受前端放行。
+  // 分集不在其中：后端对分集只认站点管理里的「允许发布分集」，不接受前端放行。
   const hasTransferRestrictedTag = (): boolean => {
     return initialRestrictedTags.value.some((tag) => isTransferRestrictedTag(tag))
   }
@@ -1224,7 +1224,7 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
   }
 
   // 禁转/限转：用户可在界面上确认后逐次放行（skip_restricted_check）。
-  // 分集不走这条路 —— 它由站点配置 allow_episode_publish 裁决，后端不接受前端放行。
+  // 分集不走这条路 —— 它由站点管理里的「允许发布分集」裁决，后端不接受前端放行。
   const isTransferRestrictedTag = (tag: string): boolean => {
     return (
       tag === '禁转' ||

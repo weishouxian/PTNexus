@@ -174,7 +174,8 @@ func (s *MigrateService) StartPublishBatch(payload map[string]any) (map[string]a
 	// 页面（「选择发布站点」步骤）填了「发种间隔时间」>0 时，以页面值为准，并发仍取该下载器配置。
 	pacingDownloaderID := s.resolvePublishPacingDownloaderID(payload)
 	pacingOverrideMinutes := resolvePayloadPublishIntervalMinutes(payload)
-	publishInterval, pacingConcurrency := s.resolvePublishPacing(pacingDownloaderID, pacingOverrideMinutes)
+	pacingOverrideConcurrency := resolvePayloadPublishConcurrency(payload)
+	publishInterval, pacingConcurrency := s.resolvePublishPacing(pacingDownloaderID, pacingOverrideMinutes, pacingOverrideConcurrency)
 	if publishInterval > 0 {
 		concurrency = pacingConcurrency
 		if concurrency > len(targets) {

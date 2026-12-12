@@ -80,21 +80,40 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 		addOptions.Category = configuredCategory
 	}
 
-	// 添加失败但已知 infohash 时的兜底：多半是「下载器里已经有这个任务」（同一份文件已经
-	// 在别的站辅种，infohash 相同）。此时重新添加必然失败，但标签还是得打上 —— 否则
-	// 「发布时种子已存在 → 打辅种标签」这条链路在下载器侧永远走不通。
-	// 判定口径：标签写入成功即说明该任务确实存在，按「已存在并已补标签」上报。
+	// 添加失败但已知 infohash 时的兜底：可能真是「下载器里已经有这个任务」（同一份文件已经在
+	// 别的站辅种，infohash 相同），也可能是加种真的失败了（qB 回 Fails.、代理超时等）。
+	//
+	// ⚠️ 判定必须查库确认，不能拿「补标签成功」当证据：qBittorrent 的 torrents/addTags 对
+	// 不存在的 hash 同样返回 HTTP 200。2026-12-05 发往人人站的 Finding Emily x264 就是这样
+	// 被判成「已存在」—— 站点上发布成功，下载器里从来没有这条任务，一直 0 做种。
 	recoverExistingTask := func(addErr error) (map[string]any, bool) {
-		if strings.TrimSpace(addedTorrentHash) == "" || len(addOptions.Tags) == 0 {
+		if strings.TrimSpace(addedTorrentHash) == "" {
 			return nil, false
 		}
-		if tagErr := applyTorrentTagsWithRetry(downloader, addedTorrentHash, addOptions.Tags); tagErr != nil {
+		exists, checkErr := downloader.TorrentExists(addedTorrentHash)
+		if checkErr != nil {
+			// 无法判定时按「不存在」处理：宁可把这次加种报失败进补偿队列，也不能谎报成功。
+			logx.Warnf(downloaderTagLogModule, "加种失败后校验任务存在性失败，按未加入处理 downloader=%s hash=%s addErr=%v checkErr=%v", downloader.Name, addedTorrentHash, addErr, checkErr)
 			return nil, false
+		}
+		if !exists {
+			logx.Warnf(downloaderTagLogModule, "加种确已失败：下载器里没有该任务 downloader=%s hash=%s tags=%v addErr=%v", downloader.Name, addedTorrentHash, addOptions.Tags, addErr)
+			return nil, false
+		}
+
+		tagApplyError := ""
+		if len(addOptions.Tags) > 0 {
+			if tagErr := applyTorrentTagsWithRetry(downloader, addedTorrentHash, addOptions.Tags); tagErr != nil {
+				// 任务确实在，补标签失败不影响「已存在」的结论，但要把原因带回去。
+				tagApplyError = tagErr.Error()
+				logx.Warnf(downloaderTagLogModule, "任务已存在但补写标签失败 downloader=%s hash=%s tags=%v err=%v", downloader.Name, addedTorrentHash, addOptions.Tags, tagErr)
+			}
 		}
 		logx.Infof(downloaderTagLogModule, "下载器已有同 hash 任务，跳过添加并补写标签 downloader=%s hash=%s tags=%v addErr=%v", downloader.Name, addedTorrentHash, addOptions.Tags, addErr)
 		return map[string]any{
 			"success":          true,
 			"already_exists":   true,
+			"existed_verified": true,
 			"message":          "下载器里已有该任务，已补写标签",
 			"downloader_id":    downloader.ID,
 			"downloader_name":  downloader.Name,
@@ -102,7 +121,7 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 			"queued_torrent":   queuedTorrent,
 			"site_nickname":    resolvedSiteNickname,
 			"applied_tags":     addOptions.Tags,
-			"tag_apply_error":  "",
+			"tag_apply_error":  tagApplyError,
 			"applied_category": configuredCategory,
 			"cost_ms":          time.Since(startedAt).Milliseconds(),
 		}, true
@@ -117,7 +136,9 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 		if content, readErr := os.ReadFile(filePath); readErr == nil {
 			addedTorrentHash = parseTorrentInfoHash(content)
 		}
-		if err := downloader.AddTorrentFileWithOptions(filePath, savePath, addOptions); err != nil {
+		if err := addWithTransientRetry(func() error {
+			return downloader.AddTorrentFileWithOptions(filePath, savePath, addOptions)
+		}); err != nil {
 			if result, ok := recoverExistingTask(err); ok {
 				return result, 200
 			}
@@ -129,7 +150,9 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 		if content, readErr := os.ReadFile(rawURL); readErr == nil {
 			addedTorrentHash = parseTorrentInfoHash(content)
 		}
-		if err := downloader.AddTorrentFileWithOptions(rawURL, savePath, addOptions); err != nil {
+		if err := addWithTransientRetry(func() error {
+			return downloader.AddTorrentFileWithOptions(rawURL, savePath, addOptions)
+		}); err != nil {
 			if result, ok := recoverExistingTask(err); ok {
 				return result, 200
 			}
@@ -141,17 +164,19 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 		addedByData := false
 		downloadByDataErr := error(nil)
 		if len(detailSite) > 0 {
-		if _, _, torrentBytes, dlErr := acquirefetch.DownloadTorrentForSource(detailSite, rawURL); dlErr == nil && len(torrentBytes) > 0 {
-			if pubURL := strings.TrimSpace(processingshared.ToString(payload["publishURL"], "")); pubURL != "" {
-				if rewritten, rErr := acquirefetch.RewriteTorrentComment(torrentBytes, pubURL); rErr == nil && len(rewritten) > 0 {
-					torrentBytes = rewritten
-				} else if rErr != nil {
-					logx.Warnf(downloaderTagLogModule, "发布种子重写 comment 失败 url=%s publishURL=%s err=%v", rawURL, pubURL, rErr)
+			if _, _, torrentBytes, dlErr := acquirefetch.DownloadTorrentForSource(detailSite, rawURL); dlErr == nil && len(torrentBytes) > 0 {
+				if pubURL := strings.TrimSpace(processingshared.ToString(payload["publishURL"], "")); pubURL != "" {
+					if rewritten, rErr := acquirefetch.RewriteTorrentComment(torrentBytes, pubURL); rErr == nil && len(rewritten) > 0 {
+						torrentBytes = rewritten
+					} else if rErr != nil {
+						logx.Warnf(downloaderTagLogModule, "发布种子重写 comment 失败 url=%s publishURL=%s err=%v", rawURL, pubURL, rErr)
+					}
 				}
-			}
-			addedTorrentHash = parseTorrentInfoHash(torrentBytes)
-			fileName := fmt.Sprintf("auto-%d.torrent", time.Now().UnixNano())
-			if err := downloader.AddTorrentDataWithOptions(torrentBytes, fileName, savePath, addOptions); err == nil {
+				addedTorrentHash = parseTorrentInfoHash(torrentBytes)
+				fileName := fmt.Sprintf("auto-%d.torrent", time.Now().UnixNano())
+				if err := addWithTransientRetry(func() error {
+					return downloader.AddTorrentDataWithOptions(torrentBytes, fileName, savePath, addOptions)
+				}); err == nil {
 					addedByData = true
 					addMessage = "已从详情页下载种子并添加到下载器"
 				} else if result, ok := recoverExistingTask(err); ok {
@@ -170,7 +195,9 @@ func AddToDownloader(payload map[string]any, rootConfig map[string]any, repo Add
 				}
 				return map[string]any{"success": false, "message": "添加下载任务失败: " + downloadByDataErr.Error()}, 500
 			}
-			if err := downloader.AddTorrentURLWithOptions(rawURL, savePath, addOptions); err != nil {
+			if err := addWithTransientRetry(func() error {
+				return downloader.AddTorrentURLWithOptions(rawURL, savePath, addOptions)
+			}); err != nil {
 				return map[string]any{"success": false, "message": "添加下载任务失败: " + err.Error()}, 500
 			}
 			addMessage = "已通过 URL 添加到下载器"
@@ -239,6 +266,49 @@ func applyTorrentTagsWithRetry(downloader downloaderclient.Downloader, hash stri
 		}
 	}
 	return lastErr
+}
+
+// addWithTransientRetry 执行一次加种，遇到「超时/连接中断」这类瞬时错误再试一次。
+// 参数/返回：add 为一次加种调用；返回最后一次错误（成功为 nil）。
+// 失败场景：两次都失败时返回第二次的错误原因。
+// 副作用：最多发起两次加种请求，中间等待 3 秒。
+//
+// 说明：代理加种跨机房，偶发超时不罕见；这类失败重试一次多半就好了，
+// 不该让它一路拖到「加种补偿」队列里等 30 分钟。
+func addWithTransientRetry(add func() error) error {
+	err := add()
+	if err == nil || !isTransientAddError(err) {
+		return err
+	}
+	logx.Warnf(downloaderTagLogModule, "加种遇到瞬时错误，3 秒后重试一次 err=%v", err)
+	time.Sleep(3 * time.Second)
+	return add()
+}
+
+// isTransientAddError 判断加种错误是否属于「重试可能成功」的瞬时故障。
+// 参数/返回：err 为加种返回的错误；返回 true 表示值得重试。
+// 失败场景：无。
+// 副作用：无。
+func isTransientAddError(err error) bool {
+	if err == nil {
+		return false
+	}
+	message := strings.ToLower(err.Error())
+	for _, keyword := range []string{
+		"timeout",
+		"timed out",
+		"deadline exceeded",
+		"connection reset",
+		"broken pipe",
+		"unexpected eof",
+		"server closed",
+		"temporarily unavailable",
+	} {
+		if strings.Contains(message, keyword) {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveSiteSpeedLimitMBps(site map[string]any) int {

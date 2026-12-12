@@ -67,3 +67,27 @@ func (s *MigrateService) queueAppendBaseTime(downloaderID string, now time.Time,
 	}
 	return latest.Add(interval)
 }
+
+// publishQueueWaveBase 返回本批次在该下载器队列时间轴上的起始基准时间。
+// 参数/返回：strict=true 表示「只入队、不立即执行」（自动发种等后台场景）——
+// 队列空着也先顺延一个间隔，避免整理完就被队列立刻领走；其余情况沿用 queueAppendBaseTime。
+// concurrency 为本轮生效的「每波个数」，>1 且队尾那一波还没排满时复用同一计划时间，
+// 让逐条入队的自动发种也能凑成一批；否则每条都会往后推一个间隔，并发名额永远空着。
+// 第二个返回值是该波已占用的名额，调用方据此继续分波（填满当前波后再开新波）。
+// 失败场景：无（队列查询失败时 queueAppendBaseTime 内部退回 now）。副作用：只读队列。
+func (s *MigrateService) publishQueueWaveBase(downloaderID string, now time.Time, interval time.Duration, strict bool, concurrency int) (time.Time, int) {
+	if strict && interval > 0 && concurrency > 1 && s != nil && s.queueRepo != nil {
+		latest, count, err := s.queueRepo.LatestQueuedWave(downloaderID)
+		if err != nil {
+			logx.Warnf(publishQueueLogModule, "读取下载器队尾波次失败 downloader_id=%s err=%v", strings.TrimSpace(downloaderID), err)
+		} else if latest != nil && latest.After(now) && count < concurrency {
+			// 队尾那一波还有空位：直接并入，不新开一波。
+			return *latest, count
+		}
+	}
+	base := s.queueAppendBaseTime(downloaderID, now, interval)
+	if strict && interval > 0 && !base.After(now) {
+		return now.Add(interval), 0
+	}
+	return base, 0
+}

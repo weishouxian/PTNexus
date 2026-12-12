@@ -6,6 +6,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gorm.io/gorm"
 )
 
 const publishLogTimeLayout = "2006-01-02 15:04:05"
@@ -17,6 +19,25 @@ const PublishLogStatusInvalidated = "invalidated"
 // publishedPublishLogStatuses 定义「已发布」家族状态：
 // success（发布成功）、edited（发布后经编辑）、exists（站点已存在该种子，等效已发布）。
 var publishedPublishLogStatuses = []string{"success", "edited", "exists"}
+
+// terminalPublishLogStatuses 定义「已经有最终结果」的状态：
+// 进入这些状态时写 finished_at，之后不再变化（重新入队重试时才会再刷新）。
+// queued / running / dispatched 属于执行中，不算终态。
+var terminalPublishLogStatuses = []string{"success", "edited", "exists", "failed", "pre_check_limit", "invalidated", "cancelled"}
+
+// IsTerminalPublishLogStatus 判断发种日志状态是否已经出结果（终态）。
+// 参数/返回：status 为 publish_logs.status；返回 true 表示这条记录不会再变（除非重新入队）。
+// 失败场景：无（仅字符串比较）。
+// 副作用：无。
+func IsTerminalPublishLogStatus(status string) bool {
+	trimmed := strings.TrimSpace(status)
+	for _, item := range terminalPublishLogStatuses {
+		if trimmed == item {
+			return true
+		}
+	}
+	return false
+}
 
 // IsPublishedPublishLogStatus 判断发种日志状态是否属于「已发布」家族。
 // 参数/返回：status 为 publish_logs.status；返回 true 表示该种子已成功落在目标站点。
@@ -71,8 +92,23 @@ type PublishLogEntry struct {
 	AutoAddResult string `json:"auto_add_result" gorm:"column:auto_add_result"`
 	CostMS        int64  `json:"cost_ms" gorm:"column:cost_ms"`
 
+	// 加种补偿状态：把「发布成功但没进下载器」落成可查询的列，供列表筛选、计数和后台补偿线程使用。
+	// 取值见 AutoAddStatus* 常量；空字符串表示这条记录没有自动加种这一步（例如候选申请、自动加种未开启）。
+	AutoAddStatus   string  `json:"auto_add_status" gorm:"column:auto_add_status"`
+	AutoAddAttempts int64   `json:"auto_add_attempts" gorm:"column:auto_add_attempts"`
+	AutoAddError    string  `json:"auto_add_error" gorm:"column:auto_add_error"`
+	AutoAddNextAt   *string `json:"auto_add_next_at,omitempty" gorm:"column:auto_add_next_at"`
+
 	CreatedAt string `json:"created_at" gorm:"column:created_at"`
 	UpdatedAt string `json:"updated_at" gorm:"column:updated_at"`
+	// FinishedAt 是这条记录「出结果」的时刻（成功/已存在/失败/预检未通过/已作废/已取消），
+	// 为 nil 表示还在队列里、尚未有结果。
+	//
+	// 为什么必须单独记一列：created_at 是**入队**时间。定时发种/批量转种会一次性把几十上百条任务
+	// 塞进队列，再按间隔一条条发，一条任务可能在入队的第二天才真正发出去。
+	// 「站点发布数」如果按 created_at 归日，今天的发布会被算到昨天（入队那天），
+	// 而当天的报表就是空的（2026-12-08 实测：当天 17 条成功全部落在 12-07）。
+	FinishedAt *string `json:"finished_at,omitempty" gorm:"column:finished_at"`
 
 	// Size / SizeFormatted 为展示用派生字段（不落库）：该条日志对应种子的体积。
 	// 由服务层按 torrent_id 关联 seed_parameters.hash → torrents.size 回填，原始单位为字节；关联不到时为 0。
@@ -81,6 +117,38 @@ type PublishLogEntry struct {
 }
 
 func (PublishLogEntry) TableName() string { return "publish_logs" }
+
+// 加种补偿状态取值。
+// 语义：
+//   - ""          未涉及自动加种（候选申请、用户关掉自动加种、历史记录没有这一步）
+//   - ok          已加入下载器
+//   - shared      下载器里本来就有同 infohash 的任务（真辅种场景），已按需补标签
+//   - failed      加种确实失败，等待自动补偿
+//   - retrying    自动补偿正在执行
+//   - abandoned   自动补偿次数用尽，需要人工处理
+//   - ignored     用户手动忽略，不再自动补偿
+const (
+	AutoAddStatusNone      = ""
+	AutoAddStatusOK        = "ok"
+	AutoAddStatusShared    = "shared"
+	AutoAddStatusFailed    = "failed"
+	AutoAddStatusRetrying  = "retrying"
+	AutoAddStatusAbandoned = "abandoned"
+	AutoAddStatusIgnored   = "ignored"
+)
+
+// pendingAutoAddStatuses 是「还需要补偿」的状态集合（列表页的「待补偿」筛选也用这一组）。
+var pendingAutoAddStatuses = []string{AutoAddStatusFailed, AutoAddStatusRetrying}
+
+// PendingAutoAddStatuses 返回待补偿状态集合的副本，供外部拼装查询条件。
+// 参数/返回：返回状态字符串切片副本；调用方可安全修改。
+// 失败场景：无。
+// 副作用：无。
+func PendingAutoAddStatuses() []string {
+	result := make([]string, len(pendingAutoAddStatuses))
+	copy(result, pendingAutoAddStatuses)
+	return result
+}
 
 // PublishLogQuery 定义发种日志列表查询条件（分页 + 搜索 + 筛选）。
 type PublishLogQuery struct {
@@ -96,6 +164,9 @@ type PublishLogQuery struct {
 	TargetSite   string
 	SourceSite   string
 	TorrentID    string
+	// AutoAddStatuses 按加种补偿状态筛选（多值 OR）。
+	// 空切片不筛选；传 AutoAddStatusFailed + AutoAddStatusRetrying 即为「待补偿」。
+	AutoAddStatuses []string
 }
 
 // PublishLogRepository 负责发种日志的写入与分页查询。
@@ -213,6 +284,91 @@ func (r *PublishLogRepository) UpdateDownloaderResultByID(id uint64, downloaderI
 	return r.store.DB.Model(&PublishLogEntry{}).Where("id = ?", id).Updates(updates).Error
 }
 
+// UpdateAutoAddStateByID 更新某条日志的加种补偿状态。
+// 参数/返回：id 为 publish_logs 主键；status 见 AutoAddStatus* 常量；errText 为最近失败原因（成功时传空）；
+// nextAt 为下次自动补偿时间（nil 表示不再自动补偿）；attempts 与 updateAttempts 控制是否改写已补偿次数。
+// 失败场景：DB 未初始化或更新失败返回 error；id 非法时返回 nil（无操作）。
+// 副作用：更新 publish_logs 的 auto_add_status / auto_add_error / auto_add_next_at / auto_add_attempts。
+func (r *PublishLogRepository) UpdateAutoAddStateByID(id uint64, status string, errText string, nextAt *string, attempts int64, updateAttempts bool) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("publish log repo is nil")
+	}
+	if id == 0 {
+		return nil
+	}
+
+	now := time.Now().Format(publishLogTimeLayout)
+	updates := map[string]any{
+		"auto_add_status":  strings.TrimSpace(status),
+		"auto_add_error":   strings.TrimSpace(errText),
+		"updated_at":       now,
+		"auto_add_next_at": nil,
+	}
+	if nextAt != nil && strings.TrimSpace(*nextAt) != "" {
+		updates["auto_add_next_at"] = strings.TrimSpace(*nextAt)
+	}
+	if updateAttempts {
+		updates["auto_add_attempts"] = attempts
+	}
+	return r.store.DB.Model(&PublishLogEntry{}).Where("id = ?", id).Updates(updates).Error
+}
+
+// ListAutoAddPending 取出待补偿的发布记录（后台补偿线程按此领取）。
+// 参数/返回：limit 为单批条数；nowRFC 为当前时间（publishLogTimeLayout 格式）；返回记录列表与 error。
+// 失败场景：DB 未初始化或查询失败返回 error。
+// 副作用：只读 publish_logs。
+//
+// 只取「站点侧已发布」的记录：failed 的发布记录（站点上传就没成功）不该补种。
+func (r *PublishLogRepository) ListAutoAddPending(limit int, nowRFC string) ([]PublishLogEntry, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil, errors.New("publish log repo is nil")
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	rows := make([]PublishLogEntry, 0)
+	query := r.store.DB.Model(&PublishLogEntry{}).
+		Where("status IN ?", publishedPublishLogStatuses).
+		Where("auto_add_status IN ?", pendingAutoAddStatuses)
+	if trimmed := strings.TrimSpace(nowRFC); trimmed != "" {
+		// MySQL 的 DATETIME 不能和空字符串比较（直接报 value 非法），只判 IS NULL + 时间比较。
+		query = query.Where("(auto_add_next_at IS NULL OR auto_add_next_at <= ?)", trimmed)
+	}
+	if err := query.Order("auto_add_next_at ASC, id ASC").Limit(limit).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// CountAutoAddStatus 统计各加种补偿状态的记录数（列表页顶部统计卡片）。
+// 参数/返回：返回 status → 条数 的映射；error 表示查询失败。
+// 失败场景：DB 未初始化或查询失败返回 error。
+// 副作用：只读 publish_logs。
+func (r *PublishLogRepository) CountAutoAddStatus() (map[string]int64, error) {
+	result := map[string]int64{}
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return result, errors.New("publish log repo is nil")
+	}
+
+	type row struct {
+		Status string `gorm:"column:auto_add_status"`
+		Count  int64  `gorm:"column:cnt"`
+	}
+	rows := make([]row, 0)
+	if err := r.store.DB.Model(&PublishLogEntry{}).
+		Select("auto_add_status, COUNT(*) AS cnt").
+		Where("status IN ?", publishedPublishLogStatuses).
+		Where("auto_add_status != '' AND auto_add_status IS NOT NULL").
+		Group("auto_add_status").
+		Scan(&rows).Error; err != nil {
+		return result, err
+	}
+	for _, item := range rows {
+		result[strings.TrimSpace(item.Status)] = item.Count
+	}
+	return result, nil
+}
+
 // NewPublishLogRepository 创建发种日志仓储实例。
 // 参数/返回：store 为数据库连接容器；返回可复用的仓储对象。
 // 失败场景：无直接失败场景（store 为 nil 时由调用方处理）。
@@ -244,6 +400,11 @@ func (r *PublishLogRepository) Insert(entry *PublishLogEntry) (uint64, error) {
 		entry.CreatedAt = now
 	}
 	entry.UpdatedAt = now
+	// 直接以终态插入（手动发布、补写历史）时，完成时间就是当前时刻。
+	if entry.FinishedAt == nil && IsTerminalPublishLogStatus(entry.Status) {
+		finished := now
+		entry.FinishedAt = &finished
+	}
 
 	if err := r.store.DB.Create(entry).Error; err != nil {
 		return 0, err
@@ -287,6 +448,15 @@ func (r *PublishLogRepository) UpsertByQueueTaskID(entry *PublishLogEntry) error
 		return err
 	}
 
+	// 完成时间只在「这次写的是终态」时刷新；执行中（queued/running）保留上一次的结果时间，
+	// 否则一条失败重试的任务会把上次的完成时间抹成 NULL，报表里就少了那一条。
+	if IsTerminalPublishLogStatus(entry.Status) {
+		finished := now
+		entry.FinishedAt = &finished
+	} else {
+		entry.FinishedAt = existing.FinishedAt
+	}
+
 	updates := map[string]any{
 		"publish_trigger": entry.Trigger,
 		"scene":           entry.Scene,
@@ -307,8 +477,15 @@ func (r *PublishLogRepository) UpsertByQueueTaskID(entry *PublishLogEntry) error
 		"result_url":      entry.ResultURL,
 		"logs":            entry.Logs,
 		"auto_add_result": entry.AutoAddResult,
-		"cost_ms":         entry.CostMS,
-		"updated_at":      entry.UpdatedAt,
+		// 加种补偿状态跟着本次发布结果走：重新发布成功后旧的 failed/abandoned 必须被清掉，
+		// 否则页面上会一直挂着一条「待补偿」记录。
+		"auto_add_status":   strings.TrimSpace(entry.AutoAddStatus),
+		"auto_add_attempts": entry.AutoAddAttempts,
+		"auto_add_error":    strings.TrimSpace(entry.AutoAddError),
+		"auto_add_next_at":  entry.AutoAddNextAt,
+		"cost_ms":           entry.CostMS,
+		"updated_at":        entry.UpdatedAt,
+		"finished_at":       entry.FinishedAt,
 	}
 
 	return r.store.DB.Model(&PublishLogEntry{}).Where("id = ?", existing.ID).Updates(updates).Error
@@ -366,7 +543,60 @@ func (r *PublishLogRepository) UpdateStatusAndLogsByQueueTaskID(queueTaskID int6
 		"logs":       strings.TrimSpace(logs),
 		"updated_at": now,
 	}
+	// 只有终态才写完成时间：队列执行中间态（running/dispatched）不能算「已发布」。
+	if IsTerminalPublishLogStatus(trimmedStatus) {
+		updates["finished_at"] = now
+	}
 	return r.store.DB.Model(&PublishLogEntry{}).Where("id = ?", existing.ID).Updates(updates).Error
+}
+
+// UpdateStatusByQueueTaskIDs 批量更新一组队列任务日志的状态与文本（一次 SQL 完成，避免逐条更新）。
+// 参数/返回：queueTaskIDs 为队列任务主键集合；status/logs 为新状态与日志文本；返回受影响的日志条数。
+// 失败场景：仓储未初始化或更新失败时返回 error；入参为空时直接返回 0。
+// 副作用：更新 publish_logs 中 queue_task_id 命中的行。
+//
+// 只更新已存在的日志行，不插入新行：批量取消是"终止"语义，缺日志的任务不必补一条。
+func (r *PublishLogRepository) UpdateStatusByQueueTaskIDs(queueTaskIDs []int64, status string, logs string) (int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return 0, errors.New("publish log repo is nil")
+	}
+	ids := make([]int64, 0, len(queueTaskIDs))
+	seen := map[int64]struct{}{}
+	for _, id := range queueTaskIDs {
+		if id <= 0 {
+			continue
+		}
+		if _, exists := seen[id]; exists {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	trimmedStatus := strings.TrimSpace(status)
+	if trimmedStatus == "" {
+		trimmedStatus = "unknown"
+	}
+	now := time.Now().Format(publishLogTimeLayout)
+	updates := map[string]any{
+		"status":     trimmedStatus,
+		"logs":       strings.TrimSpace(logs),
+		"updated_at": now,
+	}
+	if IsTerminalPublishLogStatus(trimmedStatus) {
+		// 批量更新只能逐行判断：已经写过完成时间的行保持原值，避免重试后把首次结果时间冲掉。
+		updates["finished_at"] = gorm.Expr("COALESCE(finished_at, ?)", now)
+	}
+	result := r.store.DB.Model(&PublishLogEntry{}).
+		Where("queue_task_id IN ?", ids).
+		Updates(updates)
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
 }
 
 // List 分页查询发种日志。
@@ -412,6 +642,24 @@ func (r *PublishLogRepository) List(query PublishLogQuery) ([]PublishLogEntry, i
 	}
 	if value := strings.TrimSpace(query.TorrentID); value != "" {
 		db = db.Where("torrent_id = ?", value)
+	}
+	if len(query.AutoAddStatuses) > 0 {
+		statuses := make([]string, 0, len(query.AutoAddStatuses))
+		seen := map[string]struct{}{}
+		for _, item := range query.AutoAddStatuses {
+			trimmed := strings.TrimSpace(item)
+			if trimmed == "" {
+				continue
+			}
+			if _, exists := seen[trimmed]; exists {
+				continue
+			}
+			seen[trimmed] = struct{}{}
+			statuses = append(statuses, trimmed)
+		}
+		if len(statuses) > 0 {
+			db = db.Where("auto_add_status IN ?", statuses)
+		}
 	}
 	if value := strings.TrimSpace(query.Search); value != "" {
 		like := "%" + value + "%"

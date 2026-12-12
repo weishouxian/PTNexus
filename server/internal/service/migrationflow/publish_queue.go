@@ -310,6 +310,7 @@ func (s *MigrateService) EnqueuePublishQueue(payload map[string]any) (map[string
 	publishInterval, pacingConcurrency := s.resolvePublishPacing(
 		downloaderID,
 		resolvePayloadPublishIntervalMinutes(payload),
+		resolvePayloadPublishConcurrency(payload),
 	)
 	// 该下载器自己的队列时间轴：新入队的一律排在已有任务之后（不插队）。
 	// 未启用节奏时直接用队尾时间；启用节奏时队尾再顺延一个间隔，按波次错开。
@@ -483,6 +484,10 @@ func (s *MigrateService) EnqueuePublishQueueBatch(payload map[string]any) (map[s
 	// 发布节奏：未显式指定 scheduled_at 时，按各下载器已排入的种子序号分波，写入计划发布时间。
 	// 页面填了「发种间隔时间」>0 时以页面值为准（本次请求内所有下载器共用该间隔）。
 	pacingOverrideMinutes := resolvePayloadPublishIntervalMinutes(payload)
+	pacingOverrideConcurrency := resolvePayloadPublishConcurrency(payload)
+	// queue_pacing=strict：只入队、不抢占当前节奏（自动发种这类后台场景）。
+	// 队列为空时也先顺延一个间隔，保证「整理完只入队、按下载器节奏排队」，而不是入队就被立刻领走。
+	strictPacing := strings.EqualFold(strings.TrimSpace(processingshared.ToString(payload["queue_pacing"], "")), "strict")
 	pacingSequence := map[string]int{}
 	// 每个下载器独立一条队列时间轴：本批次第一波从该下载器现有队尾之后顺延一个间隔。
 	waveBases := map[string]time.Time{}
@@ -602,11 +607,14 @@ func (s *MigrateService) EnqueuePublishQueueBatch(payload map[string]any) (map[s
 		// 启用节奏时再按波次错开计划发布时间。
 		plannedAt := scheduledAt
 		if plannedAt == nil {
-			interval, pacingConcurrency := s.resolvePublishPacing(downloaderID, pacingOverrideMinutes)
+			interval, pacingConcurrency := s.resolvePublishPacing(downloaderID, pacingOverrideMinutes, pacingOverrideConcurrency)
 			base, exists := waveBases[downloaderID]
 			if !exists {
-				base = s.queueAppendBaseTime(downloaderID, now, interval)
+				var occupied int
+				base, occupied = s.publishQueueWaveBase(downloaderID, now, interval, strictPacing, pacingConcurrency)
 				waveBases[downloaderID] = base
+				// 并入了队尾未排满的那一波时，从已占名额继续分波：填满当前波再开新波。
+				pacingSequence[downloaderID] = occupied
 			}
 			if interval > 0 {
 				wave := pacingSequence[downloaderID] / pacingConcurrency
@@ -724,7 +732,7 @@ func (s *MigrateService) EnqueuePublishQueueBatch(payload map[string]any) (map[s
 	message := fmt.Sprintf("已加入下载器发布队列（%d/%d）", queuedCount, len(rawSeeds))
 
 	logx.Infof(publishQueueLogModule, "批量入队完成 group_id=%s trigger=%s target_site=%s requested=%d queued=%d skipped=%d", groupID, publishTrigger, targetSite, len(rawSeeds), queuedCount, skipped)
-	return map[string]any{
+	result := map[string]any{
 		"success":         true,
 		"message":         message,
 		"group_id":        groupID,
@@ -732,7 +740,24 @@ func (s *MigrateService) EnqueuePublishQueueBatch(payload map[string]any) (map[s
 		"requested":       len(rawSeeds),
 		"queued":          queuedCount,
 		"skipped":         skipped,
-	}, 200
+	}
+	// 回传本批任务的实际可执行时间，调用方（自动发种）可据此在日志里写清「排到什么时候发」。
+	if len(createdTasks) > 0 {
+		if planned := firstNonEmptyString(publishQueueTaskPlannedText(createdTasks[0].ScheduledAt), publishQueueTaskPlannedText(createdTasks[0].NextRunAt)); planned != "" {
+			result["scheduled_at"] = planned
+		}
+	}
+	return result, 200
+}
+
+// publishQueueTaskPlannedText 取队列任务计划时间的文本形式（nil 或空值返回空串）。
+// 参数/返回：value 为任务 scheduled_at / next_run_at 指针；返回去空格后的时间文本。
+// 失败场景：无。副作用：无。
+func publishQueueTaskPlannedText(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return strings.TrimSpace(*value)
 }
 
 // EnqueuePublishQueueBatchByNames 根据种子名称批量查找 seed_parameters 并加入发种队列。
@@ -1110,6 +1135,44 @@ func (s *MigrateService) ClearFinishedPublishTasks() (map[string]any, int) {
 		"success": true,
 		"deleted": deleted,
 		"message": message,
+	}, 200
+}
+
+// CancelAllQueuedPublishTasks 取消当前范围内全部待发布任务，供「下载器发布进度」页的一键取消使用。
+// 参数/返回：downloaderIDs 为空表示全部下载器；返回标准响应（含 cancelled 条数）与状态码。
+// 失败场景：队列服务未初始化、查询或更新失败时返回 500。
+// 副作用：把 publish_queue_tasks 的 queued 行改为 cancelled，并同步 publish_logs 的状态。
+//
+// 只处理 queued：dispatched（已派发给执行器）与 running（正在发布）属于在途任务，
+// 批量中断会与发布线程的回写竞争，单条取消仍走 DeleteQueuedPublishTask 的联动路径。
+func (s *MigrateService) CancelAllQueuedPublishTasks(downloaderIDs []string) (map[string]any, int) {
+	if s == nil || s.queueRepo == nil || s.queueRepo.DB() == nil {
+		return map[string]any{"success": false, "message": "队列服务未初始化"}, 500
+	}
+
+	const reason = "已批量取消待发布任务"
+	cancelledIDs, err := s.queueRepo.CancelAllQueuedTasks(downloaderIDs, reason)
+	if err != nil {
+		return map[string]any{"success": false, "message": "取消待发布任务失败: " + err.Error()}, 500
+	}
+
+	if len(cancelledIDs) > 0 && s.publishLogRepo != nil {
+		if _, logErr := s.publishLogRepo.UpdateStatusByQueueTaskIDs(cancelledIDs, repository.PublishQueueStatusCancelled, reason); logErr != nil {
+			logx.Warnf(publishLogModule, "批量取消同步发布日志失败 count=%d err=%v", len(cancelledIDs), logErr)
+		}
+	}
+
+	logx.Infof(publishQueueLogModule, "已批量取消待发布任务 cancelled=%d downloaders=%v", len(cancelledIDs), downloaderIDs)
+
+	count := len(cancelledIDs)
+	message := fmt.Sprintf("已取消 %d 条待发布任务", count)
+	if count == 0 {
+		message = "当前没有待发布任务"
+	}
+	return map[string]any{
+		"success":   true,
+		"cancelled": count,
+		"message":   message,
 	}, 200
 }
 

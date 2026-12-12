@@ -94,7 +94,50 @@ var (
 	reSubtitleDelimiter      = regexp.MustCompile(`[\[\]【】\|\*\/]`)
 	reDescriptionDoubanScore = regexp.MustCompile(`(?i)(?:豆瓣(?:评分|評分|分)?|douban\s*(?:rating|score)?)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*(?:/ ?10|分)?`)
 	reAtmosFromAudio         = regexp.MustCompile(`(?i)(\bAtmos\b|Atmos\d)`)
+	// reDescriptionLanguageLine 匹配正文里的「语言」字段：标准行式（`◎语　　言　汉语普通话`）
+	// 与标记式（`[b]语言[/b]汉语普通话`、`【语言】汉语普通话`）都覆盖。
+	// 取值止于下一个 BBCode 标记或行尾，避免把 `[b]豆瓣链接[/b]` 之类吞进来。
+	reDescriptionLanguageLine = regexp.MustCompile(`(?im)(?:^[◎❁]\s*|\[b\]|【)\s*语\s*言\s*(?:\[/b\]|】)?\s*[:：]?\s*([^\[\r\n【】]+)`)
 )
+
+// extractRawTagsFromDescriptionLanguage 从简介正文的「语言」行提取音轨语种原始标签（不带 tag. 前缀）。
+//
+// 背景：正文写着 `[b]语言[/b]汉语普通话` 时，源站已经明确给出国语线索，
+// 但此前只有「副标题 / MediaInfo 音轨 Language 字段 / 产地兜底」三条来源，
+// 正文这一条被整条忽略——媒体文本不带 Language、产地又推断失败时就会漏打「国语」
+// （2026-12-07 实测 230072 庶女 S01E22）。
+//
+// 参数/返回：description 为声明与正文拼接文本；返回「国语 / 粤语 / 台配」等裸标签（可能为空）。
+// 失败场景：无语言行、或语言值无法识别时返回空切片。
+// 副作用：无。
+func extractRawTagsFromDescriptionLanguage(description string) []string {
+	text := strings.TrimSpace(description)
+	if text == "" {
+		return []string{}
+	}
+	normalized := strings.ReplaceAll(text, "\u3000", " ")
+	match := reDescriptionLanguageLine.FindStringSubmatch(normalized)
+	if len(match) < 2 {
+		return []string{}
+	}
+	value := strings.ToLower(strings.TrimSpace(match[1]))
+	if value == "" {
+		return []string{}
+	}
+
+	tags := make([]string, 0, 2)
+	if lang := detectLanguageFromValue(value); lang != "" && isAudioLanguageTagCandidate(lang) {
+		tags = appendUniqueStringLocal(tags, lang)
+	}
+	// 多语并列（`英语 / 汉语普通话`）时 detectLanguageFromValue 只返回首个命中语种，
+	// 这里再按分隔符逐段扫一遍，避免漏掉中文音轨。
+	for _, part := range splitByCommonDelimiters(value) {
+		if lang := detectLanguageFromValue(part); lang != "" && isAudioLanguageTagCandidate(lang) {
+			tags = appendUniqueStringLocal(tags, lang)
+		}
+	}
+	return tags
+}
 
 // extractRawTagsFromSubtitle 从副标题中提取语言/字幕/特效相关的原始标签（不带 tag. 前缀）。
 // 支持：中字、粤语、国语、台配、特效。
@@ -800,6 +843,11 @@ func ExtractRawTagsFromTitleComponents(components []map[string]any) []string {
 // ExtractRawTagsFromSubtitle 从副标题提取原始标签。
 func ExtractRawTagsFromSubtitle(subtitle string) []string {
 	return extractRawTagsFromSubtitle(subtitle)
+}
+
+// ExtractRawTagsFromDescriptionLanguage 从简介正文的「语言」行提取原始语种标签。
+func ExtractRawTagsFromDescriptionLanguage(description string) []string {
+	return extractRawTagsFromDescriptionLanguage(description)
 }
 
 // ExtractTagsFromDescriptionCategory 从简介类别提取标准 tag.* 标签。

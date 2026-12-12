@@ -40,6 +40,23 @@
             发布下一波
           </el-button>
         </el-tooltip>
+        <el-tooltip
+          content="取消当前范围内所有「待发布」任务（范围＝顶部所选下载器）。已派发和发布中的任务不受影响；只改队列状态，不动下载器里的种子。"
+          placement="bottom"
+          :hide-after="0"
+        >
+          <el-button
+            size="small"
+            type="warning"
+            plain
+            :icon="CircleClose"
+            :loading="cancellingAll"
+            :disabled="cancellingAll || queuedCount === 0"
+            @click="cancelAllWaiting"
+          >
+            取消待发布
+          </el-button>
+        </el-tooltip>
         <span class="refresh-hint">
           {{ autoRefresh ? `${autoRefreshInterval} 秒自动刷新` : '已暂停自动刷新' }}
         </span>
@@ -74,6 +91,7 @@
     </div>
 
     <div class="search-and-controls glass-table">
+      <MobileFilterCollapse>
       <el-input
         v-model="searchQuery"
         placeholder="搜索标题/副标题/种子ID/站点..."
@@ -109,6 +127,8 @@
       >
         <el-option label="一种多站" value="multi_site" />
         <el-option label="一站多种" value="multi_torrent" />
+        <el-option label="自动发种" value="auto_seed" />
+        <el-option label="定时发种" value="scheduled_seeding" />
       </el-select>
 
       <el-input
@@ -129,6 +149,7 @@
 
       <el-button type="primary" plain @click="applyFilters">查询</el-button>
       <el-button type="danger" plain style="margin-left: 8px" @click="clearFilters">清空</el-button>
+      </MobileFilterCollapse>
 
       <div class="pagination-controls" v-if="total > 0">
         <el-pagination
@@ -136,7 +157,9 @@
           v-model:page-size="pageSize"
           :page-sizes="[10, 20, 50, 100]"
           :total="total"
-          layout="total, sizes, prev, pager, next"
+          :layout="paginationLayout"
+          :pager-count="isMobile ? 5 : 7"
+          :small="isMobile"
           background
           @size-change="handleSizeChange"
           @current-change="handleCurrentChange"
@@ -144,7 +167,7 @@
       </div>
     </div>
 
-    <div class="table-container">
+    <div v-if="!isMobile" class="table-container">
       <el-table
         :data="rows"
         row-key="id"
@@ -342,41 +365,143 @@
           </template>
         </el-table-column>
       </el-table>
-
-      <el-dialog
-        v-model="logDialogVisible"
-        :title="`发布日志 · ${currentLogTitle}`"
-        width="720px"
-        append-to-body
-        destroy-on-close
-      >
-        <div v-loading="logLoading" class="publish-log-dialog">
-          <template v-if="currentLog">
-            <div class="publish-log-meta">
-              <span class="meta-item">状态：<el-tag size="small" :type="publishLogStatusType(currentLog.status)">{{ publishLogStatusText(currentLog.status) }}</el-tag></span>
-              <span v-if="currentLog.target_site" class="meta-item">目标站：{{ currentLog.target_site }}</span>
-              <span v-if="currentLog.cost_ms" class="meta-item">耗时：{{ currentLog.cost_ms }} ms</span>
-            </div>
-            <div v-if="currentLog.result_url" class="publish-log-url">
-              详情页：<el-link type="primary" :href="currentLog.result_url" target="_blank" rel="noopener">{{ currentLog.result_url }}</el-link>
-            </div>
-            <pre class="publish-log-content">{{ currentLog.logs || '（无日志内容）' }}</pre>
-          </template>
-          <el-empty v-else description="暂无发布日志（该任务尚未执行或日志未生成）" :image-size="80" />
-        </div>
-      </el-dialog>
     </div>
+
+    <!-- 手机端：队列任务渲染成卡片，桌面端用上面的表格 -->
+    <div v-else v-loading="loading" class="mobile-task-list pt-mobile-cards">
+      <div v-for="row in rows" :key="row.id" class="pt-m-card">
+        <div class="pt-m-card__head">
+          <div class="pt-m-card__head-main">
+            <div class="card-title-block">
+              <div v-if="row.subtitle" class="pt-m-card__sub">{{ row.subtitle }}</div>
+              <div class="pt-m-card__title">{{ row.title || '(未获取到标题)' }}</div>
+            </div>
+          </div>
+          <el-tag
+            :type="taskStatusTagType(row.status)"
+            size="small"
+            :class="{ 'status-tag-exists': row.status === 'exists' }"
+          >
+            {{ formatTaskStatus(row.status) }}
+          </el-tag>
+        </div>
+
+        <div class="pt-m-card__tags">
+          <el-tag size="small" effect="plain">
+            {{ row.source_site ? `${row.source_site} → ${row.target_site}` : row.target_site || '-' }}
+          </el-tag>
+          <el-tag v-if="row.size_formatted" size="small" type="info" effect="plain">
+            {{ row.size_formatted }}
+          </el-tag>
+          <el-tag size="small" :style="downloaderTagStyle(row.downloader_id)">
+            {{ formatDownloader(row.downloader_id) }}
+          </el-tag>
+          <el-tag v-if="Number(row.attempt_count || 0) > 0" size="small" type="warning" effect="plain">
+            重试 {{ row.attempt_count }} 次
+          </el-tag>
+        </div>
+
+        <div class="pt-m-card__rows">
+          <div v-if="row.torrent_id" class="pt-m-card__row">
+            <span class="pt-m-card__label">种子 ID</span>
+            <span class="pt-m-card__value">{{ row.torrent_id }}</span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">入队时间</span>
+            <span class="pt-m-card__value">{{ formatDateTimeOneLine(row.created_at) }}</span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">预计发布</span>
+            <span class="pt-m-card__value">
+              {{ formatDateTimeOneLine(row.effective_scheduled_at) }}
+              <span v-if="plannedTimeHint(row)" class="cell-hint">（{{ plannedTimeHint(row) }}）</span>
+            </span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">实际发布</span>
+            <span class="pt-m-card__value">
+              {{ formatDateTimeOneLine(row.started_at) }}
+              <span v-if="actualTimeHint(row)" class="cell-hint">（{{ actualTimeHint(row) }}）</span>
+            </span>
+          </div>
+          <div v-if="rowFailureReason(row)" class="pt-m-card__row">
+            <span class="pt-m-card__label">失败原因</span>
+            <span class="pt-m-card__value failure-reason">{{ rowFailureReason(row) }}</span>
+          </div>
+        </div>
+
+        <div class="pt-m-card__actions">
+          <el-button
+            size="small"
+            type="success"
+            :disabled="!isRowActionable(row)"
+            :loading="publishingTaskId === Number(row.id)"
+            @click="publishNow(row)"
+          >
+            立即发布
+          </el-button>
+          <el-button size="small" type="primary" :disabled="!row.id" @click="openPublishLogs(row)">
+            日志
+          </el-button>
+          <el-button
+            size="small"
+            type="danger"
+            :disabled="!isRowActionable(row)"
+            @click="cancelTask(row)"
+          >
+            取消
+          </el-button>
+        </div>
+      </div>
+      <div v-if="!loading && rows.length === 0" class="pt-m-card__empty">
+        当前筛选下暂无下载器发布队列任务
+      </div>
+    </div>
+
+    <!-- 日志弹窗放在表格/卡片之外：它 append-to-body，且不能跟着 v-if 分支一起被卸载 -->
+    <el-dialog
+      v-model="logDialogVisible"
+      :title="`发布日志 · ${currentLogTitle}`"
+      width="720px"
+      append-to-body
+      destroy-on-close
+    >
+      <div v-loading="logLoading" class="publish-log-dialog">
+        <template v-if="currentLog">
+          <div class="publish-log-meta">
+            <span class="meta-item"
+              >状态：<el-tag size="small" :type="publishLogStatusType(currentLog.status)">{{
+                publishLogStatusText(currentLog.status)
+              }}</el-tag></span
+            >
+            <span v-if="currentLog.target_site" class="meta-item"
+              >目标站：{{ currentLog.target_site }}</span
+            >
+            <span v-if="currentLog.cost_ms" class="meta-item">耗时：{{ currentLog.cost_ms }} ms</span>
+          </div>
+          <div v-if="currentLog.result_url" class="publish-log-url">
+            详情页：<el-link type="primary" :href="currentLog.result_url" target="_blank" rel="noopener">{{
+              currentLog.result_url
+            }}</el-link>
+          </div>
+          <pre class="publish-log-content">{{ currentLog.logs || '（无日志内容）' }}</pre>
+        </template>
+        <el-empty v-else description="暂无发布日志（该任务尚未执行或日志未生成）" :image-size="80" />
+      </div>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { ElMessageBox } from 'element-plus'
-import { Refresh, Promotion, Delete } from '@element-plus/icons-vue'
+import { Refresh, Promotion, Delete, CircleClose } from '@element-plus/icons-vue'
 import axios from 'axios'
 import { useGlobalDownloaderStore } from '@/stores/globalDownloader'
 import type { Downloader } from '@/types'
 import { ElMessage } from '@/utils/uiNotify'
+import { useIsMobile } from '@/utils/useIsMobile'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 
 type QueueTaskRow = {
   id: number
@@ -437,11 +562,19 @@ const promotingWave = ref(false)
 const publishingTaskId = ref(0)
 // clearing 表示「清空记录」请求进行中，避免重复点击。
 const clearing = ref(false)
+// cancellingAll 表示「取消待发布」请求进行中，避免重复点击。
+const cancellingAll = ref(false)
 
 const rows = ref<QueueTaskRow[]>([])
 const total = ref(0)
 const currentPage = ref(1)
 const pageSize = ref(20)
+
+/** 手机端分页去掉「总条数 / 每页条数」，只留翻页 */
+const isMobile = useIsMobile()
+const paginationLayout = computed(() =>
+  isMobile.value ? 'prev, pager, next' : 'total, sizes, prev, pager, next',
+)
 
 const searchQuery = ref('')
 const statusFilter = ref<string[]>([])
@@ -505,6 +638,10 @@ const finishedCount = computed(() => {
   const counts = statusCounts.value
   return counts.success + counts.exists + counts.failed + counts.cancelled
 })
+
+// queuedCount 是「取消待发布」能取消的行数：只统计 queued。
+// dispatched（已派发给执行器）与 running（正在发布）属于在途任务，批量取消不中断它们。
+const queuedCount = computed(() => statusCounts.value.queued)
 
 const isStatusActive = (key: string) =>
   key === '' ? statusFilter.value.length === 0 : statusFilter.value.includes(key)
@@ -586,6 +723,9 @@ const formatDateTimeTwoLines = (raw?: string | null) => {
 
   return trimmed
 }
+
+/** 卡片里时间压成一行，表格那套两行文本会把卡片撑高 */
+const formatDateTimeOneLine = (raw?: string | null) => formatDateTimeTwoLines(raw).replace(/\n/g, ' ')
 
 const shortTime = (raw?: string | null) => {
   const trimmed = (raw || '').trim()
@@ -824,6 +964,51 @@ const clearFinishedTasks = async () => {
     ElMessage.error(resolveRequestError(e, '清空发布记录失败'))
   } finally {
     clearing.value = false
+  }
+}
+
+// cancelAllWaiting 把当前下载器范围内所有 queued 任务批量取消，供「取消待发布」按钮使用。
+// 与「清空记录」互补：清空删的是已结束的行，这里终止的是还没发出去的行。
+const cancelAllWaiting = async () => {
+  if (cancellingAll.value) return
+  const scopeHint = queuedCount.value > 0 ? `（当前筛选范围内 ${queuedCount.value} 条）` : ''
+  try {
+    await ElMessageBox.confirm(
+      `将把全部待发布任务标记为已取消${scopeHint}。已派发和发布中的任务不受影响，下载器里的种子也不会被删除，取消后不可恢复。`,
+      '取消待发布',
+      {
+        type: 'warning',
+        confirmButtonText: '确认取消',
+        cancelButtonText: '返回',
+        confirmButtonClass: 'el-button--warning',
+        distinguishCancelAndClose: true,
+      },
+    )
+  } catch {
+    return
+  }
+
+  cancellingAll.value = true
+  try {
+    const response = await axios.post('/api/migrate/publish_queue/cancel_all', {
+      downloader_ids: resolveDownloaderScope(),
+    })
+    const data = response.data || {}
+    if (data.success === false) {
+      throw new Error(data.message || '取消待发布失败')
+    }
+
+    const cancelled = Number(data.cancelled || 0)
+    if (cancelled > 0) {
+      ElMessage.success(data.message || `已取消 ${cancelled} 条待发布任务`)
+    } else {
+      ElMessage.info(data.message || '当前没有待发布任务')
+    }
+    await fetchTasks()
+  } catch (e) {
+    ElMessage.error(resolveRequestError(e, '取消待发布失败'))
+  } finally {
+    cancellingAll.value = false
   }
 }
 
@@ -1297,6 +1482,42 @@ watch([autoRefresh, autoRefreshInterval], () => {
 
   .pagination-controls {
     justify-content: flex-start;
+  }
+}
+
+/* 手机卡片列表：接替表格占满剩余高度，自己内部滚动 */
+.mobile-task-list {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.card-title-block {
+  min-width: 0;
+}
+
+@media (max-width: 768px) {
+  .mobile-task-list {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 概览区的操作按钮在手机上换行排，否则会顶出视口 */
+  .overview-actions {
+    flex-wrap: wrap;
+    gap: 8px;
+    width: 100%;
+  }
+
+  .refresh-hint {
+    flex: 1 1 100%;
+  }
+
+  /* 卡片里失败原因折两行，表格那套单行省略会截得看不见 */
+  .mobile-task-list .failure-reason {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
   }
 }
 

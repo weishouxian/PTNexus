@@ -18,11 +18,15 @@ var ErrInvalidPublishRange = errors.New("发布数查询参数不合法")
 // 发布成功 / 已存在 / 失败条数。
 //
 // 数据链条：
-//  1. 结算：把 publish_logs 按「日期 + 目标站点 + 状态」聚合，写进 publish_stats_daily（每个站点每天一行）；
+//  1. 结算：把 publish_logs 按「完成日期 + 目标站点 + 状态」聚合，写进 publish_stats_daily（每个站点每天一行）；
 //  2. 查询：报表页只读这张表，按区间求和后按站点输出，不再每次扫日志表。
 //
-// 结算策略：只补「表里还没有的日期」和「今天」（今天的数据仍在增长）。
-// 这样首次查「全部时间」会把历史补齐，之后每次查询只重算当天，成本很低。
+// 归日口径：用 publish_logs.finished_at（出结果的时刻），不是 created_at（入队时刻）。
+// 定时发种会一次性入队几十上百条任务再按间隔慢慢发，按入队时间归日会让「今天的发布」全算到昨天。
+//
+// 结算策略：补「表里还没有的日期」+「今天」+「最近 publishResettleWindowDays 天」。
+// 这样首次查「全部时间」会把历史补齐，之后每次查询只重算最近一周，成本很低；
+// 重算窗口是为了兜住「队列里迟到的完成记录」——它们落地那天可能已经结算过了。
 
 const (
 	// PublishRangeAll 是 from 的特殊值：从 publish_logs 最早一条统计记录开始。
@@ -32,9 +36,16 @@ const (
 	publishMaxRangeDays = 3660
 	// publishDefaultRangeDays 是未传 from/to 时的默认跨度（近 30 天，含今天）。
 	publishDefaultRangeDays = 30
+	// publishResettleWindowDays 是「每次查询都重算」的最近天数。
+	//
+	// 发布记录按「完成时间」归日，而队列任务是提前入队的：一条昨天入队的任务可能在今天才发完，
+	// 于是它会被记到今天。如果某个日期结算过就永不重算，这些「迟到完成」的记录会永久丢失
+	// （2026-12-08 实测：当天 17 条成功、94 条仍在排队，全部挂在 12-07 的入队时间上）。
+	// 重算窗口保证它们落地后至少在一周内被补算进去。
+	publishResettleWindowDays = 7
 
 	publishDateLayout = "2006-01-02"
-	// publishDayStart/publishDayEnd 把自然日扩成闭区间时间点，用于和 created_at 比较。
+	// publishDayStart/publishDayEnd 把自然日扩成闭区间时间点，用于和「完成时间」比较。
 	publishDayStart = " 00:00:00"
 	publishDayEnd   = " 23:59:59"
 
@@ -212,7 +223,8 @@ func newPublishMonthStats(axis []string) []PublishSiteMonthStat {
 	return stats
 }
 
-// settlePublishStats 把 [start, end] 内缺失的日期（以及今天）从 publish_logs 重新聚合进 publish_stats_daily。
+// settlePublishStats 把 [start, end] 内缺失的日期（以及今天、最近 publishResettleWindowDays 天）
+// 从 publish_logs 重新聚合进 publish_stats_daily。
 // 参数/返回：start/end 为自然日；返回结算错误。
 // 失败场景：读写数据库失败。
 // 副作用：删除并重写这些日期的 publish_stats_daily 行。
@@ -229,15 +241,21 @@ func (s *Service) settlePublishStats(start, end time.Time) error {
 
 	now := time.Now().In(repository.DatabaseTimeZone)
 	todayKey := now.Format(publishDateLayout)
+	// 重算窗口起点：窗口内的日期即使已经结算过也要按最新日志重算一次。
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location())
+	windowStart := today.AddDate(0, 0, -(publishResettleWindowDays - 1))
 
 	needed := make([]string, 0, 32)
 	neededSet := make(map[string]struct{}, 32)
 	for cursor := start; !cursor.After(end); cursor = cursor.AddDate(0, 0, 1) {
 		key := cursor.Format(publishDateLayout)
-		if _, ok := settled[key]; !ok || key == todayKey {
-			needed = append(needed, key)
-			neededSet[key] = struct{}{}
+		_, alreadySettled := settled[key]
+		// 已结算的日期里，只有「今天」和「窗口内」需要重算。
+		if alreadySettled && key != todayKey && cursor.Before(windowStart) {
+			continue
 		}
+		needed = append(needed, key)
+		neededSet[key] = struct{}{}
 	}
 	if len(needed) == 0 {
 		return nil

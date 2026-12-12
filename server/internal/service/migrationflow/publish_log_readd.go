@@ -78,6 +78,17 @@ func (s *MigrateService) ReAddPublishLogToDownloader(payload map[string]any) (ma
 	if addResult == nil {
 		return map[string]any{"success": false, "message": "重新添加到下载器失败"}, 500
 	}
+	effectiveDownloaderID := strings.TrimSpace(processingshared.ToString(addResult["downloader_id"], ""))
+
+	// 补偿状态先落库：addStatus >= 400 会提前 return，放后面就漏更新了。
+	// 不更新 attempts（那是自动补偿的次数，手动重试不该消耗它）。
+	if entry != nil && entry.ID > 0 {
+		compensationStatus, compensationError, nextAt := resolveAutoAddStateFromReAdd(addResult)
+		if stateErr := s.publishLogRepo.UpdateAutoAddStateByID(entry.ID, compensationStatus, compensationError, nextAt, 0, false); stateErr != nil {
+			logx.Warnf(publishLogReAddDownloaderModule, "回写加种补偿状态失败 log_id=%d err=%v", entry.ID, stateErr)
+		}
+	}
+
 	if addStatus >= 400 {
 		message := strings.TrimSpace(processingshared.ToString(addResult["message"], ""))
 		if message == "" {
@@ -88,7 +99,6 @@ func (s *MigrateService) ReAddPublishLogToDownloader(payload map[string]any) (ma
 
 	// 无论成功还是被预检查拦下（limit_reached），都回写最新结果，
 	// 否则页面刷新后会继续显示上一次的失败原因。
-	effectiveDownloaderID := strings.TrimSpace(processingshared.ToString(addResult["downloader_id"], ""))
 	if entry != nil && entry.ID > 0 {
 		if encoded, marshalErr := json.Marshal(addResult); marshalErr == nil {
 			if updateErr := s.publishLogRepo.UpdateDownloaderResultByID(entry.ID, effectiveDownloaderID, string(encoded)); updateErr != nil {

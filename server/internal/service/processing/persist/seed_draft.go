@@ -372,6 +372,8 @@ func (d *SeedDraft) CompleteAndMapTags(siteIdentifier string, formatIsBDInfo boo
 	rawTagCandidates = append(rawTagCandidates, d.RawTags...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromTitleComponents(d.TitleComponents)...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromSubtitle(d.Subtitle)...)
+	// 正文「语言」行是源站明确给出的音轨语种线索（`[b]语言[/b]汉语普通话`），与副标题同等对待。
+	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromDescriptionLanguage(descriptionForTags)...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractTagsFromDescriptionCategory(descriptionForTags)...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractTagsFromDescriptionScore(descriptionForTags)...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromMediaText(d.Mediainfo, formatIsBDInfo)...)

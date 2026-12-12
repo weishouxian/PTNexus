@@ -85,6 +85,45 @@ type Service struct {
 	// wakeCh 用于规则增删改后唤醒调度器立即重算轮询间隔，避免改完频率还要等满上一轮。
 	wakeCh chan struct{}
 	once   sync.Once
+
+	// retentionLogSeen 记录「保种跳过」日志的最近写入时间，键为 item_id + 原因。
+	// 保种清理每轮 tick 都会扫一遍候选，逐条写库会很快把 2 万条的日志表刷满，因此同一条目同一原因按冷却期去重。
+	retentionLogMu   sync.Mutex
+	retentionLogSeen map[string]time.Time
+
+	// seriesPackGuardFn 判断待删的种子是否已被某个合集资源覆盖。
+	// 由 bootstrap 注入「一种多站」的检查能力，避免 autoseed 直接依赖 torrentdata 包。
+	// 为 nil 时不做保护（保持旧行为）。
+	seriesPackGuardFn SeriesPackGuardFn
+}
+
+// SeriesPackGuardFn 判断给定种子是否已被合集资源覆盖。
+// 参数/返回：hashes 为待删种子 infohash；返回 (是否被覆盖, 可直接展示的原因)。实现方不应 panic。
+// 失败场景：实现方查不到数据时返回 false（不保护）。
+type SeriesPackGuardFn func(hashes []string) (bool, string)
+
+// SetSeriesPackGuard 注入合集覆盖检查能力。
+// 参数/返回：fn 为检查函数，传 nil 表示关闭保护。
+// 失败场景：服务为 nil 时静默返回。
+// 副作用：修改服务内部字段，应在启动阶段调用一次。
+func (s *Service) SetSeriesPackGuard(fn SeriesPackGuardFn) {
+	if s == nil {
+		return
+	}
+	s.seriesPackGuardFn = fn
+}
+
+// seriesPackBlockedError 表示保种到期删除被「已有合集资源」拦下。
+// 与普通删除失败区分：这是跳过而非失败，不应走入「删除失败下轮重试」分支。
+type seriesPackBlockedError struct {
+	reason string
+}
+
+func (e *seriesPackBlockedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.reason
 }
 
 // NewService 创建自动发种服务实例。
@@ -312,6 +351,8 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 			}
 			_ = s.repo.MarkRulePulled(rule.ID, next, reason, enabled)
 			logx.Warnf(moduleAutoSeed, "规则跳过 rule_id=%d reason=%s free_bytes=%d threshold_bytes=%d", rule.ID, reason, freeBytes, spaceThreshold)
+			s.appendRuleLog(rule, nil, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusFailed,
+				fmt.Sprintf("RSS 拉取跳过（规则「%s」）：%s", rule.Name, reason))
 			return
 		}
 	}
@@ -320,8 +361,14 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 	if err != nil {
 		_ = s.repo.MarkRulePulled(rule.ID, next, "RSS 拉取失败: "+err.Error(), rule.Enabled)
 		logx.Warnf(moduleAutoSeed, "RSS 拉取失败 rule_id=%d err=%v", rule.ID, err)
+		s.appendRuleLog(rule, nil, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusFailed,
+			fmt.Sprintf("RSS 拉取失败（规则「%s」）：%v", rule.Name, err))
 		return
 	}
+
+	// 本轮统计：写进一条「RSS 拉取完成」汇总日志，便于在自动发种日志里追踪规则运行情况。
+	// 新增/推送/跳过都按条目计数；同一条目被规则反复判为跳过只计一次（本轮出现一次计一次）。
+	newCount, pushedCount, skippedCount, failedCount := 0, 0, 0, 0
 
 	// spaceStopReason 非空表示本轮因空间跌破下限提前收工，需要写回规则状态供界面展示。
 	spaceStopReason := ""
@@ -332,18 +379,26 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 			item.Status = repository.AutoSeedItemStatusRejected
 			item.RejectReason = reason
 			_, _, _ = s.repo.UpsertItem(item)
+			skippedCount++
 			continue
 		}
 		created, isNew, err := s.repo.UpsertItem(item)
 		if err != nil {
 			logx.Warnf(moduleAutoSeed, "写入 RSS 记录失败 rule_id=%d name=%s err=%v", rule.ID, item.Name, err)
+			failedCount++
+			s.appendRuleLog(rule, item, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusFailed,
+				fmt.Sprintf("写入 RSS 记录失败：%s", err.Error()))
 			continue
 		}
 		if created == nil {
 			continue
 		}
+		if isNew {
+			newCount++
+		}
 		if !isNew {
 			if !shouldRetryAutoSeedItem(created) {
+				skippedCount++
 				continue
 			}
 			previousReason := created.RejectReason
@@ -359,10 +414,14 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 		fetchResult, fetchReason := s.fetchItemDetails(created)
 		if fetchReason != "" {
 			_ = s.repo.MarkItemRejected(created.ID, fetchReason)
+			failedCount++
+			s.appendRuleLog(rule, created, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusFailed,
+				fmt.Sprintf("抓取详情失败：%s", fetchReason))
 			continue
 		}
 		if reason := rejectReason(rule, created); reason != "" {
 			_ = s.repo.MarkItemRejected(created.ID, reason)
+			skippedCount++
 			continue
 		}
 		skipChecking := false
@@ -383,10 +442,16 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 		}
 		if addErr != nil {
 			_ = s.repo.MarkItemRejected(created.ID, "推送下载器失败: "+addErr.Error())
+			failedCount++
+			s.appendRuleLog(rule, created, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusFailed,
+				fmt.Sprintf("推送下载器失败：%s", addErr.Error()))
 			continue
 		}
 		hash := firstNonEmpty(toString(fetchResult["hash"], ""), s.findDownloaderHash(downloader, created.Name))
 		_ = s.repo.MarkItemPushed(created.ID, firstNonEmpty(created.DownloaderID, item.DownloaderID), hash, "")
+		pushedCount++
+		s.appendRuleLog(rule, created, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusSuccess,
+			fmt.Sprintf("已加入下载器「%s」", downloader.Name))
 
 		// 一轮可能连续添加多条，按 RSS 给出的体积估算扣减，避免一口气吃到阈值以下。
 		// 体积未知（0）时无法估算，只能依赖下一轮开始时重新探测。
@@ -395,9 +460,25 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 			if freeBytes < spaceThreshold {
 				spaceStopReason = fmt.Sprintf("下载器剩余空间将低于最低 %dGB，本轮已停止继续添加", downloader.MinFreeSpaceGB)
 				logx.Warnf(moduleAutoSeed, "剩余空间低于下限，停止本轮添加 rule_id=%d downloader_id=%s est_free_bytes=%d threshold_bytes=%d", rule.ID, downloader.ID, freeBytes, spaceThreshold)
+				s.appendRuleLog(rule, nil, repository.AutoSeedLogStagePull, repository.AutoSeedLogStatusFailed,
+					fmt.Sprintf("RSS 拉取提前收工（规则「%s」）：%s", rule.Name, spaceStopReason))
 				break
 			}
 		}
+	}
+
+	// 汇总日志：每轮拉取都留痕（仅当 RSS 有内容时），便于在日志页签确认规则确实在跑。
+	// 没有条目时不写，避免规则每 30 分钟刷一条空记录。
+	if len(entries) > 0 {
+		status := repository.AutoSeedLogStatusInfo
+		if failedCount > 0 {
+			status = repository.AutoSeedLogStatusFailed
+		} else if pushedCount > 0 {
+			status = repository.AutoSeedLogStatusSuccess
+		}
+		s.appendRuleLog(rule, nil, repository.AutoSeedLogStagePull, status,
+			fmt.Sprintf("RSS 拉取完成（规则「%s」·%s）：共 %d 条，新增 %d 条，推送 %d 条，跳过 %d 条，失败 %d 条",
+				rule.Name, downloader.Name, len(entries), newCount, pushedCount, skippedCount, failedCount))
 	}
 
 	_ = s.repo.MarkRulePulled(rule.ID, next, spaceStopReason, rule.Enabled)
@@ -526,25 +607,17 @@ func (s *Service) autoOrganizeAndPublish(item repository.AutoSeedItem) {
 	siteName := firstNonEmpty(item.SiteName, item.SourceSite, rule.SourceSite)
 	// 发布前补齐 mediainfo / ptgen 并重算标题（每一步都会写「获取成功/失败」日志）。
 	// 放在截图之前：标题重建依赖 mediainfo，ptgen 数据也会被简介正文使用。
-	s.prepareItemForPublish(&item, siteName)
-	if s.shouldRefreshAutoSeedScreenshots(item, siteName) {
-		if err := s.refreshAutoSeedScreenshots(item, siteName); err != nil {
-			s.appendLog(&item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusFailed,
-				autoSeedResourceLabel(&item)+" 资源截图获取失败："+err.Error())
-			reason := "自动发种未执行：截图自动生成失败: " + err.Error()
-			s.markPublishRetry(item, reason)
-			logx.Warnf(moduleAutoSeed, "自动发种随机截图刷新失败 item_id=%d rule_id=%d site=%s err=%v", item.ID, rule.ID, siteName, err)
-			return
-		}
-		s.appendLog(&item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
-			autoSeedResourceLabel(&item)+" 资源截图获取成功")
-	} else if s.autoSeedScreenshotsPresent(item, siteName) {
-		// 已有可用截图、本次不重建时也记一条，避免日志页里「截图」阶段整段缺失。
-		s.appendLog(&item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
-			autoSeedResourceLabel(&item)+" 资源截图获取成功（已入库）")
+	// forceMediaRefresh（规则级）开启时无视库里已有数据，强制重取素材。
+	forceMediaRefresh := rule.ForceMediaRefresh
+	s.prepareItemForPublish(&item, siteName, forceMediaRefresh)
+	if err := s.applyAutoSeedScreenshotsBeforePublish(&item, rule.ID, siteName, forceMediaRefresh, true); err != nil {
+		reason := "自动发种未执行：截图自动生成失败: " + err.Error()
+		s.markPublishRetry(item, reason)
+		logx.Warnf(moduleAutoSeed, "自动发种随机截图刷新失败 item_id=%d rule_id=%d site=%s err=%v", item.ID, rule.ID, siteName, err)
+		return
 	}
 	// recordRetry=false：失败由本函数统一按退避策略记录，避免与 PublishItems 内部重复计数。
-	if _, err := s.publishItems([]int64{item.ID}, targetSites, false); err != nil {
+	if _, err := s.publishItems([]int64{item.ID}, targetSites, false, false); err != nil {
 		reason := "自动发种未执行：发布入队失败: " + err.Error()
 		s.markPublishRetry(item, reason)
 		logx.Warnf(moduleAutoSeed, "自动发种入队失败 item_id=%d rule_id=%d err=%v", item.ID, rule.ID, err)
@@ -623,35 +696,161 @@ func (s *Service) resolveRuleRetentionMinutes(ruleID int64) int {
 }
 
 // shouldRefreshAutoSeedScreenshots 判断自动发种入队前是否需要强制重建正式截图。
-// 参数/返回：item 为自动发种记录，siteName 为源站；返回 true 表示需要随机生成 3 张正式截图。
+// 参数/返回：item 为自动发种记录，siteName 为源站，force 为规则级「强制刷新素材」开关；
+// 返回 true 表示需要随机生成正式截图。
 // 失败场景：种子参数读取失败时仅记录日志并跳过强制刷新，由后续发布流程继续处理。
 // 副作用：会读取 seed_parameters 中的截图与人工确认状态。
 //
 // 本次流程已刷过截图（item.ScreenshotsRefreshed）时直接返回 false：
 // NovaHD/DStudio 源站恒为 true，若发布入队失败后每 30 秒重试一次，会无限生成并上传截图。
-func (s *Service) shouldRefreshAutoSeedScreenshots(item repository.AutoSeedItem, siteName string) bool {
+func (s *Service) shouldRefreshAutoSeedScreenshots(
+	item repository.AutoSeedItem,
+	siteName string,
+	force bool,
+) bool {
+	return s.decideAutoSeedScreenshotRefresh(item, siteName, force) != autoSeedScreenshotSkip
+}
+
+// autoSeedScreenshotRefreshMode 描述「发布前是否重新截图」以及失败后的处理方式。
+//
+// 之所以要区分「必须成功」和「可以回退」，是因为两者的失败后果不同：
+//   - 库里根本没有截图（或规则显式要求强制刷新）时，重截失败就意味着没有可用截图，
+//     只能中止本次发布并退避重试；
+//   - 库里已有源站自带截图（如天空的 img.hdsky.me）时，重截只是「升级成自己的图床」，
+//     失败仍可沿用原图发布 —— 不能因为一次截图失败就把种子卡住。
+type autoSeedScreenshotRefreshMode int
+
+const (
+	// autoSeedScreenshotSkip 复用库里已有且可用的截图，不重新生成。
+	autoSeedScreenshotSkip autoSeedScreenshotRefreshMode = iota
+	// autoSeedScreenshotUpgrade 库里是外部（源站）图床的截图：重新截图替换，失败可回退继续发布。
+	autoSeedScreenshotUpgrade
+	// autoSeedScreenshotRequired 无可用截图或规则强制刷新：必须重截成功，否则中止发布并重试。
+	autoSeedScreenshotRequired
+)
+
+// decideAutoSeedScreenshotRefresh 决定发布前如何处理截图。
+// 参数/返回：item 为自动发种记录；siteName 为源站名称；force 为规则级「强制刷新素材」开关；
+// 返回三态决策（跳过 / 升级替换 / 必须重截）。
+// 失败场景：种子参数读取失败时仅记录日志并按跳过处理，由后续发布流程沿用库内数据。
+// 副作用：只读 seed_parameters。
+//
+// 判定顺序（越靠前越强）：
+//  1. 本轮已刷过（item.ScreenshotsRefreshed）→ 跳过，避免发布重试时无限上传截图；
+//  2. 规则强制刷新、或源站恒刷（NovaHD / DStudio）→ 必须重截；
+//  3. 库里没有截图 → 必须重截；
+//  4. 截图为源站外部图床、或截图待人工确认 → 升级重截（失败可回退）。
+func (s *Service) decideAutoSeedScreenshotRefresh(
+	item repository.AutoSeedItem,
+	siteName string,
+	force bool,
+) autoSeedScreenshotRefreshMode {
 	if item.ScreenshotsRefreshed {
-		return false
+		return autoSeedScreenshotSkip
 	}
-	if isAutoSeedAlwaysRefreshScreenshotSource(siteName) {
-		return true
+	if force || isAutoSeedAlwaysRefreshScreenshotSource(siteName) {
+		return autoSeedScreenshotRequired
 	}
 	if s == nil || s.repo == nil {
-		return false
+		return autoSeedScreenshotSkip
 	}
 	torrentID := strings.TrimSpace(item.TorrentID)
 	if torrentID == "" {
 		torrentID = inferTorrentID(item)
 	}
 	if torrentID == "" || strings.TrimSpace(siteName) == "" {
-		return false
+		return autoSeedScreenshotSkip
 	}
 	row, err := s.repo.GetSeedParameter(torrentID, siteName)
 	if err != nil {
 		logx.Warnf(moduleAutoSeed, "读取自动发种截图状态失败 item_id=%d torrent_id=%s site=%s err=%v", item.ID, torrentID, siteName, err)
-		return false
+		return autoSeedScreenshotSkip
 	}
-	return needsRefreshAutoSeedScreenshotsFromSeedRow(siteName, row)
+	return autoSeedScreenshotRefreshModeFromSeedRow(siteName, row, s.rootConfig())
+}
+
+// autoSeedScreenshotRefreshModeFromSeedRow 依据种子参数行判定截图刷新方式。
+// 参数/返回：siteName 为源站名称；row 为 seed_parameters 行；rootConfig 提供自有图床域名；
+// 返回三态决策。
+// 失败场景：无（纯函数）。
+// 副作用：无。
+func autoSeedScreenshotRefreshModeFromSeedRow(siteName string, row map[string]any, rootConfig map[string]any) autoSeedScreenshotRefreshMode {
+	if isAutoSeedAlwaysRefreshScreenshotSource(siteName) {
+		return autoSeedScreenshotRequired
+	}
+	screenshots := strings.TrimSpace(toString(row["screenshots"], ""))
+	if screenshots == "" {
+		return autoSeedScreenshotRequired
+	}
+	status := processingshared.NormalizeScreenshotReviewStatus(
+		toString(row["screenshot_review_status"], processingshared.ScreenshotReviewStatusNone),
+	)
+	if processingshared.NeedsScreenshotManualReview(status) {
+		return autoSeedScreenshotUpgrade
+	}
+	// 源站自带的截图落在它自己的图床（如 img.hdsky.me），发到目标站常因防盗链裂图，
+	// 且明显不是我们截的 —— 这种情况也重新截图，失败则沿用原图。
+	if !processingrepair.ScreenshotsFromOwnImageHost(screenshots, rootConfig) {
+		return autoSeedScreenshotUpgrade
+	}
+	return autoSeedScreenshotSkip
+}
+
+// applyAutoSeedScreenshotsBeforePublish 按三态决策处理发布前截图，并写「获取成功/失败」日志。
+// 参数/返回：item 为自动发种记录（日志与刷新标记都写这条记录）；ruleID 仅用于日志；siteName 为源站；
+// force 为规则级「强制刷新素材」开关；blocking 为 true 时「必须重截」失败会返回错误并阻止发布；
+// 手动发布传 false —— 附属素材失败不应该让用户点的「发布」直接失败。
+// 返回 error 仅在 blocking=true 且必须重截失败时非空。
+// 失败场景：必须重截且生成/上传失败（blocking=true 时）；升级重截失败只记日志。
+// 副作用：可能生成并上传截图，写回 seed_parameters 并标记 item.ScreenshotsRefreshed。
+func (s *Service) applyAutoSeedScreenshotsBeforePublish(
+	item *repository.AutoSeedItem,
+	ruleID int64,
+	siteName string,
+	force bool,
+	blocking bool,
+) error {
+	if item == nil {
+		return nil
+	}
+	label := autoSeedResourceLabel(item)
+	mode := s.decideAutoSeedScreenshotRefresh(*item, siteName, force)
+	switch mode {
+	case autoSeedScreenshotSkip:
+		if s.autoSeedScreenshotsPresent(*item, siteName) {
+			// 已有可用截图、本次不重建时也记一条，避免日志页里「截图」阶段整段缺失。
+			s.appendLog(item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
+				label+" 资源截图获取成功（已入库）")
+		}
+		return nil
+	case autoSeedScreenshotUpgrade:
+		if err := s.refreshAutoSeedScreenshots(*item, siteName); err != nil {
+			s.appendLog(item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusFailed,
+				label+" 资源截图获取失败："+err.Error()+"（沿用源站截图继续发布）")
+			logx.Warnf(moduleAutoSeed, "自动发种截图升级失败，沿用源站截图 item_id=%d rule_id=%d site=%s err=%v", item.ID, ruleID, siteName, err)
+			return nil
+		}
+		s.appendLog(item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
+			label+" 资源截图获取成功（已替换源站截图）")
+		return nil
+	default:
+		if err := s.refreshAutoSeedScreenshots(*item, siteName); err != nil {
+			hint := ""
+			if !blocking {
+				hint = "（沿用库内截图继续发布）"
+			}
+			s.appendLog(item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusFailed,
+				label+" 资源截图获取失败："+err.Error()+hint)
+			if !blocking {
+				logx.Warnf(moduleAutoSeed, "自动发种截图失败但非阻断模式，沿用库内截图 item_id=%d rule_id=%d site=%s err=%v", item.ID, ruleID, siteName, err)
+				return nil
+			}
+			return err
+		}
+		s.appendLog(item, repository.AutoSeedLogStageScreenshot, repository.AutoSeedLogStatusSuccess,
+			label+" 资源截图获取成功")
+		return nil
+	}
 }
 
 // autoSeedScreenshotsPresent 判断种子参数里是否已有截图，用于「截图已入库」日志。
@@ -674,17 +873,6 @@ func (s *Service) autoSeedScreenshotsPresent(item repository.AutoSeedItem, siteN
 		return false
 	}
 	return strings.TrimSpace(toString(row["screenshots"], "")) != ""
-}
-
-func needsRefreshAutoSeedScreenshotsFromSeedRow(siteName string, row map[string]any) bool {
-	if isAutoSeedAlwaysRefreshScreenshotSource(siteName) {
-		return true
-	}
-	screenshots := strings.TrimSpace(toString(row["screenshots"], ""))
-	status := processingshared.NormalizeScreenshotReviewStatus(
-		toString(row["screenshot_review_status"], processingshared.ScreenshotReviewStatusNone),
-	)
-	return screenshots == "" || processingshared.NeedsScreenshotManualReview(status)
 }
 
 // refreshAutoSeedScreenshots 为自动发种记录重新生成 3 张随机正式截图，并写回种子参数。
@@ -815,8 +1003,19 @@ func (s *Service) ListRules() ([]repository.AutoSeedRule, error) {
 func (s *Service) SaveRule(rule *repository.AutoSeedRule) error {
 	normalizeRule(rule)
 	if rule.ID > 0 {
+		// 先取旧值，用于判断「允许分集」是否由关改开。
+		var previousAllowEpisode bool
+		if old, err := s.repo.GetRule(rule.ID); err == nil && old != nil {
+			previousAllowEpisode = old.AllowEpisode
+		}
 		if err := s.repo.UpdateRule(rule); err != nil {
 			return err
+		}
+		// 允许分集由关改开：把该规则下因分集被拦的记录放回待推送，让它们自动补进下载器。
+		if rule.AllowEpisode && !previousAllowEpisode {
+			if requeued, err := s.repo.RequeueEpisodeRejectedItems(rule.ID); err == nil && requeued > 0 {
+				logx.Infof(moduleAutoSeed, "规则已开启允许分集，重新排队被拦条目 rule_id=%d count=%d", rule.ID, requeued)
+			}
 		}
 		// 拉取频率可能变化，唤醒调度器按新频率重算轮询间隔。
 		s.wake()
@@ -1130,15 +1329,17 @@ func (s *Service) OrganizeItem(id int64, patch map[string]any) error {
 }
 
 // PublishItems 将自动发种记录投递到已有发布队列（手动触发，失败时立即记录重试状态）。
+// 手动发布同样执行一遍素材准备（MediaInfo / PTGen / 截图），否则会把源站自带截图原样带到目标站。
 func (s *Service) PublishItems(ids []int64, targetSites []string) (map[string]any, error) {
-	return s.publishItems(ids, targetSites, true)
+	return s.publishItems(ids, targetSites, true, true)
 }
 
 // publishItems 将自动发种记录投递到已有发布队列。
-// 参数/返回：recordRetry 为 true 时由本函数记录失败退避状态；自动流程传 false，改由调用方统一记录，避免重复计数。
+// 参数/返回：recordRetry 为 true 时由本函数记录失败退避状态；自动流程传 false，改由调用方统一记录，避免重复计数；
+// prepare 为 true 时先补齐素材（MediaInfo / PTGen / 截图），手动发布走这条路径，避免直接沿用源站自带截图。
 // 失败场景：队列未初始化、未选种子/站点、缺少 torrent_id 或源站、所有目标站入队失败。
 // 副作用：向发布队列写入任务，并更新自动发种记录状态。
-func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bool) (map[string]any, error) {
+func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bool, prepare bool) (map[string]any, error) {
 	if s == nil || s.enqueueFn == nil {
 		return nil, errors.New("发布队列未初始化")
 	}
@@ -1151,11 +1352,22 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 	}
 	results := make([]map[string]any, 0, len(ids)*len(targetSites))
 	queuedItems := 0
+	// 同一批里多条记录可能属于不同规则，按 rule_id 缓存一次，避免重复查库。
+	ruleCache := map[int64]*repository.AutoSeedRule{}
 	for _, id := range ids {
 		item, err := s.repo.GetItem(id)
 		if err != nil {
 			results = append(results, map[string]any{"id": id, "success": false, "message": err.Error()})
 			continue
+		}
+		var rule *repository.AutoSeedRule
+		if item.RuleID > 0 {
+			if cached, ok := ruleCache[item.RuleID]; ok {
+				rule = cached
+			} else if loaded, err := s.repo.GetRule(item.RuleID); err == nil {
+				rule = loaded
+			}
+			ruleCache[item.RuleID] = rule
 		}
 		torrentID := strings.TrimSpace(item.TorrentID)
 		if torrentID == "" {
@@ -1166,14 +1378,20 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 			results = append(results, map[string]any{"id": id, "success": false, "message": "缺少 torrent_id 或源站"})
 			continue
 		}
+		// 手动发布：与自动流程一致地补齐素材。
+		// 不做的话，库里存的源站自带截图（如天空 img.hdsky.me）会被原样带到目标站。
+		// 这里所有失败都不阻断手动发布 —— 用户是主动点「发布」的，不能因为附属素材失败就把操作卡住。
+		if prepare {
+			forceMediaRefresh := rule != nil && rule.ForceMediaRefresh
+			s.prepareItemForPublish(item, siteName, forceMediaRefresh)
+			_ = s.applyAutoSeedScreenshotsBeforePublish(item, item.RuleID, siteName, forceMediaRefresh, false)
+		}
 		currentSavePath := s.resolveItemSavePath(item)
-		interval, concurrency := s.resolveDownloaderPublishSettings(item.DownloaderID)
 		downloadURL := s.resolveItemDownloadURL(item)
-		now := time.Now()
 		itemResults := make([]map[string]any, 0, len(targetSites))
 		queuedTargets := 0
 		failedTargets := make([]string, 0, len(targetSites))
-		for idx, target := range targetSites {
+		for _, target := range targetSites {
 			seed := map[string]any{
 				"torrent_id":    torrentID,
 				"site_name":     siteName,
@@ -1186,15 +1404,11 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 			if currentSavePath != "" {
 				seed["save_path"] = currentSavePath
 			}
-			payload := map[string]any{
-				"target_site_name": target,
-				"publish_scene":    "auto_seed",
-				"publish_trigger":  fmt.Sprintf("auto:%d", id),
-				"seeds":            []any{seed},
-			}
-			wave := idx / concurrency
-			if wave > 0 && interval > 0 {
-				payload["scheduled_at"] = now.Add(time.Duration(wave) * interval).Format(repository.PublishQueueTimeLayout)
+			payload := newAutoSeedPublishPayload(id, target, seed, rule)
+			if prepare {
+				// 手动发布的语义是「把这条资源发到这个站」：目标站已存在同 hash 时应更新描述/截图，
+				// 而不是只回一句「已存在」。自动流程不设这个标记，保持「已存在就跳过」。
+				payload["auto_update_existing_torrent"] = true
 			}
 			result, code := s.enqueueFn(payload)
 			entry := map[string]any{"id": id, "target_site": target, "status": code, "result": result}
@@ -1202,8 +1416,13 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 			itemResults = append(itemResults, entry)
 			if code < 400 && boolFromAny(result["success"]) {
 				queuedTargets++
-				s.appendLog(item, repository.AutoSeedLogStagePublish, repository.AutoSeedLogStatusSuccess,
-					fmt.Sprintf("开始向 %s 站点发种成功（已加入下载器发布队列）", target))
+				if planned := toString(result["scheduled_at"], ""); planned != "" {
+					s.appendLog(item, repository.AutoSeedLogStagePublish, repository.AutoSeedLogStatusSuccess,
+						fmt.Sprintf("已加入下载器发布队列，计划 %s 向 %s 站点发种", planned, target))
+				} else {
+					s.appendLog(item, repository.AutoSeedLogStagePublish, repository.AutoSeedLogStatusSuccess,
+						fmt.Sprintf("开始向 %s 站点发种成功（已加入下载器发布队列）", target))
+				}
 			} else {
 				failure := toString(result["message"], fmt.Sprintf("入队失败（HTTP %d）", code))
 				failedTargets = append(failedTargets, target+"："+failure)
@@ -1214,10 +1433,15 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 		encoded, _ := json.Marshal(mergeAutoSeedPublishResults(item.PublishResultsJSON, itemResults))
 		if queuedTargets > 0 {
 			queuedItems++
-			// 全部目标站都已入队：记一条「发种完毕」的收尾日志，方便在日志页按资源过滤确认闭环。
+			// 全部目标站都已入队：记一条收尾日志。此时只是排进了下载器发布队列，
+			// 真正发种由队列按发种间隔执行，所以文案不能说「已发布完毕」。
 			if queuedTargets == len(targetSites) {
-				s.appendLog(item, repository.AutoSeedLogStageDone, repository.AutoSeedLogStatusSuccess,
-					fmt.Sprintf("%s 所有站点已全部发布完毕（%s）", autoSeedResourceLabel(item), strings.Join(targetSites, "、")))
+				pacingText := autoSeedPacingLabel(rule)
+				if pacingText == "" {
+					pacingText = "沿用下载器发种间隔"
+				}
+				s.appendLog(item, repository.AutoSeedLogStagePublish, repository.AutoSeedLogStatusSuccess,
+					fmt.Sprintf("%s 所有站点已加入下载器发布队列（%s），等待队列按发布节奏依次发种（%s）", autoSeedResourceLabel(item), strings.Join(targetSites, "、"), pacingText))
 			}
 			// 发布成功后确保下载器 hash 已回写 DB，否则保种清理查不到记录
 			s.ensureItemDownloaderInfo(item)
@@ -1247,6 +1471,56 @@ func (s *Service) publishItems(ids []int64, targetSites []string, recordRetry bo
 	return map[string]any{"success": true, "results": results}, nil
 }
 
+// newAutoSeedPublishPayload 构造自动发种投递到发布队列的 payload。
+// 参数/返回：itemID 为自动发种记录 ID；target 为目标站；seed 为种子定位信息；rule 可为空。
+// 返回带 queue_pacing=strict 的 payload；规则显式配置了发布节奏时附带间隔与并发覆盖。
+// 失败场景：无。
+// 副作用：无（纯函数，便于单测）。
+func newAutoSeedPublishPayload(itemID int64, target string, seed map[string]any, rule *repository.AutoSeedRule) map[string]any {
+	payload := map[string]any{
+		"target_site_name": target,
+		"publish_scene":    "auto_seed",
+		"publish_trigger":  fmt.Sprintf("auto:%d", itemID),
+		"seeds":            []any{seed},
+		// 自动发种只负责入队：由队列按下载器的「发种间隔」排到该下载器队列时间轴末尾，
+		// 不再由这里算 scheduled_at（那样会绕开队尾、整理完就立刻发出去）。
+		"queue_pacing": "strict",
+	}
+	// 规则上显式配置了「发布节奏」时覆盖下载器节奏：间隔控制每波时间，并发控制每波个数；
+	// 填 0 的项不带键，表示沿用下载器设置。
+	minutes, concurrency := autoSeedRulePacing(rule)
+	if minutes > 0 {
+		payload["publish_interval_minutes"] = minutes
+	}
+	if concurrency > 0 {
+		payload["publish_concurrency"] = concurrency
+	}
+	return payload
+}
+
+// autoSeedRulePacing 取规则实际可用的发布节奏（分钟间隔 + 每波并发）。
+// 参数/返回：rule 可为空；返回归一化后的值，0 表示「沿用下载器」。
+// 说明：历史版本保存规则时把节奏硬编码成 0/1，这组值并非用户配置；
+// 间隔为 0 且并发为 1 时按「未配置」处理，避免这条僵尸默认值覆盖下载器的并发设置。
+// 失败场景：无。副作用：无。
+func autoSeedRulePacing(rule *repository.AutoSeedRule) (int, int) {
+	if rule == nil {
+		return 0, 0
+	}
+	minutes := rule.PublishIntervalMinutes
+	concurrency := rule.PublishConcurrency
+	if minutes < 0 {
+		minutes = 0
+	}
+	if concurrency < 0 {
+		concurrency = 0
+	}
+	if minutes == 0 && concurrency == 1 {
+		concurrency = 0
+	}
+	return minutes, concurrency
+}
+
 // DeleteItems 删除记录，并尝试同步删除下载器中的任务和文件。
 func (s *Service) DeleteItems(ids []int64, deleteFiles bool) (int64, error) {
 	root := s.rootConfig()
@@ -1269,7 +1543,8 @@ func (s *Service) DeleteItems(ids []int64, deleteFiles bool) (int64, error) {
 // cleanupExpiredRetainedSeeds 清理超过规则保种时间的已发布种子，并同步删除下载器任务和文件。
 // 参数/返回：无入参；失败仅记录日志，避免阻断自动发种主轮询。
 // 失败场景：数据库查询失败、下载器连接失败或删除接口失败时记录告警并继续处理其他记录。
-// 副作用：会请求下载器删除种子和文件，并把对应 auto_seed_items 记录标记为 retained（保留记录用于 RSS 去重）。
+// 副作用：会请求下载器删除种子和文件，并把对应 auto_seed_items 记录标记为 retained（保留记录用于 RSS 去重）；
+// 同时按「保种清理」阶段写日志（跳过原因受冷却期去重），便于在日志页追溯删种与未删原因。
 func (s *Service) cleanupExpiredRetainedSeeds() {
 	if s == nil || s.repo == nil {
 		return
@@ -1308,9 +1583,16 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 	now := time.Now()
 	retired := 0
 	skipped := 0
-	for _, candidate := range candidates {
+	for idx := range candidates {
+		candidate := candidates[idx]
+		item := &candidates[idx].AutoSeedItem
+		label := autoSeedResourceLabel(item)
 		retention := candidate.SeedRetentionMinutes
 		if retention <= 0 {
+			// 快照与规则都没给出保种时间（规则被删且快照为空）：这条永远不会到期，需要让人看见。
+			skipped++
+			s.logRetentionEvent(item, "no_retention", repository.AutoSeedLogStatusInfo,
+				fmt.Sprintf("保种清理跳过：%s 未配置保种时间，不会自动删种", label))
 			continue
 		}
 		lastPublishedAt, ok := latestAutoSeedPublishTime(candidate, latestByTorrent)
@@ -1321,21 +1603,43 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 				ok = true
 			}
 		}
-		if !ok || now.Sub(lastPublishedAt) < time.Duration(retention)*time.Minute {
+		if !ok {
 			skipped++
+			s.logRetentionEvent(item, "no_publish_time", repository.AutoSeedLogStatusFailed,
+				fmt.Sprintf("保种清理跳过：%s 找不到发布时间且 updated_at 无法解析，算不出是否到期，需人工确认（rule_id=%d）", label, candidate.RuleID))
+			continue
+		}
+		if elapsed := now.Sub(lastPublishedAt); elapsed < time.Duration(retention)*time.Minute {
+			skipped++
+			remaining := time.Duration(retention)*time.Minute - elapsed
+			s.logRetentionEvent(item, "not_due", repository.AutoSeedLogStatusInfo,
+				fmt.Sprintf("保种未到期：%s 保种 %d 分钟，已保 %s，还剩 %s，暂不删种", label, retention, formatRetentionSpan(elapsed), formatRetentionSpan(remaining)))
 			continue
 		}
 		// 保种清理：先删下载器任务和文件，成功后再把记录标记为 retained（不删记录）；
 		// 保留记录是为了让 RSS 的 rule_id + guid 去重继续生效，否则站点 RSS 窗口内还能拉到同一条目时会被重新下载。
 		// 下载器删除失败时不改状态，下一轮重试，避免"记录标记了但文件还在"。
-		marked, err := s.retireExpiredSeed(candidate.AutoSeedItem)
+		marked, note, err := s.retireExpiredSeed(candidate.AutoSeedItem)
 		if err != nil {
+			var blocked *seriesPackBlockedError
+			if errors.As(err, &blocked) {
+				// 被合集覆盖：不是删除失败，不重试；按「跳过」记录，冷却期去重避免每轮刷日志。
+				skipped++
+				s.logRetentionEvent(item, "series_pack_exists", repository.AutoSeedLogStatusInfo,
+					fmt.Sprintf("保种到期但被合集资源拦下未删种：%s 保种 %d 分钟，原因：%s", label, retention, blocked.reason))
+				continue
+			}
 			logx.Warnf(moduleAutoSeed, "保种到期清理失败(下载器未删除,下轮重试) item_id=%d rule_id=%d retention_minutes=%d err=%v", candidate.ID, candidate.RuleID, retention, err)
+			s.logRetentionEvent(item, "delete_failed", repository.AutoSeedLogStatusFailed,
+				fmt.Sprintf("保种到期清理失败（下载器没删掉，下轮重试）：%s 保种 %d 分钟，最后发布 %s，原因：%v",
+					label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout), err))
 			continue
 		}
 		if marked > 0 {
 			retired += int(marked)
 			logx.Infof(moduleAutoSeed, "保种到期已删除种子和文件并保留记录 item_id=%d rule_id=%d retention_minutes=%d last_publish_at=%s", candidate.ID, candidate.RuleID, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
+			s.logRetentionEvent(item, "retired", repository.AutoSeedLogStatusSuccess,
+				retentionRetiredMessage(label, note, retention, lastPublishedAt))
 		}
 	}
 	if retired > 0 || skipped > 0 {
@@ -1347,15 +1651,18 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 // 记录不删除，使其继续参与 UpsertItem 的 rule_id + guid 去重；用户需要重新发种时可在列表里手动重新推送。
 // 下载器删除失败时返回 error 且不改状态，由调用方决定下一轮重试。
 // hash 为空时先尝试从下载器按 name 匹配补全，补全失败则直接标记（下载器里可能已无此任务）。
-func (s *Service) retireExpiredSeed(item repository.AutoSeedItem) (int64, error) {
+// 第二个返回值说明清理方式：deleted（确实从下载器删了任务和文件）、no_downloader（记录没有下载器信息，只标记）、
+// hash_unresolved（hash 缺失且按名称也补不全，只标记，文件可能还留在下载器里）。调用方据此写日志，避免文案把「只标记」说成「已删除」。
+func (s *Service) retireExpiredSeed(item repository.AutoSeedItem) (int64, string, error) {
 	if s == nil || s.repo == nil {
-		return 0, errors.New("service is nil")
+		return 0, "", errors.New("service is nil")
 	}
 	downloaderID := strings.TrimSpace(item.DownloaderID)
 	downloaderHash := strings.TrimSpace(item.DownloaderHash)
 	if downloaderID == "" {
 		// 无下载器信息，直接标记为已清理
-		return s.repo.MarkItemRetained(item.ID)
+		marked, err := s.repo.MarkItemRetained(item.ID)
+		return marked, "no_downloader", err
 	}
 	// hash 为空时先尝试从下载器按 name 匹配补全
 	if downloaderHash == "" {
@@ -1368,18 +1675,122 @@ func (s *Service) retireExpiredSeed(item repository.AutoSeedItem) (int64, error)
 		} else {
 			// 仍无法获取 hash，直接标记（下载器里可能已无此任务）
 			logx.Warnf(moduleAutoSeed, "保种清理 hash 为空且无法补全，直接标记为已清理 item_id=%d downloader_id=%s", item.ID, downloaderID)
-			return s.repo.MarkItemRetained(item.ID)
+			marked, err := s.repo.MarkItemRetained(item.ID)
+			return marked, "hash_unresolved", err
 		}
 	}
 	root := s.rootConfig()
 	d, err := downloaderclient.FromConfig(root, downloaderID)
 	if err != nil {
-		return 0, fmt.Errorf("下载器配置读取失败: %w", err)
+		return 0, "", fmt.Errorf("下载器配置读取失败: %w", err)
+	}
+	// 删种前的合集保护：分集种子的文件可能已完整包含在某个合集里，
+	// 保种到期直接删会把这份资源从下载器里抹掉，因此拦下并写「保种跳过」日志。
+	if s.seriesPackGuardFn != nil {
+		if blocked, reason := s.seriesPackGuardFn([]string{downloaderHash}); blocked {
+			return 0, "", &seriesPackBlockedError{reason: reason}
+		}
 	}
 	if err := d.DeleteTorrents([]string{downloaderHash}, true); err != nil {
-		return 0, fmt.Errorf("删除下载器任务失败: %w", err)
+		return 0, "", fmt.Errorf("删除下载器任务失败: %w", err)
 	}
-	return s.repo.MarkItemRetained(item.ID)
+	marked, err := s.repo.MarkItemRetained(item.ID)
+	return marked, "deleted", err
+}
+
+// 保种清理日志的去重间隔（同一记录、同一原因）。
+const (
+	// retentionSkipLogCooldown 用于「保种未到期 / 未配置保种时间」这类提示：清理每轮 tick 都会扫一遍候选，
+	// 逐条写库会把 2 万条的日志表刷满，把发种记录挤掉，所以 6 小时内只记一次。
+	retentionSkipLogCooldown = 6 * time.Hour
+	// retentionFailedLogCooldown 用于「删除失败 / 算不出到期时间」：需要持续可见，但不必每轮都重复写。
+	retentionFailedLogCooldown = 30 * time.Minute
+	// retentionLogSeenPruneThreshold 超过这个条数时顺手清理过期的去重键，避免长期运行内存只增不减。
+	retentionLogSeenPruneThreshold = 4096
+)
+
+// retentionRetiredMessage 拼「保种到期已清理」的日志文案，区分「真删了」和「只标记」。
+// 参数/返回：label 为资源称呼；note 为 retireExpiredSeed 返回的清理方式；retention 为保种分钟数；lastPublishedAt 为最后发布时间。
+// 失败场景：note 未知时按「已标记清理」描述，避免夸大成功。
+// 副作用：无（纯函数）。
+func retentionRetiredMessage(label, note string, retention int, lastPublishedAt time.Time) string {
+	switch note {
+	case "deleted":
+		return fmt.Sprintf("保种到期已删种：%s 保种 %d 分钟，最后发布 %s，已从下载器删除任务与文件，记录标记为「保种到期」",
+			label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
+	case "no_downloader":
+		return fmt.Sprintf("保种到期：%s 保种 %d 分钟，最后发布 %s，但记录没有下载器信息，只做标记、未删文件",
+			label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
+	case "hash_unresolved":
+		return fmt.Sprintf("保种到期：%s 保种 %d 分钟，最后发布 %s，下载器 hash 缺失且按名称补不全，只做标记，文件可能仍在下载器",
+			label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
+	default:
+		return fmt.Sprintf("保种到期：%s 保种 %d 分钟，最后发布 %s，已标记为「保种到期」",
+			label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
+	}
+}
+
+// formatRetentionSpan 把时长格式化成「1 天 2 小时」「3 小时 20 分」「45 分钟」这类中文短文案。
+// 参数/返回：d 为时长；返回非空文案，负数按 0 处理。
+// 失败场景：无。副作用：无（纯函数）。
+func formatRetentionSpan(d time.Duration) string {
+	if d < 0 {
+		d = 0
+	}
+	minutes := int(d.Minutes())
+	days := minutes / (24 * 60)
+	hours := (minutes % (24 * 60)) / 60
+	mins := minutes % 60
+	switch {
+	case days > 0:
+		return fmt.Sprintf("%d 天 %d 小时", days, hours)
+	case hours > 0:
+		return fmt.Sprintf("%d 小时 %d 分", hours, mins)
+	default:
+		return fmt.Sprintf("%d 分钟", mins)
+	}
+}
+
+// logRetentionEvent 写一条「保种清理」阶段日志（落 auto_seed_logs + 进程日志），并按原因做去重。
+//
+// 参数/返回：item 为自动发种记录（决定 item_id/torrent_id/资源名/下载器归属）；reason 为去重键；
+// status 取 success/failed/info；message 为已拼好的中文文案。
+// 失败场景：logRepo 未注入时退化为只写进程日志；写库失败由 appendLog 内部吞掉，不影响清理流程。
+// 副作用：向 auto_seed_logs 追加一行（同记录同原因受冷却期限制，成功事件不去重）。
+func (s *Service) logRetentionEvent(item *repository.AutoSeedItem, reason, status, message string) {
+	if s == nil || item == nil {
+		return
+	}
+	status = strings.TrimSpace(status)
+	cooldown := retentionSkipLogCooldown
+	if status == repository.AutoSeedLogStatusSuccess {
+		// 成功删种是可追溯的关键事件，每条都要留痕，不受冷却期限制。
+		cooldown = 0
+	} else if status == repository.AutoSeedLogStatusFailed {
+		cooldown = retentionFailedLogCooldown
+	}
+	if cooldown > 0 {
+		key := fmt.Sprintf("%d:%s", item.ID, strings.TrimSpace(reason))
+		now := time.Now()
+		s.retentionLogMu.Lock()
+		if s.retentionLogSeen == nil {
+			s.retentionLogSeen = make(map[string]time.Time, 64)
+		}
+		if last, seen := s.retentionLogSeen[key]; seen && now.Sub(last) < cooldown {
+			s.retentionLogMu.Unlock()
+			return
+		}
+		s.retentionLogSeen[key] = now
+		if len(s.retentionLogSeen) > retentionLogSeenPruneThreshold {
+			for seenKey, seenAt := range s.retentionLogSeen {
+				if now.Sub(seenAt) > retentionSkipLogCooldown {
+					delete(s.retentionLogSeen, seenKey)
+				}
+			}
+		}
+		s.retentionLogMu.Unlock()
+	}
+	s.appendLog(item, repository.AutoSeedLogStageRetention, status, message)
 }
 
 // Progress 返回下载器进度页数据。
@@ -1667,30 +2078,6 @@ func applySeedParameterRow(item *repository.AutoSeedItem, row map[string]any) {
 	}
 }
 
-// resolveDownloaderPublishSettings 从下载器配置读取自动发种发布间隔和并发数。
-func (s *Service) resolveDownloaderPublishSettings(downloaderID string) (time.Duration, int) {
-	concurrency := 1
-	if s == nil || s.cfg == nil {
-		return 0, concurrency
-	}
-	root := s.cfg.Get()
-	for _, raw := range toSlice(root["downloaders"]) {
-		item := toMap(raw)
-		if strings.TrimSpace(toString(item["id"], "")) != strings.TrimSpace(downloaderID) {
-			continue
-		}
-		minutes := toInt(item["publish_interval_minutes"], 0)
-		if value := toInt(item["publish_concurrency"], 1); value > 0 {
-			concurrency = value
-		}
-		if minutes <= 0 {
-			return 0, concurrency
-		}
-		return time.Duration(minutes) * time.Minute, concurrency
-	}
-	return 0, concurrency
-}
-
 type feedEntry struct {
 	Title        string
 	Link         string
@@ -1795,6 +2182,12 @@ func rejectReason(rule *repository.AutoSeedRule, item *repository.AutoSeedItem) 
 	if reason := restrictedTagRejectReason(item); reason != "" {
 		return reason
 	}
+	// 电视剧分集不进下载器。判据是抓取阶段打的「分集」标签，所以抓取前的第一次调用
+	// （tags 还只是 RSS 分类）不会误拦，真正的裁决发生在抓详情之后（见 episode_guard.go）。
+	// 放行与否只看规则自身的 allow_episode 开关，与目标站是否开启分集发布无关。
+	if reason := autoSeedEpisodeRejectReason(rule, item); reason != "" {
+		return reason
+	}
 	if rule == nil {
 		return ""
 	}
@@ -1821,8 +2214,8 @@ func rejectReason(rule *repository.AutoSeedRule, item *repository.AutoSeedItem) 
 // restrictedTagRejectReason 判断自动发种条目是否因受限标签被拒绝下载。
 //
 // 「禁转」「限转」一律不允许下载 —— 这是转种合规红线。
-// 「分集」不再在这里拦截：分集能否发布只看目标站的 sites_data.json allow_episode_publish，
-// 下载阶段尚无目标站概念，拦下来只会让站点开了分集也拿不到资源。
+// 「分集」不在受限标签里，它由规则自身的 allow_episode 开关单独裁决（见 episode_guard.go），
+// 与站点管理里目标站是否开启「允许发布分集」（发布侧口径）解耦。
 //
 // 这里只做「是否下载」的判断，不涉及发布。
 func restrictedTagRejectReason(item *repository.AutoSeedItem) string {
@@ -1865,8 +2258,8 @@ func shouldRetryAutoSeedItem(item *repository.AutoSeedItem) bool {
 // isRetryableAutoSeedRejectReason 判断失败原因是否属于可通过修复配置后恢复的错误。
 // 参数/返回：reason 为自动发种记录的失败原因；返回 true 表示下一轮 RSS 可以重新处理。
 // 失败场景：空原因或明确的规则过滤原因不允许重试。
-// 说明：历史上因分集被拒的条目允许重试 —— 分集已不受全局开关限制，
-// 现在只会因目标站未开启 allow_episode_publish 在发布阶段被拦。
+// 说明：历史上因分集被拒的条目允许重试 —— 分集已改为规则级 allow_episode 开关裁决，
+// 站点管理里的「允许发布分集」只影响发布阶段是否能落地。
 // 副作用：无。
 func isRetryableAutoSeedRejectReason(reason string) bool {
 	reason = strings.TrimSpace(reason)
@@ -1971,9 +2364,43 @@ func normalizeTorrentName(value string) string {
 }
 
 // enrichItemSeedParameters 从整理后的种子参数表回填自动发种列表展示字段。
+//
+// 性能：原实现按条目逐条 GetSeedParameter（SELECT *），一页 20 条就是 20 次查询，
+// 且每次都会把 statement/screenshots/mediainfo 等大字段整体读出来（单行可达几十 KB）。
+// 这里改成一次 IN 查询 + 只取需要的字段，再在内存里按站点匹配。
 func (s *Service) enrichItemSeedParameters(items []repository.AutoSeedItem) {
 	if s == nil || s.repo == nil || len(items) == 0 {
 		return
+	}
+	torrentIDs := make([]string, 0, len(items))
+	for idx := range items {
+		torrentID := strings.TrimSpace(items[idx].TorrentID)
+		if torrentID == "" {
+			torrentID = inferTorrentID(items[idx])
+		}
+		if torrentID == "" || firstNonEmpty(items[idx].SiteName, items[idx].SourceSite) == "" {
+			continue
+		}
+		torrentIDs = append(torrentIDs, torrentID)
+	}
+	if len(torrentIDs) == 0 {
+		return
+	}
+	rows, err := s.repo.ListSeedParameterSummaries(torrentIDs)
+	if err != nil {
+		logx.Warnf(moduleAutoSeed, "批量回填种子参数失败 err=%v", err)
+		return
+	}
+	if len(rows) == 0 {
+		return
+	}
+	byTorrent := make(map[string][]repository.AutoSeedSeedParameterSummary, len(torrentIDs))
+	for _, row := range rows {
+		torrentID := strings.TrimSpace(row.TorrentID)
+		if torrentID == "" {
+			continue
+		}
+		byTorrent[torrentID] = append(byTorrent[torrentID], row)
 	}
 	for idx := range items {
 		torrentID := strings.TrimSpace(items[idx].TorrentID)
@@ -1984,22 +2411,66 @@ func (s *Service) enrichItemSeedParameters(items []repository.AutoSeedItem) {
 		if torrentID == "" || siteName == "" {
 			continue
 		}
-		row, err := s.repo.GetSeedParameter(torrentID, siteName)
-		if err != nil {
-			logx.Warnf(moduleAutoSeed, "回填整理后的种子参数失败 item_id=%d torrent_id=%s site=%s err=%v", items[idx].ID, torrentID, siteName, err)
+		row, ok := pickSeedParameterSummary(byTorrent[torrentID], siteName)
+		if !ok {
 			continue
 		}
-		applySeedParameterRow(&items[idx], row)
+		applySeedParameterSummary(&items[idx], row)
 	}
 }
 
+// pickSeedParameterSummary 从同一 torrent_id 的多站点行里挑出与目标站匹配的那条。
+// 参数/返回：rows 为按 updated_at 倒序的候选行；siteName 为目标站点昵称或标识。
+// 说明：与原逐条查询口径一致——先按 site_name/nickname 精确匹配，再退化成大小写不敏感匹配；
+// 都没有时视为未命中（不会拿别的站点的参数顶替）。
+func pickSeedParameterSummary(rows []repository.AutoSeedSeedParameterSummary, siteName string) (repository.AutoSeedSeedParameterSummary, bool) {
+	target := strings.TrimSpace(siteName)
+	if target == "" || len(rows) == 0 {
+		return repository.AutoSeedSeedParameterSummary{}, false
+	}
+	for _, row := range rows {
+		if strings.TrimSpace(row.SiteName) == target || strings.TrimSpace(row.Nickname) == target {
+			return row, true
+		}
+	}
+	lowered := strings.ToLower(target)
+	for _, row := range rows {
+		if strings.ToLower(strings.TrimSpace(row.SiteName)) == lowered || strings.ToLower(strings.TrimSpace(row.Nickname)) == lowered {
+			return row, true
+		}
+	}
+	return repository.AutoSeedSeedParameterSummary{}, false
+}
+
+// applySeedParameterSummary 把批量查询得到的精简参数写回列表条目。
+func applySeedParameterSummary(item *repository.AutoSeedItem, row repository.AutoSeedSeedParameterSummary) {
+	if item == nil {
+		return
+	}
+	item.TorrentID = firstNonEmpty(row.TorrentID, item.TorrentID)
+	item.SiteName = firstNonEmpty(row.SiteName, item.SiteName)
+	item.Name = firstNonEmpty(row.Title, row.Name, item.Name)
+	item.Subtitle = firstNonEmpty(row.Subtitle, item.Subtitle)
+	item.ResourceType = firstNonEmpty(row.Type, item.ResourceType)
+	item.Medium = firstNonEmpty(row.Medium, item.Medium)
+	if tags := parseStringArrayAny(row.Tags); len(tags) > 0 {
+		item.TagsJSON = encodeStrings(tags)
+	}
+}
+
+// enrichItemSavePaths 用本地 torrents 表批量回填保存路径，并判断种子是否还留在下载器里。
+//
+// 性能红线：这里**不允许**访问下载器。历史实现对 torrents 表缺失的条目会回退到
+// downloader.FetchTorrents()，而线上大部分历史条目早已被保种清理，于是一个 50 条的页面
+// 会触发多次远程任务列表拉取（每次 2~10s，还要过代理），列表接口因此被拖到 3~30s。
+// 现在只查本地表：命中→回填保存路径；未命中→按「已从下载器删除」处理，见 shouldMarkItemDeleted
+// （torrents 表由下载器同步线程定期刷新，所以结论最多滞后一个同步周期）。
 func (s *Service) enrichItemSavePaths(items []repository.AutoSeedItem) {
 	if s == nil || len(items) == 0 {
 		return
 	}
 	if s.repo != nil {
-		// 按下载器分组缓存快照，避免同一下载器重复拉取。
-		snapshotCache := map[string][]downloaderclient.TorrentSnapshot{}
+		byDownloader := map[string][]int{}
 		for idx := range items {
 			downloaderID := strings.TrimSpace(items[idx].DownloaderID)
 			downloaderHash := strings.TrimSpace(items[idx].DownloaderHash)
@@ -2007,48 +2478,42 @@ func (s *Service) enrichItemSavePaths(items []repository.AutoSeedItem) {
 				continue
 			}
 			// retained 表示种子已从下载器删除（保种到期清理或「一种多站」手动删除），
-			// 直接按已删除处理，省掉一次必然落空的下载器列表查询。
+			// 直接按已删除处理，省掉一次必然落空的本地查询。
 			if strings.TrimSpace(items[idx].Status) == repository.AutoSeedItemStatusRetained {
 				items[idx].DeletedFromDownloader = true
 				continue
 			}
-			record, err := s.repo.FindTorrentByDownloaderHash(downloaderID, downloaderHash)
-			if err == nil {
-				if strings.TrimSpace(record.SavePath) != "" {
-					items[idx].SavePath = strings.TrimSpace(record.SavePath)
-				}
+			byDownloader[downloaderID] = append(byDownloader[downloaderID], idx)
+		}
+		now := time.Now()
+		for downloaderID, indexes := range byDownloader {
+			// 同步水位：只有下载器同步确实跑过「推送时刻之后」的快照，本地表里查不到才能算已删除。
+			// 同步间隔是每台下载器自己的采集频率（默认 30 分钟，最小 5 分钟），远大于下面的宽限期，
+			// 只按时间差判断会把「刚推送、同步还没跑到」的种子误标成「已删除」（列表里一闪就变灰）。
+			watermark, hasWatermark, watermarkErr := s.repo.LatestTorrentSyncAt(downloaderID)
+			if watermarkErr != nil {
+				logx.Warnf(moduleAutoSeed, "读取下载器同步水位失败 downloader_id=%s err=%v", downloaderID, watermarkErr)
+			}
+			hashes := make([]string, 0, len(indexes))
+			for _, idx := range indexes {
+				hashes = append(hashes, strings.TrimSpace(items[idx].DownloaderHash))
+			}
+			records, err := s.repo.ListTorrentsByHashes(downloaderID, hashes)
+			if err != nil {
+				logx.Warnf(moduleAutoSeed, "批量回填保存路径失败 downloader_id=%s err=%v", downloaderID, err)
 				continue
 			}
-			if !errors.Is(err, gorm.ErrRecordNotFound) {
-				logx.Warnf(moduleAutoSeed, "回填自动发种列表保存路径失败 downloader_id=%s hash=%s err=%v", downloaderID, downloaderHash, err)
-				continue
-			}
-			// torrents 表无记录，回退查下载器任务列表，确认种子是否已被删除。
-			snapshots, ok := snapshotCache[downloaderID]
-			if !ok {
-				downloader, dErr := downloaderclient.FromConfig(s.rootConfig(), downloaderID)
-				if dErr != nil {
+			for _, idx := range indexes {
+				hash := strings.ToLower(strings.TrimSpace(items[idx].DownloaderHash))
+				if record, ok := records[hash]; ok {
+					if strings.TrimSpace(record.SavePath) != "" {
+						items[idx].SavePath = strings.TrimSpace(record.SavePath)
+					}
 					continue
 				}
-				fetched, fErr := downloader.FetchTorrents()
-				if fErr != nil {
-					logx.Warnf(moduleAutoSeed, "回填下载器保存路径失败 downloader_id=%s err=%v", downloaderID, fErr)
-					snapshotCache[downloaderID] = []downloaderclient.TorrentSnapshot{}
-				} else {
-					snapshotCache[downloaderID] = fetched
-					snapshots = fetched
+				if shouldMarkItemDeleted(items[idx], now, watermark, hasWatermark) {
+					items[idx].DeletedFromDownloader = true
 				}
-			}
-			matched := false
-			if len(snapshots) > 0 {
-				if snapshot, found := matchSnapshotByHash(downloaderHash, snapshots); found {
-					items[idx].SavePath = bestSnapshotMediaPath(snapshot)
-					matched = true
-				}
-			}
-			// torrents 表与下载器任务列表均无此种子，标记为已从下载器删除。
-			if !matched {
-				items[idx].DeletedFromDownloader = true
 			}
 		}
 		return
@@ -2081,6 +2546,35 @@ func (s *Service) enrichItemSavePaths(items []repository.AutoSeedItem) {
 			}
 		}
 	}
+}
+
+// autoSeedDeletedGracePeriod 是「本地 torrents 表查不到就判定已从下载器删除」的最小等待时间：
+// 下载器同步线程有刷新间隔，刚推送的种子需要一点时间才会落表。
+const autoSeedDeletedGracePeriod = 10 * time.Minute
+
+// shouldMarkItemDeleted 判断「torrents 表里查不到」能否直接当作「已从下载器删除」。
+//
+// 说明：刚推送的种子可能还没被下载器同步线程写进 torrents 表，此时误标「已删除」会让人
+// 以为掉种。所以除了要求推送时间早于 gracePeriod，还要求该下载器的同步水位
+// （torrents.last_seen 的最大值）晚于「推送时间 + gracePeriod」—— 水位没走到就说明
+// 同步还没扫过这颗种子，查不到只代表「没同步到」，不代表「被删了」。
+// 没有推送时间的一律不判定删除（保种到期的除外）；没有水位时退回纯时间判断。
+func shouldMarkItemDeleted(item repository.AutoSeedItem, now, watermark time.Time, hasWatermark bool) bool {
+	if item.PushedAt == nil {
+		return strings.TrimSpace(item.Status) == repository.AutoSeedItemStatusRetained
+	}
+	pushedAt, ok := parseAutoSeedStoredTime(*item.PushedAt)
+	if !ok {
+		return false
+	}
+	threshold := pushedAt.Add(autoSeedDeletedGracePeriod)
+	if now.Before(threshold) {
+		return false
+	}
+	if hasWatermark {
+		return !watermark.Before(threshold)
+	}
+	return true
 }
 
 func (s *Service) enrichItemPublishResults(items []repository.AutoSeedItem) {
@@ -2352,6 +2846,21 @@ func parseAutoSeedStoredTime(value string) (time.Time, bool) {
 	return time.Time{}, false
 }
 
+// autoSeedPacingLabel 把规则的发布节奏描述成「每 N 分钟一波，每波最多 M 个」。
+// 参数/返回：rule 为自动发种规则；未配置间隔（<=0）时返回空字符串，表示沿用下载器节奏。
+// 失败场景：无。副作用：无。
+func autoSeedPacingLabel(rule *repository.AutoSeedRule) string {
+	minutes, concurrency := autoSeedRulePacing(rule)
+	if minutes <= 0 {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("每 %d 分钟一波", minutes)}
+	if concurrency > 0 {
+		parts = append(parts, fmt.Sprintf("每波最多 %d 个", concurrency))
+	}
+	return strings.Join(parts, "，")
+}
+
 func normalizeRule(rule *repository.AutoSeedRule) {
 	if rule == nil {
 		return
@@ -2365,8 +2874,18 @@ func normalizeRule(rule *repository.AutoSeedRule) {
 	if rule.PullIntervalMinutes <= 0 {
 		rule.PullIntervalMinutes = 30
 	}
-	if rule.PublishConcurrency <= 0 {
-		rule.PublishConcurrency = 1
+	// 发布节奏：0 表示沿用下载器设置（不能强制成 1，否则会覆盖下载器并发）。
+	if rule.PublishIntervalMinutes < 0 {
+		rule.PublishIntervalMinutes = 0
+	}
+	if rule.PublishIntervalMinutes > 1440 {
+		rule.PublishIntervalMinutes = 1440
+	}
+	if rule.PublishConcurrency < 0 {
+		rule.PublishConcurrency = 0
+	}
+	if rule.PublishConcurrency > 20 {
+		rule.PublishConcurrency = 20
 	}
 	if rule.SeedRetentionMinutes < 0 {
 		rule.SeedRetentionMinutes = 0

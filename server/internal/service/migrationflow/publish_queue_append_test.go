@@ -128,3 +128,98 @@ func TestQueueAppendBaseTimeIgnoresOtherDownloaders(t *testing.T) {
 		t.Fatalf("其它下载器的队尾不应影响本下载器: got=%s", got.Format(repository.PublishQueueTimeLayout))
 	}
 }
+
+// TestPublishQueueWaveBaseStrictDefersEmptyQueue 严格排队（自动发种）：队列空着也要先等一个间隔。
+// 回归点：自动发种整理完只入队，任务不能没有计划时间被队列立刻领走。
+func TestPublishQueueWaveBaseStrictDefersEmptyQueue(t *testing.T) {
+	svc, _ := newAppendBaseTestService(t)
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.Local)
+
+	got, occupied := svc.publishQueueWaveBase("dl1", now, 10*time.Minute, true, 1)
+	if occupied != 0 {
+		t.Fatalf("队列空时不应有已占名额: %d", occupied)
+	}
+	want := now.Add(10 * time.Minute)
+	if !got.Equal(want) {
+		t.Fatalf("严格排队应顺延一个间隔: got=%s want=%s", got.Format(repository.PublishQueueTimeLayout), want.Format(repository.PublishQueueTimeLayout))
+	}
+}
+
+// TestPublishQueueWaveBaseStrictWithoutInterval 未配置发种间隔时无节奏可排，保持立即执行。
+func TestPublishQueueWaveBaseStrictWithoutInterval(t *testing.T) {
+	svc, _ := newAppendBaseTestService(t)
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.Local)
+
+	if got, _ := svc.publishQueueWaveBase("dl1", now, 0, true, 1); !got.Equal(now) {
+		t.Fatalf("未配置间隔应保持 now: got=%s", got.Format(repository.PublishQueueTimeLayout))
+	}
+}
+
+// TestPublishQueueWaveBaseStrictAppendsAfterTail 队列已有更晚任务时，严格排队仍接在队尾之后。
+func TestPublishQueueWaveBaseStrictAppendsAfterTail(t *testing.T) {
+	svc, repo := newAppendBaseTestService(t)
+	now := time.Date(2026, 12, 7, 20, 0, 0, 0, time.Local)
+	tail := now.Add(30 * time.Minute)
+	insertPendingTask(t, repo, "dl1", tail.Format(repository.PublishQueueTimeLayout))
+
+	got, _ := svc.publishQueueWaveBase("dl1", now, 10*time.Minute, true, 1)
+	want := tail.Add(10 * time.Minute)
+	if !got.Equal(want) {
+		t.Fatalf("严格排队应接在队尾之后: got=%s want=%s", got.Format(repository.PublishQueueTimeLayout), want.Format(repository.PublishQueueTimeLayout))
+	}
+}
+
+// TestPublishQueueWaveBaseFillsUnfilledTailWave 队尾那一波还没排满时，逐条入队的自动发种并入同一波。
+// 回归点：以前每条都从队尾再加一个间隔，导致「每波 N 个」的并发名额永远空着。
+func TestPublishQueueWaveBaseFillsUnfilledTailWave(t *testing.T) {
+	svc, repo := newAppendBaseTestService(t)
+	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.Local)
+	tail := now.Add(10 * time.Minute)
+	tailText := tail.Format(repository.PublishQueueTimeLayout)
+	insertPendingTask(t, repo, "dl1", tailText)
+
+	got, occupied := svc.publishQueueWaveBase("dl1", now, 10*time.Minute, true, 3)
+	if !got.Equal(tail) {
+		t.Fatalf("队尾波未满应复用同一计划时间: got=%s want=%s", got.Format(repository.PublishQueueTimeLayout), tailText)
+	}
+	if occupied != 1 {
+		t.Fatalf("已占名额应为 1，实际 %d", occupied)
+	}
+}
+
+// TestPublishQueueWaveBaseOpensNewWaveWhenTailFull 队尾那一波已排满（达到并发上限）时，开新一波。
+func TestPublishQueueWaveBaseOpensNewWaveWhenTailFull(t *testing.T) {
+	svc, repo := newAppendBaseTestService(t)
+	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.Local)
+	tail := now.Add(10 * time.Minute)
+	tailText := tail.Format(repository.PublishQueueTimeLayout)
+	insertPendingTask(t, repo, "dl1", tailText)
+	insertPendingTask(t, repo, "dl1", tailText)
+	insertPendingTask(t, repo, "dl1", tailText)
+
+	got, occupied := svc.publishQueueWaveBase("dl1", now, 10*time.Minute, true, 3)
+	want := tail.Add(10 * time.Minute)
+	if !got.Equal(want) {
+		t.Fatalf("队尾波已满应新开一波: got=%s want=%s", got.Format(repository.PublishQueueTimeLayout), want.Format(repository.PublishQueueTimeLayout))
+	}
+	if occupied != 0 {
+		t.Fatalf("新开波不应有已占名额: %d", occupied)
+	}
+}
+
+// TestPublishQueueWaveBaseNoFillWithoutStrict 手动立即发布不走填充逻辑，保持原有排队语义。
+func TestPublishQueueWaveBaseNoFillWithoutStrict(t *testing.T) {
+	svc, repo := newAppendBaseTestService(t)
+	now := time.Date(2026, 12, 10, 1, 0, 0, 0, time.Local)
+	tail := now.Add(10 * time.Minute)
+	insertPendingTask(t, repo, "dl1", tail.Format(repository.PublishQueueTimeLayout))
+
+	got, occupied := svc.publishQueueWaveBase("dl1", now, 10*time.Minute, false, 3)
+	want := tail.Add(10 * time.Minute)
+	if !got.Equal(want) {
+		t.Fatalf("非 strict 应接在队尾之后一个间隔: got=%s want=%s", got.Format(repository.PublishQueueTimeLayout), want.Format(repository.PublishQueueTimeLayout))
+	}
+	if occupied != 0 {
+		t.Fatalf("非 strict 不应并入队尾波: %d", occupied)
+	}
+}

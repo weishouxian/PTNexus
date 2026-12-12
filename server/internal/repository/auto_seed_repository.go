@@ -47,11 +47,18 @@ type AutoSeedRule struct {
 	MaxSizeGB float64 `json:"max_size_gb" gorm:"column:max_size_gb"`
 	// OnlyFree 为「仅下载免费种」开关：开启后，详情页未识别出免费的条目一律跳过。
 	// 默认 false，保证既有规则升级后行为不变。
-	OnlyFree        bool   `json:"only_free" gorm:"column:only_free"`
-	TypesJSON       string `json:"types_json" gorm:"column:types_json"`
-	MediaJSON       string `json:"media_json" gorm:"column:media_json"`
-	TagsJSON        string `json:"tags_json" gorm:"column:tags_json"`
-	TargetSitesJSON string `json:"target_sites_json" gorm:"column:target_sites_json"`
+	OnlyFree bool `json:"only_free" gorm:"column:only_free"`
+	// AllowEpisode 为「允许分集种子加入下载器」开关：开启后，电视剧分集资源照常推送下载器。
+	// 默认 false（分集不进下载器）。该判定只认本开关，不再看目标站是否开启分集发布。
+	AllowEpisode bool `json:"allow_episode" gorm:"column:allow_episode"`
+	// ForceMediaRefresh 为「发布前强制刷新素材」开关：开启后入队前无视 seed_parameters 里已有的
+	// 截图/媒体信息，重新截帧并从下载器文件提取 MediaInfo。
+	// 默认 false：只在缺失或截图待人工确认时才补，避免覆盖人工确认过的内容。
+	ForceMediaRefresh bool   `json:"force_media_refresh" gorm:"column:force_media_refresh"`
+	TypesJSON         string `json:"types_json" gorm:"column:types_json"`
+	MediaJSON         string `json:"media_json" gorm:"column:media_json"`
+	TagsJSON          string `json:"tags_json" gorm:"column:tags_json"`
+	TargetSitesJSON   string `json:"target_sites_json" gorm:"column:target_sites_json"`
 
 	PullIntervalMinutes    int     `json:"pull_interval_minutes" gorm:"column:pull_interval_minutes"`
 	PublishIntervalMinutes int     `json:"publish_interval_minutes" gorm:"column:publish_interval_minutes"`
@@ -156,6 +163,8 @@ type AutoSeedListQuery struct {
 	ResourceType string
 	DownloaderID string
 	Search       string
+	// RuleID 为「按规则筛选」条件，0 表示不筛选（前端「全部规则」）。
+	RuleID int64
 }
 
 // AutoSeedRepository 负责自动发种规则和 RSS 种子记录的数据库读写。
@@ -172,6 +181,20 @@ type AutoSeedRepository struct {
 // 副作用：无副作用。
 func NewAutoSeedRepository(store *Store) *AutoSeedRepository {
 	return &AutoSeedRepository{store: store}
+}
+
+// ResourceInfoStore 返回复用同一数据库连接的资源信息库仓储。
+//
+// 用途：自动发种在请求 PTGen 之前先用资源信息库兜底（命中就不再抓），
+// 抓到结果后也写回该表，避免同一部作品被多个种子反复请求豆瓣/财神节点。
+// 参数/返回：仓储未初始化时返回 nil，调用方按「无缓存能力」继续走纯 PTGen。
+// 失败场景：无。
+// 副作用：无（仅包装已有的数据库连接）。
+func (r *AutoSeedRepository) ResourceInfoStore() *MigrateRepository {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil
+	}
+	return NewMigrateRepository(r.store)
 }
 
 // CreateRule 新增一条自动发种规则并补齐默认时间字段。
@@ -220,6 +243,8 @@ func (r *AutoSeedRepository) UpdateRule(rule *AutoSeedRule) error {
 		"min_size_gb":              rule.MinSizeGB,
 		"max_size_gb":              rule.MaxSizeGB,
 		"only_free":                rule.OnlyFree,
+		"allow_episode":            rule.AllowEpisode,
+		"force_media_refresh":      rule.ForceMediaRefresh,
 		"types_json":               rule.TypesJSON,
 		"media_json":               rule.MediaJSON,
 		"tags_json":                rule.TagsJSON,
@@ -350,6 +375,36 @@ func (r *AutoSeedRepository) UpsertItem(item *AutoSeedItem) (*AutoSeedItem, bool
 	return item, true, nil
 }
 
+// RequeueEpisodeRejectedItems 把某规则下「因分集被拒」的记录恢复为待推送状态。
+// 参数/返回：ruleID 为规则 ID；返回被恢复的行数。
+// 失败场景：仓储未初始化或数据库更新失败时返回 error。
+// 副作用：只改 status/reject_reason/next_retry_at/updated_at —— 保留已抓取的详情字段，
+// 下一轮 RSS 会直接复用这些字段重新裁决（含重新推送下载器）。
+//
+// 为什么需要它：分集拦截现在只认规则开关，用户把 allow_episode 从关改开时，
+// 之前被拦下的分集条目应当自动补进下载器，而不是让用户逐条手动推送。
+func (r *AutoSeedRepository) RequeueEpisodeRejectedItems(ruleID int64) (int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return 0, errors.New("auto seed repo is nil")
+	}
+	if ruleID <= 0 {
+		return 0, nil
+	}
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	result := r.store.DB.Table("auto_seed_items").
+		Where("rule_id = ? AND status = ? AND reject_reason LIKE ?", ruleID, AutoSeedItemStatusRejected, "%分集不允许加入下载器%").
+		Updates(map[string]any{
+			"status":        AutoSeedItemStatusPending,
+			"reject_reason": "",
+			"next_retry_at": nil,
+			"updated_at":    nowText,
+		})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
+}
+
 // ResetItemForRetry 将已存在的 RSS 记录恢复为待推送状态，并刷新本次 RSS 提供的基础字段。
 // 参数/返回：item 必须带有已有记录 ID 和最新 RSS 字段；返回数据库更新错误。
 // 失败场景：仓储未初始化、item 为空或数据库更新失败时返回 error。
@@ -427,6 +482,10 @@ func (r *AutoSeedRepository) ListItems(query AutoSeedListQuery) ([]AutoSeedItem,
 	}
 	if value := strings.TrimSpace(query.DownloaderID); value != "" {
 		db = db.Where("downloader_id = ?", value)
+	}
+	// 规则筛选：手动添加的条目 rule_id=0，只有明确指定规则时才过滤。
+	if query.RuleID > 0 {
+		db = db.Where("rule_id = ?", query.RuleID)
 	}
 	if value := strings.TrimSpace(query.Search); value != "" {
 		like := "%" + value + "%"
@@ -696,6 +755,201 @@ func (r *AutoSeedRepository) FindTorrentByDownloaderHash(downloaderID, hash stri
 		return AutoSeedTorrentRecord{}, gorm.ErrRecordNotFound
 	}
 	return row, nil
+}
+
+// LatestTorrentSyncAt 返回某下载器最近一次种子同步的时间水位（torrents.last_seen 的最大值）。
+// 参数/返回：downloaderID 不能为空；返回水位时间与是否存在，查询失败返回 error。
+// 失败场景：仓储未初始化或查询失败时返回 error。
+// 说明：同步是「全量快照」语义 —— 同一次同步给该下载器的所有行写同一个 last_seen，快照里缺失的
+// hash 另外标 is_hidden。因此 max(last_seen) 就是「最近一次同步覆盖到的时刻」。自动发种判断
+// 「种子是否已从下载器删除」必须先看这个水位：水位早于推送时间时，本地表里查不到只说明
+// 「还没同步到」，不能当成删除（下载器同步间隔默认 30 分钟，远大于 10 分钟的宽限期）。
+func (r *AutoSeedRepository) LatestTorrentSyncAt(downloaderID string) (time.Time, bool, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return time.Time{}, false, errors.New("auto seed repo is nil")
+	}
+	downloaderID = strings.TrimSpace(downloaderID)
+	if downloaderID == "" {
+		return time.Time{}, false, nil
+	}
+	row := r.store.DB.Table("torrents").
+		Select("MAX(last_seen) AS last_seen").
+		Where("downloader_id = ?", downloaderID).
+		Row()
+	var raw any
+	if err := row.Scan(&raw); err != nil {
+		return time.Time{}, false, err
+	}
+	at, ok := torrentSyncWatermarkValue(raw)
+	if !ok {
+		return time.Time{}, false, nil
+	}
+	return at, true, nil
+}
+
+// torrentSyncWatermarkValue 把 MAX(last_seen) 的驱动返回值转成时间。
+// 参数/返回：raw 为 database/sql 读出的任意值；返回时间与是否解析成功。
+// 失败场景：nil、空串、无法解析的格式都返回 false。
+// 说明：MySQL 的 DATETIME 直接给 time.Time，SQLite 的 TEXT 列给 string/[]byte，
+// 所以两种来源都要认，不能只扫 *time.Time（那会在 SQLite 下报 unsupported Scan）。
+func torrentSyncWatermarkValue(raw any) (time.Time, bool) {
+	switch typed := raw.(type) {
+	case time.Time:
+		if typed.IsZero() {
+			return time.Time{}, false
+		}
+		return typed, true
+	case []byte:
+		return parseTorrentSyncWatermarkText(string(typed))
+	case string:
+		return parseTorrentSyncWatermarkText(typed)
+	default:
+		return time.Time{}, false
+	}
+}
+
+// parseTorrentSyncWatermarkText 解析 last_seen 的文本形式（SQLite 与部分驱动的字符串返回）。
+func parseTorrentSyncWatermarkText(text string) (time.Time, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || strings.EqualFold(trimmed, "NULL") {
+		return time.Time{}, false
+	}
+	layouts := []string{
+		PublishQueueTimeLayout,
+		"2006-01-02 15:04:05.999999",
+		time.RFC3339,
+		time.RFC3339Nano,
+	}
+	for _, layout := range layouts {
+		if at, err := time.ParseInLocation(layout, trimmed, time.Local); err == nil {
+			return at, true
+		}
+	}
+	return time.Time{}, false
+}
+
+// ListTorrentsByHashes 批量查询某下载器下指定 hash 的本地 torrents 记录，结果按小写 hash 索引。
+// 参数/返回：downloaderID 不能为空；hashes 为空时返回空 map；返回 map[小写hash]记录。
+// 失败场景：仓储未初始化或查询失败时返回 error。
+// 说明：不再对 hash 列套 LOWER()，让 (downloader_id, hash) 主键可用；hash 列的排序规则是
+// 大小写不敏感的，因此传小写 hash 也能命中大写存储值。
+func (r *AutoSeedRepository) ListTorrentsByHashes(downloaderID string, hashes []string) (map[string]AutoSeedTorrentRecord, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil, errors.New("auto seed repo is nil")
+	}
+	downloaderID = strings.TrimSpace(downloaderID)
+	result := make(map[string]AutoSeedTorrentRecord, len(hashes))
+	if downloaderID == "" || len(hashes) == 0 {
+		return result, nil
+	}
+	keys := make([]string, 0, len(hashes))
+	seen := make(map[string]struct{}, len(hashes))
+	for _, raw := range hashes {
+		hash := strings.ToLower(strings.TrimSpace(raw))
+		if hash == "" {
+			continue
+		}
+		if _, ok := seen[hash]; ok {
+			continue
+		}
+		seen[hash] = struct{}{}
+		keys = append(keys, hash)
+	}
+	if len(keys) == 0 {
+		return result, nil
+	}
+	rows := make([]AutoSeedTorrentRecord, 0, len(keys))
+	if err := r.store.DB.Table("torrents").
+		Select("hash, name, save_path, progress, downloader_id").
+		Where("downloader_id = ? AND hash IN ? AND (is_hidden = 0 OR is_hidden IS NULL)", downloaderID, keys).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		hash := strings.ToLower(strings.TrimSpace(row.Hash))
+		if hash == "" {
+			continue
+		}
+		result[hash] = row
+	}
+	// 兜底：MySQL 的 hash 列是大小写不敏感排序规则，上面一次就能命中；SQLite 是 BINARY 排序，
+	// 遇到大小写不同的存储值要再按 LOWER 查一次（只查没命中的那几个，正常情况走不到）。
+	missing := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if _, ok := result[key]; !ok {
+			missing = append(missing, key)
+		}
+	}
+	if len(missing) == 0 {
+		return result, nil
+	}
+	fallback := make([]AutoSeedTorrentRecord, 0, len(missing))
+	if err := r.store.DB.Table("torrents").
+		Select("hash, name, save_path, progress, downloader_id").
+		Where("downloader_id = ? AND LOWER(hash) IN ? AND (is_hidden = 0 OR is_hidden IS NULL)", downloaderID, missing).
+		Scan(&fallback).Error; err != nil {
+		return nil, err
+	}
+	for _, row := range fallback {
+		hash := strings.ToLower(strings.TrimSpace(row.Hash))
+		if hash == "" {
+			continue
+		}
+		result[hash] = row
+	}
+	return result, nil
+}
+
+// AutoSeedSeedParameterSummary 是自动发种列表回填所需的最小种子参数字段集。
+// 说明：seed_parameters 的 statement/screenshots/mediainfo/douban 等大字段单行可达几十 KB，
+// 列表页只需要标题/副标题/类型/媒介/标签，逐条 SELECT * 会把大字段整体拉一遍。
+type AutoSeedSeedParameterSummary struct {
+	TorrentID string `gorm:"column:torrent_id"`
+	SiteName  string `gorm:"column:site_name"`
+	Nickname  string `gorm:"column:nickname"`
+	Title     string `gorm:"column:title"`
+	Name      string `gorm:"column:name"`
+	Subtitle  string `gorm:"column:subtitle"`
+	Type      string `gorm:"column:type"`
+	Medium    string `gorm:"column:medium"`
+	Tags      string `gorm:"column:tags"`
+}
+
+// ListSeedParameterSummaries 批量查询种子参数精简字段，按 updated_at 倒序返回（最新的在前）。
+// 参数/返回：torrentIDs 为种子 ID 列表，为空时返回空切片；返回按 torrent_id 可继续分组的行。
+// 失败场景：仓储未初始化或查询失败时返回 error。
+func (r *AutoSeedRepository) ListSeedParameterSummaries(torrentIDs []string) ([]AutoSeedSeedParameterSummary, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil, errors.New("auto seed repo is nil")
+	}
+	result := make([]AutoSeedSeedParameterSummary, 0, len(torrentIDs))
+	if len(torrentIDs) == 0 {
+		return result, nil
+	}
+	keys := make([]string, 0, len(torrentIDs))
+	seen := make(map[string]struct{}, len(torrentIDs))
+	for _, raw := range torrentIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		keys = append(keys, id)
+	}
+	if len(keys) == 0 {
+		return result, nil
+	}
+	if err := r.store.DB.Table("seed_parameters").
+		Select("torrent_id, site_name, nickname, title, name, subtitle, type, medium, tags").
+		Where("torrent_id IN ?", keys).
+		Order("updated_at DESC").
+		Scan(&result).Error; err != nil {
+		return nil, err
+	}
+	return result, nil
 }
 
 // UpdateSeedParameterScreenshotsByTorrentIDAndSiteName 更新自动发种对应种子参数中的截图内容与审查状态。

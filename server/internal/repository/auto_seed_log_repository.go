@@ -21,6 +21,10 @@ const (
 	AutoSeedLogStagePublish = "publish"
 	// AutoSeedLogStageDone 资源在所有目标站点发布完毕。
 	AutoSeedLogStageDone = "done"
+	// AutoSeedLogStagePull 规则 RSS 拉取：拉取结果、跳过原因、加入下载器。
+	AutoSeedLogStagePull = "pull"
+	// AutoSeedLogStageRetention 保种到期清理（自动删种）：删除了什么、跳过了什么、为什么跳过。
+	AutoSeedLogStageRetention = "retention"
 )
 
 // 自动发种日志的结果取值。
@@ -40,7 +44,10 @@ type AutoSeedLog struct {
 	TorrentID  string `json:"torrent_id" gorm:"column:torrent_id;size:255"`
 	Name       string `json:"name" gorm:"column:name;type:text"`
 	SourceSite string `json:"source_site" gorm:"column:source_site;size:255"`
-	// Stage 为流程阶段（progress/screenshot/mediainfo/ptgen/publish/done）。
+	// DownloaderID 为事件所属下载器：前端「自动发种日志」按全局下载器筛选时依赖它。
+	// RSS 拉取事件取自规则，其余事件取自对应自动发种记录；历史上的旧日志该列为空。
+	DownloaderID string `json:"downloader_id" gorm:"column:downloader_id;size:64;index:idx_auto_seed_logs_downloader"`
+	// Stage 为流程阶段（pull/progress/screenshot/mediainfo/ptgen/publish/done）。
 	Stage string `json:"stage" gorm:"column:stage;size:32;index:idx_auto_seed_logs_stage"`
 	// Status 为结果（success/failed/info）。
 	Status    string `json:"status" gorm:"column:status;size:32;index:idx_auto_seed_logs_status"`
@@ -58,6 +65,10 @@ type AutoSeedLogQuery struct {
 	Stage    string
 	Status   string
 	Search   string
+	// ItemID > 0 时只返回该自动发种记录（种子）的日志，供列表页「日志」按钮跳转过滤使用。
+	ItemID int64
+	// DownloaderID 非空时只返回该下载器的日志（前端跟随顶部全局下载器选择）。
+	DownloaderID string
 }
 
 // AutoSeedLogRepository 封装自动发种日志的写入与查询。
@@ -125,11 +136,17 @@ func (r *AutoSeedLogRepository) List(query AutoSeedLogQuery) ([]AutoSeedLog, int
 	}
 
 	db := r.store.DB.Model(&AutoSeedLog{})
+	if query.ItemID > 0 {
+		db = db.Where("item_id = ?", query.ItemID)
+	}
 	if stage := strings.TrimSpace(query.Stage); stage != "" {
 		db = db.Where("stage = ?", stage)
 	}
 	if status := strings.TrimSpace(query.Status); status != "" {
 		db = db.Where("status = ?", status)
+	}
+	if downloaderID := strings.TrimSpace(query.DownloaderID); downloaderID != "" {
+		db = db.Where("downloader_id = ?", downloaderID)
 	}
 	if keyword := strings.TrimSpace(query.Search); keyword != "" {
 		like := "%" + keyword + "%"

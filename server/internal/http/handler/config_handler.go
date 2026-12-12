@@ -108,15 +108,13 @@ func (h *ConfigHandler) SaveTags(c *gin.Context) {
 }
 
 // GetMenuVisibility 返回前端导航菜单的显隐开关。
-// 参数/返回：无参数；data 为 key -> 是否显示，未保存的菜单项按默认显示；
-// env 为受环境变量控制的菜单项状态（false 表示设置页里也不展示该项）。
+// 参数/返回：无参数；data 为 key -> 是否显示，未保存的菜单项按默认显示。
 // 失败场景：无（配置缺失时按默认口径返回）。
 // 副作用：无，仅读取内存配置。
 func (h *ConfigHandler) GetMenuVisibility(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data":    h.settings.GetMenuVisibility(),
-		"env":     h.settings.MenuVisibilityEnv(),
 	})
 }
 

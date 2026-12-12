@@ -38,6 +38,8 @@ func RecomputeStandardTags(
 	rawTagCandidates = append(rawTagCandidates, existingTags...)
 	rawTagCandidates = append(rawTagCandidates, ExtractRawTagsFromTitleComponents(AnyTitleComponentsToMaps(titleComponents))...)
 	rawTagCandidates = append(rawTagCandidates, ExtractRawTagsFromSubtitle(subtitle)...)
+	// 正文「语言」行与副标题同等：源站写 `[b]语言[/b]汉语普通话` 时就应产出「国语」。
+	rawTagCandidates = append(rawTagCandidates, ExtractRawTagsFromDescriptionLanguage(description)...)
 	rawTagCandidates = append(rawTagCandidates, ExtractTagsFromDescriptionCategory(description)...)
 	rawTagCandidates = append(rawTagCandidates, ExtractTagsFromDescriptionScore(description)...)
 

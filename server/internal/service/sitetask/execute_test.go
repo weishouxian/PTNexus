@@ -55,7 +55,7 @@ func TestExecuteClaimsTask(t *testing.T) {
 		Nickname: "演示站",
 		BaseURL:  server.URL,
 		Cookie:   "c_secure_pass=demo",
-	}, "")
+	}, "", false)
 
 	if result.Status != "ok" {
 		t.Fatalf("执行状态不符 期望=ok 实际=%s msg=%s", result.Status, result.Message)
@@ -84,10 +84,64 @@ func TestExecuteClaimsTask(t *testing.T) {
 	}
 }
 
+// TestExecuteFetchOnlySkipsClaim 校验只抓取模式：拿到任务快照但一个领取请求都不发。
+func TestExecuteFetchOnlySkipsClaim(t *testing.T) {
+	var posted atomic.Bool
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			posted.Store(true)
+			_, _ = w.Write([]byte("<html>领取成功</html>"))
+			return
+		}
+		_, _ = w.Write([]byte(`<html><body><table>
+  <tr><th>任务</th><th>奖励</th><th>状态</th><th>操作</th></tr>
+  <tr>
+    <td><a href="task.php?id=7">每日签到</a></td>
+    <td>50 魔力值</td>
+    <td>未领取</td>
+    <td><form action="task.php" method="post">
+      <input type="hidden" name="action" value="claim">
+      <input type="hidden" name="id" value="7">
+      <button type="submit" name="submit" value="1">立即领取</button>
+    </form></td>
+  </tr>
+</table></body></html>`))
+	}))
+	defer server.Close()
+
+	service := &Service{}
+	result := service.execute(context.Background(), siteTarget{
+		SiteCode: "demo",
+		Nickname: "演示站",
+		BaseURL:  server.URL,
+		Cookie:   "c_secure_pass=demo",
+	}, "", true)
+
+	if result.Status != "ok" {
+		t.Fatalf("执行状态不符 期望=ok 实际=%s msg=%s", result.Status, result.Message)
+	}
+	if result.Claimed != 0 {
+		t.Fatalf("只抓取模式不应领取 实际=%d", result.Claimed)
+	}
+	if posted.Load() {
+		t.Fatal("只抓取模式不应向站点提交领取请求")
+	}
+	if len(result.Tasks) != 1 {
+		t.Fatalf("任务条数不符 实际=%d", len(result.Tasks))
+	}
+	if result.Tasks[0].Status != "claimable" {
+		t.Fatalf("任务状态应保持可领取 实际=%s", result.Tasks[0].Status)
+	}
+	if !strings.Contains(result.Message, "未领取") {
+		t.Fatalf("结果说明应点明未领取 实际=%s", result.Message)
+	}
+}
+
 // TestExecuteReportsMissingCookie 校验无 Cookie 时直接给出可读原因。
 func TestExecuteReportsMissingCookie(t *testing.T) {
 	service := &Service{}
-	result := service.execute(context.Background(), siteTarget{SiteCode: "demo", BaseURL: "https://demo.test"}, "")
+	result := service.execute(context.Background(), siteTarget{SiteCode: "demo", BaseURL: "https://demo.test"}, "", false)
 	if result.Status != "fail" {
 		t.Fatalf("状态不符 期望=fail 实际=%s", result.Status)
 	}
@@ -127,7 +181,7 @@ func TestExecuteSkipsForeignClaimURL(t *testing.T) {
 		SiteCode: "demo",
 		BaseURL:  server.URL,
 		Cookie:   "c_secure_pass=demo",
-	}, "")
+	}, "", false)
 	if result.Claimed != 0 {
 		t.Fatalf("外域领取不应计入成功 实际=%d", result.Claimed)
 	}
@@ -152,7 +206,7 @@ func TestExecuteHandlesLoginPage(t *testing.T) {
 		SiteCode: "demo",
 		BaseURL:  server.URL,
 		Cookie:   "stale=1",
-	}, "")
+	}, "", false)
 	if result.Status != "fail" {
 		t.Fatalf("状态不符 期望=fail 实际=%s", result.Status)
 	}

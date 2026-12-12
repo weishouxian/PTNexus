@@ -31,6 +31,8 @@ func (h *Handler) PublishLogs(c *gin.Context) {
 		TargetSite:   strings.TrimSpace(c.Query("target_site")),
 		SourceSite:   strings.TrimSpace(c.Query("source_site")),
 		TorrentID:    strings.TrimSpace(c.Query("torrent_id")),
+
+		AutoAddStatuses: parseAutoAddStatusFilter(c.Query("auto_add_status")),
 	}
 
 	result, status := h.service.ListPublishLogs(query)
@@ -86,17 +88,54 @@ func (h *Handler) BatchDeletePublishLogs(c *gin.Context) {
 // 副作用：向下载器添加任务，命中日志行时回写其 auto_add_result。
 func (h *Handler) ReAddPublishLogToDownloader(c *gin.Context) {
 	var body struct {
-		ID           uint64 `json:"id"`
-		TaskID       string `json:"task_id"`
-		TargetSite   string `json:"target_site"`
-		DownloaderID string `json:"downloader_id"`
-		SavePath     string `json:"save_path"`
-		URL          string `json:"url"`
-		PublishURL   string `json:"publishURL"`
+		ID           uint64   `json:"id"`
+		IDs          []uint64 `json:"ids"`
+		TaskID       string   `json:"task_id"`
+		TargetSite   string   `json:"target_site"`
+		DownloaderID string   `json:"downloader_id"`
+		SavePath     string   `json:"save_path"`
+		URL          string   `json:"url"`
+		PublishURL   string   `json:"publishURL"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil ||
-		(body.ID == 0 && (strings.TrimSpace(body.TaskID) == "" || strings.TrimSpace(body.TargetSite) == "")) {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请提供日志 ID 或 task_id + target_site"})
+		(body.ID == 0 && len(body.IDs) == 0 && (strings.TrimSpace(body.TaskID) == "" || strings.TrimSpace(body.TargetSite) == "")) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请提供日志 ID（或 ids 列表）或 task_id + target_site"})
+		return
+	}
+
+	// 批量：发种日志页「批量补偿」用。逐条走同一条重试链路，单条失败不影响其它条。
+	if len(body.IDs) > 0 {
+		results := make([]map[string]any, 0, len(body.IDs))
+		succeeded := 0
+		downloaderID := strings.TrimSpace(body.DownloaderID)
+		for _, id := range body.IDs {
+			payload := map[string]any{
+				"id":            id,
+				"downloader_id": downloaderID,
+			}
+			if strings.TrimSpace(body.SavePath) != "" {
+				payload["save_path"] = strings.TrimSpace(body.SavePath)
+			}
+			result, status := h.service.ReAddPublishLogToDownloader(payload)
+			ok := status >= 200 && status < 300 && result != nil && result["success"] == true
+			if ok {
+				succeeded++
+			}
+			item := map[string]any{"id": id, "status": status}
+			if result != nil {
+				item["success"] = result["success"]
+				item["message"] = result["message"]
+			}
+			results = append(results, item)
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success":   succeeded > 0,
+			"succeeded": succeeded,
+			"failed":    len(body.IDs) - succeeded,
+			"total":     len(body.IDs),
+			"results":   results,
+			"message":   "批量补偿完成：成功 " + strconv.Itoa(succeeded) + " / " + strconv.Itoa(len(body.IDs)),
+		})
 		return
 	}
 
@@ -114,6 +153,62 @@ func (h *Handler) ReAddPublishLogToDownloader(c *gin.Context) {
 		status = http.StatusOK
 	}
 	c.JSON(status, result)
+}
+
+// PublishLogAutoAddStats 返回加种补偿状态计数（发种日志页顶部统计卡片）。
+// 参数/返回：无入参；返回 pending/ok/shared/abandoned/ignored 各计数。
+// 失败场景：服务层错误返回 5xx。
+// 副作用：无（只读）。
+func (h *Handler) PublishLogAutoAddStats(c *gin.Context) {
+	result, status := h.service.PublishLogAutoAddStats()
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, result)
+}
+
+// IgnorePublishLogAutoAdd 把指定发种记录标记为「忽略」，不再自动补偿。
+// 参数/返回：请求体为 {"ids":[1,2]}；返回处理条数与失败明细。
+// 失败场景：请求体解析失败或 ids 为空返回 400；服务层错误返回 5xx。
+// 副作用：更新 publish_logs 的 auto_add_status=ignored。
+func (h *Handler) IgnorePublishLogAutoAdd(c *gin.Context) {
+	var body struct {
+		IDs []uint64 `json:"ids"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil || len(body.IDs) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "请提供要忽略的日志 ID"})
+		return
+	}
+
+	result, status := h.service.IgnorePublishLogAutoAdd(body.IDs)
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, result)
+}
+
+// parseAutoAddStatusFilter 解析 auto_add_status 查询参数。
+// 参数/返回：raw 为逗号分隔的状态（pending 表示 failed+retrying）；返回状态切片，空表示不筛选。
+// 失败场景：无（未知值原样保留，查不到就是空列表）。
+// 副作用：无。
+func parseAutoAddStatusFilter(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	result := make([]string, 0, 4)
+	for _, item := range strings.Split(trimmed, ",") {
+		value := strings.TrimSpace(item)
+		if value == "" {
+			continue
+		}
+		if value == "pending" {
+			result = append(result, repository.AutoAddStatusFailed, repository.AutoAddStatusRetrying)
+			continue
+		}
+		result = append(result, value)
+	}
+	return result
 }
 
 func parsePositiveInt(raw string, fallback int) int {

@@ -78,6 +78,23 @@ func TestExtractUploadNoticeFallbacks(t *testing.T) {
 			in:   `<html><body><td id='stdmsg'>该种子已被锁定，无权限下载</td><a href="details.php?id=999">详情</a></body></html>`,
 			want: "",
 		},
+		{
+			// 三月传媒实测：takeupload.php 读取种子文件失败时只回「上传失败！」+ eek，
+			// 这里必须换成可执行说明，否则队列 last_error 只有一个 eek 无法排查。
+			name: "裸 eek 归一化为站点端异常",
+			in:   `<html><body><h1>上传失败！</h1><p>eek</p></body></html>`,
+			want: uploadSiteEekHint,
+		},
+		{
+			name: "标题与 eek 之间有空格同样归一化",
+			in:   `<html><body><h1>上传失败！</h1><p>  eek  </p></body></html>`,
+			want: uploadSiteEekHint,
+		},
+		{
+			name: "正文提到 eek 但非裸词不改写",
+			in:   `<html><body><h1>上传失败！</h1><p>tracker 返回 eek 错误，请稍后重试</p></body></html>`,
+			want: "上传失败！tracker 返回 eek 错误，请稍后重试",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

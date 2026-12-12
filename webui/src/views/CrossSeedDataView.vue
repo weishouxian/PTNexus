@@ -11,6 +11,7 @@
 
     <!-- 搜索和控制栏 -->
     <div class="search-and-controls glass-table">
+      <MobileFilterCollapse label="筛选 / 操作">
       <el-input
         v-model="searchQuery"
         placeholder="搜索标题或种子ID..."
@@ -80,6 +81,7 @@
           >清除</el-button
         >
       </div>
+      </MobileFilterCollapse>
 
       <div class="pagination-controls" v-if="tableData.length > 0">
         <el-pagination
@@ -512,6 +514,7 @@ import type { ElTree } from 'element-plus'
 import axios from 'axios'
 import CrossSeedPanel from '../components/CrossSeedPanel.vue'
 import ColumnToggle from '../components/ColumnToggle.vue'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 import type { ColumnDef } from '../components/ColumnToggle.vue'
 import BDInfoRecordsDialog from '../components/cross-seed-data/BDInfoRecordsDialog.vue'
 import { useCrossSeedStore } from '@/stores/crossSeed'

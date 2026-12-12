@@ -83,9 +83,14 @@ func (h *AutoSeedHandler) TriggerRule(c *gin.Context) {
 }
 
 // ListItems 分页查询自动发种列表。
+// 支持按源站/状态/类型/下载器/关键词筛选，以及 rule_id 按规则筛选（不传或 0 表示全部规则）。
 func (h *AutoSeedHandler) ListItems(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "20"))
+	ruleID, _ := strconv.ParseInt(strings.TrimSpace(c.Query("rule_id")), 10, 64)
+	if ruleID < 0 {
+		ruleID = 0
+	}
 	rows, total, err := h.service.ListItems(repository.AutoSeedListQuery{
 		Page:         page,
 		PageSize:     pageSize,
@@ -94,6 +99,7 @@ func (h *AutoSeedHandler) ListItems(c *gin.Context) {
 		ResourceType: strings.TrimSpace(c.Query("resource_type")),
 		DownloaderID: strings.TrimSpace(c.Query("downloader_id")),
 		Search:       strings.TrimSpace(c.Query("search")),
+		RuleID:       ruleID,
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})
@@ -222,12 +228,15 @@ func (h *AutoSeedHandler) SyncProgress(c *gin.Context) {
 func (h *AutoSeedHandler) ListLogs(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("page", "1"))
 	pageSize, _ := strconv.Atoi(c.DefaultQuery("page_size", "50"))
+	itemID, _ := strconv.ParseInt(c.DefaultQuery("item_id", "0"), 10, 64)
 	rows, total, err := h.service.ListLogs(repository.AutoSeedLogQuery{
-		Page:     page,
-		PageSize: pageSize,
-		Stage:    strings.TrimSpace(c.Query("stage")),
-		Status:   strings.TrimSpace(c.Query("status")),
-		Search:   strings.TrimSpace(c.Query("search")),
+		Page:         page,
+		PageSize:     pageSize,
+		Stage:        strings.TrimSpace(c.Query("stage")),
+		Status:       strings.TrimSpace(c.Query("status")),
+		Search:       strings.TrimSpace(c.Query("search")),
+		ItemID:       itemID,
+		DownloaderID: strings.TrimSpace(c.Query("downloader_id")),
 	})
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"success": false, "message": err.Error()})

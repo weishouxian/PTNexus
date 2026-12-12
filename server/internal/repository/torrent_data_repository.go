@@ -41,6 +41,11 @@ type TorrentRecord struct {
 	IYUULast     string
 	Seeders      int64
 	OfficialSite string
+	// 剧集坐标（同步时写入）：用于「分集 ⇄ 合集」关系判定与按资源筛选。
+	SeriesKey      string
+	SeriesSeason   int
+	SeriesEpisodes string
+	SeriesPack     int
 }
 
 type TorrentUploadTotal struct {
@@ -377,7 +382,7 @@ func (r *TorrentDataRepository) UpdateIYUUCheckAndFillDetails(name string, size 
 
 func (r *TorrentDataRepository) ListTorrents(onlyCompleted bool) ([]TorrentRecord, error) {
 	groupColumn := r.store.GroupColumn()
-	query := "SELECT hash, name, save_path, size, progress, state, sites, " + groupColumn + " AS torrent_group, official_site, details, downloader_id AS downloader, last_seen, first_seen, iyuu_last_check AS iyuu_last, seeders FROM torrents WHERE state != ? AND (is_hidden = 0 OR is_hidden IS NULL)"
+	query := "SELECT hash, name, save_path, size, progress, state, sites, " + groupColumn + " AS torrent_group, official_site, details, downloader_id AS downloader, last_seen, first_seen, iyuu_last_check AS iyuu_last, seeders, series_key, series_season, series_episodes, series_pack FROM torrents WHERE state != ? AND (is_hidden = 0 OR is_hidden IS NULL)"
 	args := []any{"不存在"}
 	if onlyCompleted {
 		query += " AND progress >= 100"

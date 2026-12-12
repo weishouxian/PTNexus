@@ -5,13 +5,37 @@
         <h2 class="page-title">站点数据</h2>
         <div class="header-actions">
           <el-tooltip :content="scheduleSummary" placement="bottom">
-            <el-button :icon="AlarmClock" @click="openSchedule">
-              定时刷新{{ scheduleForm.enabled ? ` · ${scheduleTimesLabel}` : '' }}
-            </el-button>
+            <span class="icon-btn-wrap">
+              <el-button
+                class="header-icon-btn"
+                :type="scheduleForm.enabled ? 'primary' : undefined"
+                :plain="scheduleForm.enabled"
+                :icon="AlarmClock"
+                :aria-label="scheduleSummary"
+                @click="openSchedule"
+              />
+              <!-- 角标：每天几个刷新点，不点开弹窗也知道定时刷新是开着的 -->
+              <span v-if="scheduleForm.enabled" class="icon-btn-badge">
+                {{ schedulePointCount }}
+              </span>
+            </span>
           </el-tooltip>
-          <el-button type="primary" :icon="Refresh" :loading="refreshing" @click="refreshAll">
-            {{ refreshing ? '正在抓取站点数据…' : '刷新数据' }}
-          </el-button>
+          <el-tooltip :content="refreshTooltip" placement="bottom">
+            <span class="icon-btn-wrap">
+              <el-button
+                class="header-icon-btn"
+                type="primary"
+                :icon="Refresh"
+                :loading="refreshing"
+                :aria-label="refreshTooltip"
+                @click="refreshAll"
+              />
+              <!-- 分批抓取时显示百分比，比干转圈有底 -->
+              <span v-if="refreshProgress" class="icon-btn-badge is-progress">
+                {{ refreshPercent }}%
+              </span>
+            </span>
+          </el-tooltip>
         </div>
       </div>
     </div>
@@ -23,46 +47,52 @@
           <div class="summary-head">
             <span class="summary-head-title">汇总</span>
             <span v-if="summaryCollapsed" class="summary-head-inline">
-              <span
+              <span class="sum-item"
                 >站点数 <b>{{ rows.length }}</b></span
               >
-              <span class="is-ok"
+              <span class="sum-item is-ok"
                 >成功 <b>{{ okCount }}</b></span
               >
-              <span class="is-fail"
+              <span class="sum-item is-fail"
                 >失败 <b>{{ failCount }}</b></span
               >
-              <span
+              <span class="sum-item is-minor"
                 >总做种数 <b>{{ totalSeeding }}</b></span
               >
-              <span
+              <span class="sum-item"
                 >总上传 <b>{{ formatBytes(totalUploaded) }}</b></span
               >
-              <span
+              <span class="sum-item is-minor"
                 >总下载 <b>{{ formatBytes(totalDownloaded) }}</b></span
               >
-              <span
+              <span class="sum-item is-minor"
                 >平均分享率 <b>{{ averageRatio }}</b></span
               >
-              <span class="is-ok"
+              <span class="sum-item is-ok"
                 >已保号 <b>{{ keepAliveCounts.kept }}</b></span
               >
-              <span class="is-fail"
+              <span class="sum-item is-fail"
                 >未保号 <b>{{ keepAliveCounts.unmet }}</b></span
               >
-              <span
+              <span class="sum-item is-minor"
                 >无法判断 <b>{{ keepAliveCounts.unknown }}</b></span
               >
             </span>
-            <el-button
-              link
-              type="primary"
-              class="collapse-toggle"
-              :icon="summaryCollapsed ? ArrowDown : ArrowUp"
-              @click="summaryCollapsed = !summaryCollapsed"
+            <el-tooltip
+              :content="summaryCollapsed ? '展开汇总' : '收起汇总'"
+              placement="left"
+              :hide-after="0"
             >
-              {{ summaryCollapsed ? '展开汇总' : '收起汇总' }}
-            </el-button>
+              <el-button
+                link
+                type="primary"
+                class="collapse-toggle"
+                :icon="summaryCollapsed ? ArrowDown : ArrowUp"
+                :aria-label="summaryCollapsed ? '展开汇总' : '收起汇总'"
+                :aria-expanded="!summaryCollapsed"
+                @click="summaryCollapsed = !summaryCollapsed"
+              />
+            </el-tooltip>
           </div>
 
           <!-- 站点数与总做种数同一行：grid 固定 5 列，两者相邻 -->
@@ -142,55 +172,72 @@
               <div class="card-head-left">
                 <span class="card-title">账号累计数据</span>
                 <span class="card-hint">
-                  按站点管理顺序排列；点站点名开首页，点刷新图标单站刷新
+                  按站点管理顺序排列；点站点名开首页，操作列可看明细或单独刷新
                 </span>
               </div>
-              <div class="card-head-right">
-                <el-input
-                  v-model="keyword"
-                  placeholder="搜索站点 / 用户名 / 等级"
-                  clearable
-                  :prefix-icon="Search"
-                  class="search-input"
-                />
-                <el-select
-                  v-model="statusFilter"
-                  placeholder="全部状态"
-                  clearable
-                  class="status-select"
+              <div class="card-head-right" :class="{ 'is-filter-open': filterPanelOpen }">
+                <MobileFilterCollapse
+                  v-model:open="filterPanelOpen"
+                  icon-only
+                  :hint="activeFilterHint"
                 >
-                  <el-option label="获取成功" value="ok" />
-                  <el-option label="获取失败" value="fail" />
-                  <el-option label="尚未获取" value="pending" />
-                </el-select>
-                <!-- 保号状态：按「当前等级是否达到该站保号等级」筛选，方便挑出还没养到保号线的站 -->
-                <el-select
-                  v-model="keepAliveFilter"
-                  placeholder="全部保号状态"
-                  clearable
-                  class="keep-select"
-                >
-                  <el-option label="已保号" value="kept" />
-                  <el-option label="未保号" value="unmet" />
-                  <el-option label="无法判定" value="unknown" />
-                </el-select>
-                <!-- 标签来自「站点管理」里给站点打的标签；多选时命中任一标签即显示 -->
-                <el-select
-                  v-model="tagFilter"
-                  multiple
-                  collapse-tags
-                  collapse-tags-tooltip
-                  clearable
-                  placeholder="按标签筛选"
-                  class="tag-select"
-                  :disabled="!allTags.length"
-                >
-                  <el-option v-for="tag in allTags" :key="tag" :label="tag" :value="tag" />
-                </el-select>
+                  <el-input
+                    v-model="keyword"
+                    placeholder="搜索站点 / 用户名 / 等级"
+                    clearable
+                    :prefix-icon="Search"
+                    class="search-input"
+                  />
+                  <el-select
+                    v-model="statusFilter"
+                    placeholder="全部状态"
+                    clearable
+                    class="status-select"
+                  >
+                    <el-option label="获取成功" value="ok" />
+                    <el-option label="获取失败" value="fail" />
+                    <el-option label="尚未获取" value="pending" />
+                  </el-select>
+                  <!-- 保号状态：按「当前等级是否达到该站保号等级」筛选，方便挑出还没养到保号线的站 -->
+                  <el-select
+                    v-model="keepAliveFilter"
+                    placeholder="全部保号状态"
+                    clearable
+                    class="keep-select"
+                  >
+                    <el-option label="已保号" value="kept" />
+                    <el-option label="未保号" value="unmet" />
+                    <el-option label="无法判定" value="unknown" />
+                  </el-select>
+                  <!-- 标签来自「站点管理」里给站点打的标签；多选时命中任一标签即显示 -->
+                  <el-select
+                    v-model="tagFilter"
+                    multiple
+                    collapse-tags
+                    collapse-tags-tooltip
+                    clearable
+                    placeholder="按标签筛选"
+                    class="tag-select"
+                    :disabled="!allTags.length"
+                  >
+                    <el-option v-for="tag in allTags" :key="tag" :label="tag" :value="tag" />
+                  </el-select>
+                  <!-- 手机端展开面板后才看得到的清空入口：一键回到未筛选 -->
+                  <el-button
+                    v-if="activeFilterCount"
+                    class="filter-clear-btn"
+                    size="small"
+                    @click="clearFilters"
+                  >
+                    清空筛选条件
+                  </el-button>
+                </MobileFilterCollapse>
               </div>
             </div>
             <div class="table-body">
+              <!-- 手机端改渲染卡片：15 列在窄屏只能横向拖，卡片一屏两行看全 -->
               <el-table
+                v-if="!isMobile"
                 v-loading="loading"
                 :data="filteredRows"
                 class="site-data-table"
@@ -199,15 +246,23 @@
               >
                 <template #empty>
                   <el-empty
-                    description="暂无站点数据：请先在站点管理里为站点配置 Cookie / Passkey，再点「刷新数据」"
+                    description="暂无站点数据：请先在站点管理里为站点配置 Cookie / Passkey，再点右上角的刷新图标"
                   />
                 </template>
 
-                <el-table-column prop="nickname" label="站点" min-width="150" sortable>
+                <!-- 站点列固定在左侧：手机端横向滚到后面几列时仍能对上站名 -->
+                <el-table-column
+                  prop="nickname"
+                  label="站点"
+                  min-width="150"
+                  sortable
+                  fixed="left"
+                >
                   <template #default="scope">
                     <div class="site-cell">
                       <span class="site-name">
-                        <!-- 站点名是链接：点击打开站点首页；刷新只走右边的图标，避免误触 -->
+                        <!-- 站点名是链接：点击打开站点首页。单站刷新挪到「操作」列，
+                             避免和站名挤在一起被误点（触屏下一次误点就是一轮真实抓取） -->
                         <a
                           v-if="siteHomeUrl(scope.row)"
                           class="site-link"
@@ -221,20 +276,6 @@
                         <span v-else class="site-link is-muted">
                           {{ scope.row.nickname || scope.row.site_code }}
                         </span>
-                        <el-tooltip content="刷新该站点数据" placement="top" :show-after="300">
-                          <el-icon
-                            :class="[
-                              'site-refresh-icon',
-                              {
-                                'is-loading': isSiteRefreshing(scope.row),
-                                'is-blocked': refreshing,
-                              },
-                            ]"
-                            @click="refreshSite(scope.row)"
-                          >
-                            <Refresh />
-                          </el-icon>
-                        </el-tooltip>
                       </span>
                       <el-tooltip
                         v-if="scope.row.site_code"
@@ -328,7 +369,13 @@
                   sortable
                 >
                   <template #default="scope">
-                    <span class="mono">{{ formatBytes(scope.row.uploaded) }}</span>
+                    <el-tooltip
+                      :disabled="!(scope.row.true_uploaded > 0)"
+                      :content="`实际上传量：${formatBytes(scope.row.true_uploaded)}`"
+                      placement="top"
+                    >
+                      <span class="mono">{{ formatBytes(scope.row.uploaded) }}</span>
+                    </el-tooltip>
                   </template>
                 </el-table-column>
 
@@ -340,24 +387,58 @@
                   sortable
                 >
                   <template #default="scope">
-                    <span class="mono">{{ formatBytes(scope.row.downloaded) }}</span>
+                    <el-tooltip
+                      :disabled="!(scope.row.true_downloaded > 0)"
+                      :content="`实际下载量：${formatBytes(scope.row.true_downloaded)}`"
+                      placement="top"
+                    >
+                      <span class="mono">{{ formatBytes(scope.row.downloaded) }}</span>
+                    </el-tooltip>
                   </template>
                 </el-table-column>
 
                 <el-table-column prop="ratio" label="分享率" width="100" align="right" sortable>
                   <template #default="scope">
-                    <span :class="['ratio-value', ratioClass(scope.row)]">{{
-                      formatRatio(scope.row.ratio)
-                    }}</span>
+                    <el-tooltip
+                      :disabled="!(scope.row.true_ratio > 0)"
+                      :content="`实际分享率：${formatRatio(scope.row.true_ratio)}`"
+                      placement="top"
+                    >
+                      <span :class="['ratio-value', ratioClass(scope.row)]">{{
+                        formatRatio(scope.row.ratio)
+                      }}</span>
+                    </el-tooltip>
                   </template>
                 </el-table-column>
 
-                <el-table-column prop="seeding" label="做种" width="90" align="right" sortable />
+                <el-table-column prop="uploads" label="发种数" width="100" align="right" sortable>
+                  <template #default="scope">
+                    <span class="mono">{{ scope.row.uploads > 0 ? scope.row.uploads : '—' }}</span>
+                  </template>
+                </el-table-column>
+
+                <el-table-column prop="seeding" label="做种" width="90" align="right" sortable>
+                  <template #default="scope">
+                    <el-tooltip
+                      :disabled="!seedDetailText(scope.row)"
+                      :content="seedDetailText(scope.row)"
+                      placement="top"
+                    >
+                      <span>{{ scope.row.seeding }}</span>
+                    </el-tooltip>
+                  </template>
+                </el-table-column>
                 <el-table-column prop="leeching" label="下载中" width="90" align="right" sortable />
 
                 <el-table-column prop="bonus" label="魔力值" width="110" align="right" sortable>
                   <template #default="scope">
-                    <span class="mono">{{ formatBonus(scope.row.bonus) }}</span>
+                    <el-tooltip
+                      :disabled="!(scope.row.bonus_per_hour > 0)"
+                      :content="`时魔：${formatBonus(scope.row.bonus_per_hour)} / 小时`"
+                      placement="top"
+                    >
+                      <span class="mono">{{ formatBonus(scope.row.bonus) }}</span>
+                    </el-tooltip>
                   </template>
                 </el-table-column>
 
@@ -397,14 +478,188 @@
                     <span class="time-text">{{ scope.row.fetched_at || '—' }}</span>
                   </template>
                 </el-table-column>
+
+                <!-- 操作：站点数据（近 7 天上传折线 + 明细表）与单站刷新并排，刷新不再是紧贴站名的小图标 -->
+                <el-table-column label="操作" width="130" align="center" fixed="right">
+                  <template #default="scope">
+                    <div class="action-cell">
+                      <el-button
+                        link
+                        type="primary"
+                        size="small"
+                        :disabled="!scope.row.site_code"
+                        @click="openSiteHistory(scope.row)"
+                      >
+                        站点数据
+                      </el-button>
+                      <el-tooltip content="刷新该站点数据" placement="top" :show-after="300">
+                        <el-icon
+                          :class="[
+                            'site-refresh-icon',
+                            {
+                              'is-loading': isSiteRefreshing(scope.row),
+                              'is-blocked': refreshing,
+                            },
+                          ]"
+                          @click="refreshSite(scope.row)"
+                        >
+                          <Refresh />
+                        </el-icon>
+                      </el-tooltip>
+                    </div>
+                  </template>
+                </el-table-column>
               </el-table>
+
+              <!-- 手机端卡片列表：站点名 + 状态一行，关键指标两行，底部两个操作按钮 -->
+              <div v-else v-loading="loading" class="site-data-cards pt-mobile-cards">
+                <div v-if="!filteredRows.length" class="pt-m-card__empty">
+                  {{
+                    rows.length
+                      ? '没有符合筛选条件的站点'
+                      : '暂无站点数据：请先在站点管理里为站点配置 Cookie / Passkey，再点右上角的刷新图标'
+                  }}
+                </div>
+                <div
+                  v-for="row in filteredRows"
+                  :key="row.site_code || row.nickname"
+                  class="pt-m-card site-card"
+                >
+                  <div class="pt-m-card__head">
+                    <div class="pt-m-card__head-main">
+                      <div class="site-card-title">
+                        <a
+                          v-if="siteHomeUrl(row)"
+                          class="pt-m-card__title site-link"
+                          :href="siteHomeUrl(row)"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          {{ row.nickname || row.site_code }}
+                        </a>
+                        <span v-else class="pt-m-card__title">
+                          {{ row.nickname || row.site_code }}
+                        </span>
+                        <div class="pt-m-card__sub">
+                          {{ row.site_code || '—' }}
+                          <template v-if="row.username"> · {{ row.username }}</template>
+                        </div>
+                      </div>
+                    </div>
+                    <el-tag :type="statusTagType(row.status)" size="small" effect="light">
+                      {{ statusText(row.status) }}
+                    </el-tag>
+                  </div>
+
+                  <div class="pt-m-card__tags">
+                    <el-tag
+                      v-if="row.user_class"
+                      size="small"
+                      effect="light"
+                      :type="levelTagType(row.user_class)"
+                      @click="openLevels(row)"
+                    >
+                      {{ row.user_class }}
+                    </el-tag>
+                    <el-tag
+                      v-if="keepAliveLevelName(row)"
+                      size="small"
+                      type="success"
+                      effect="plain"
+                      :class="{ 'is-manual': !!row.keep_alive_level }"
+                      @click="openKeepPicker(row)"
+                    >
+                      保号 {{ keepAliveLevelName(row) }}
+                    </el-tag>
+                    <el-tag
+                      v-else-if="hasLevels(row)"
+                      size="small"
+                      type="warning"
+                      effect="plain"
+                      @click="openKeepPicker(row)"
+                    >
+                      保号未识别
+                    </el-tag>
+                    <el-tag v-if="row.tags?.length" size="small" type="info" effect="plain">
+                      {{ row.tags.join(' · ') }}
+                    </el-tag>
+                  </div>
+
+                  <div class="pt-m-card__rows">
+                    <div class="pt-m-card__row">
+                      <span class="pt-m-card__label">分享率</span>
+                      <span class="pt-m-card__value" :class="['ratio-value', ratioClass(row)]">
+                        {{ formatRatio(row.ratio) }}
+                        <span v-if="row.true_ratio > 0" class="site-card-dim">
+                          （实际 {{ formatRatio(row.true_ratio) }}）
+                        </span>
+                      </span>
+                    </div>
+                    <div class="pt-m-card__row">
+                      <span class="pt-m-card__label">流量</span>
+                      <span class="pt-m-card__value mono">
+                        ↑ {{ formatBytes(row.uploaded) }} / ↓ {{ formatBytes(row.downloaded) }}
+                      </span>
+                    </div>
+                    <div class="pt-m-card__row">
+                      <span class="pt-m-card__label">做种</span>
+                      <span class="pt-m-card__value">
+                        {{ row.seeding }} 个
+                        <span v-if="row.leeching" class="site-card-dim">
+                          · 下载中 {{ row.leeching }}
+                        </span>
+                        <span class="site-card-dim">
+                          · 发种 {{ row.uploads > 0 ? row.uploads : '—' }}
+                        </span>
+                      </span>
+                    </div>
+                    <div class="pt-m-card__row">
+                      <span class="pt-m-card__label">魔力</span>
+                      <span class="pt-m-card__value mono">
+                        {{ formatBonus(row.bonus) }}
+                        <span class="site-card-dim">· 做种积分 {{ formatBonus(row.seed_bonus) }}</span>
+                      </span>
+                    </div>
+                    <div class="pt-m-card__row">
+                      <span class="pt-m-card__label">更新时间</span>
+                      <span class="pt-m-card__value">{{ row.fetched_at || '—' }}</span>
+                    </div>
+                    <div v-if="row.status === 'fail' && row.message" class="pt-m-card__row">
+                      <span class="pt-m-card__label">失败原因</span>
+                      <span class="pt-m-card__value is-fail pt-m-card__clamp">{{ row.message }}</span>
+                    </div>
+                  </div>
+
+                  <div class="pt-m-card__actions">
+                    <el-button
+                      size="small"
+                      :disabled="!row.site_code"
+                      @click="openSiteHistory(row)"
+                    >
+                      站点数据
+                    </el-button>
+                    <el-button
+                      size="small"
+                      type="primary"
+                      plain
+                      :icon="Refresh"
+                      :loading="isSiteRefreshing(row)"
+                      :disabled="refreshing"
+                      @click="refreshSite(row)"
+                    >
+                      刷新
+                    </el-button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
       </el-tab-pane>
 
       <el-tab-pane label="当日增量" name="daily">
-        <div class="tab-pane-body">
+        <!-- is-scroll-pane：内容比可视区高时让整块跟着页面滚，避免明细表被裁掉 -->
+        <div class="tab-pane-body is-scroll-pane">
           <!-- 日期选择放在 Tab 顶部：一行控制下方两个饼图和明细表，避免只改表格不改图 -->
           <div class="tab-toolbar glass-card glass-rounded">
             <div class="toolbar-left">
@@ -513,7 +768,14 @@
                   <el-empty :description="dailyEmptyText" />
                 </template>
 
-                <el-table-column prop="nickname" label="站点" min-width="150" sortable>
+                <!-- 站点列固定在左侧：手机端横向滚到后面几列时仍能对上站名 -->
+                <el-table-column
+                  prop="nickname"
+                  label="站点"
+                  min-width="150"
+                  sortable
+                  fixed="left"
+                >
                   <template #default="scope">
                     <span class="site-name">{{ scope.row.nickname || scope.row.site_code }}</span>
                   </template>
@@ -623,7 +885,7 @@
 
       <!-- 上传趋势：近 N 天总上传增量 + 自选站点折线，支持按天/按月 -->
       <el-tab-pane label="上传趋势" name="trend">
-        <div class="tab-pane-body">
+        <div class="tab-pane-body is-scroll-pane">
           <div class="tab-toolbar trend-toolbar glass-card glass-rounded">
             <div class="trend-toolbar-row">
               <!-- 预设跟粒度绑定：按天看「近 N 天」，按月看「近 N 月 / 全部」，两套各自记忆 -->
@@ -1097,6 +1359,120 @@
         >
       </template>
     </el-dialog>
+
+    <!-- 单站数据：近 N 天上传量折线 + 明细表，区间可自选（默认近 7 天） -->
+    <el-dialog
+      v-model="siteHistoryVisible"
+      :title="`${siteHistorySite} · 站点数据`"
+      width="980px"
+      top="6vh"
+      destroy-on-close
+      class="site-history-dialog"
+      @opened="renderSiteHistory"
+      @closed="closeSiteHistory"
+    >
+      <div class="history-toolbar">
+        <el-radio-group v-model="siteHistoryPreset" size="small" @change="onSiteHistoryPresetChange">
+          <el-radio-button label="7">近 7 天</el-radio-button>
+          <el-radio-button label="30">近 30 天</el-radio-button>
+          <el-radio-button label="90">近 90 天</el-radio-button>
+          <el-radio-button label="custom">自定义</el-radio-button>
+        </el-radio-group>
+        <el-date-picker
+          v-if="siteHistoryPreset === 'custom'"
+          v-model="siteHistoryRange"
+          type="daterange"
+          size="small"
+          unlink-panels
+          range-separator="至"
+          start-placeholder="开始日期"
+          end-placeholder="结束日期"
+          value-format="YYYY-MM-DD"
+          :disabled-date="disableFutureDate"
+          class="history-range"
+          @change="loadSiteHistory()"
+        />
+        <span class="history-summary">{{ siteHistorySummary }}</span>
+        <el-button
+          size="small"
+          :icon="Refresh"
+          :loading="siteHistoryLoading"
+          @click="loadSiteHistory()"
+          >刷新</el-button
+        >
+      </div>
+
+      <div v-show="siteHistoryHasData" ref="siteHistoryChartRef" class="history-chart"></div>
+      <el-empty
+        v-if="!siteHistoryHasData && !siteHistoryLoading"
+        description="所选区间没有可比的上传增量：站点需要至少两次跨天采样才能算出日增量"
+        :image-size="56"
+        class="history-empty"
+      />
+
+      <el-table
+        v-loading="siteHistoryLoading"
+        :data="siteHistoryData?.points || []"
+        class="history-table"
+        border
+        height="280"
+        :default-sort="{ prop: 'stat_date', order: 'descending' }"
+      >
+        <template #empty>
+          <el-empty description="还没有采样记录" :image-size="56" />
+        </template>
+        <el-table-column prop="stat_date" label="日期" width="150" sortable>
+          <template #default="scope">
+            <span class="time-text">{{ scope.row.stat_date }}</span>
+            <el-tag v-if="!scope.row.has_sample" size="small" type="info" effect="plain" class="no-sample-tag"
+              >无采样</el-tag
+            >
+          </template>
+        </el-table-column>
+        <el-table-column prop="uploaded_delta" label="上传增量" min-width="110" align="right" sortable>
+          <template #default="scope">
+            <span :class="['mono', deltaClass(scope.row.uploaded_delta)]">
+              {{ formatDeltaBytes(scope.row.uploaded_delta) }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="downloaded_delta" label="下载增量" min-width="110" align="right" sortable>
+          <template #default="scope">
+            <span :class="['mono', deltaClass(scope.row.downloaded_delta)]">
+              {{ formatDeltaBytes(scope.row.downloaded_delta) }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="uploaded" label="累计上传" min-width="110" align="right" sortable>
+          <template #default="scope">
+            <span class="mono">{{ scope.row.has_sample ? formatBytes(scope.row.uploaded) : '—' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="downloaded" label="累计下载" min-width="110" align="right" sortable>
+          <template #default="scope">
+            <span class="mono">{{
+              scope.row.has_sample ? formatBytes(scope.row.downloaded) : '—'
+            }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="seeding" label="做种" width="90" align="right" sortable>
+          <template #default="scope">
+            <span>{{ scope.row.has_sample ? scope.row.seeding : '—' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="samples" label="采样" width="80" align="center" sortable>
+          <template #default="scope">
+            <span class="time-text">{{ scope.row.has_sample ? `${scope.row.samples} 次` : '—' }}</span>
+          </template>
+        </el-table-column>
+        <el-table-column prop="last_at" label="更新时间" width="165" align="center" sortable>
+          <template #default="scope">
+            <span v-if="scope.row.last_at" class="time-text">{{ scope.row.last_at }}</span>
+            <span v-else class="muted">—</span>
+          </template>
+        </el-table-column>
+      </el-table>
+    </el-dialog>
   </div>
 </template>
 
@@ -1127,6 +1503,8 @@ import {
   Upload,
 } from '@element-plus/icons-vue'
 import { ElMessage } from '@/utils/uiNotify'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
+import { useIsMobile } from '@/utils/useIsMobile'
 import { ensureSiteOrderLoaded } from '@/utils/siteOrder'
 import {
   buildUpgradePaths,
@@ -1142,6 +1520,8 @@ type UserLevelRow = {
   privileges: string
   /** 保号等级：站点「账号保留规则」里「该等级及以上用户会永远保留账号」的起点，前端用蓝色标出 */
   keep_alive: boolean
+  /** 隐藏等级（VIP / 工作组 / 管理组）：默认不展示，只有当前角色正好是这一级时才显示 */
+  special?: boolean
 }
 
 type SiteProfileRow = {
@@ -1153,13 +1533,24 @@ type SiteProfileRow = {
   user_class: string
   uploaded: number
   downloaded: number
+  /** 站点统计的「实际」流量（剔除促销后的口径），站点不提供时为 0 */
+  true_uploaded: number
+  true_downloaded: number
+  /** 实际分享率，站点不提供时为 0 */
+  true_ratio: number
   /** -1 表示无限分享率（站点显示 ∞） */
   ratio: number
   bonus: number
   /** 做种积分（与魔力值是两套体系，部分站叫「做种得分」） */
   seed_bonus: number
+  /** 时魔：每小时可获得的魔力值，站点不提供时为 0 */
+  bonus_per_hour: number
   seeding: number
+  /** 做种体积（字节），站点不提供时为 0 */
+  seeding_size: number
   leeching: number
+  /** 发种数，站点不提供时为 0 */
+  uploads: number
   invites: number
   join_date: string
   source: string
@@ -1235,6 +1626,40 @@ type TrendData = {
   days: number
 }
 
+/** 单站历史里的一天：区间内每天都占位，has_sample=false 表示那天没采到该站数据 */
+type SiteHistoryPoint = {
+  stat_date: string
+  label: string
+  has_sample: boolean
+  uploaded: number
+  downloaded: number
+  bonus: number
+  seed_bonus: number
+  seeding: number
+  uploaded_delta: number | null
+  downloaded_delta: number | null
+  bonus_delta: number | null
+  seed_bonus_delta: number | null
+  samples: number
+  last_at: string
+  base_date: string
+  has_baseline: boolean
+}
+
+/** 单站历史接口返回（弹框的折线图与明细表共用这一份数据） */
+type SiteHistoryData = {
+  site_code: string
+  nickname: string
+  from: string
+  to: string
+  days: number
+  labels: string[]
+  points: SiteHistoryPoint[]
+  total_uploaded_delta: number
+  total_downloaded_delta: number
+  sampled_days: number
+}
+
 const rows = ref<SiteProfileRow[]>([])
 const loading = ref(false)
 const refreshing = ref(false)
@@ -1251,6 +1676,30 @@ const tagFilter = ref<string[]>([])
  * 与「状态」「标签」并列，各自独立生效。
  */
 const keepAliveFilter = ref<'' | KeepAliveState>('')
+/** 手机端改渲染卡片列表（表格 15 列在窄屏只能横向拖） */
+const isMobile = useIsMobile()
+/** 移动端筛选面板是否展开：展开时卡片头让出整行，避免面板被标题挤窄 */
+const filterPanelOpen = ref(false)
+
+/** 当前生效的筛选条件数（只用于移动端提示与「清空」按钮的显隐） */
+const activeFilterCount = computed(() => {
+  let count = 0
+  if (keyword.value.trim()) count += 1
+  if (statusFilter.value) count += 1
+  if (keepAliveFilter.value) count += 1
+  if (tagFilter.value.length) count += 1
+  return count
+})
+
+const activeFilterHint = computed(() => (activeFilterCount.value ? `已筛 ${activeFilterCount.value} 项` : ''))
+
+/** 清空全部筛选条件（移动端展开面板里的按钮；桌面端直接点各控件自带的清除即可） */
+const clearFilters = () => {
+  keyword.value = ''
+  statusFilter.value = ''
+  keepAliveFilter.value = ''
+  tagFilter.value = []
+}
 
 // 当日增量表：日期为空表示「今天」，由后端按服务器时区判定（避免浏览器时区与库时区不一致）
 const dailyDate = ref('')
@@ -1390,6 +1839,7 @@ const resizePies = () => {
 const resizeCharts = () => {
   resizePies()
   trendChart?.resize()
+  siteHistoryChart?.resize()
 }
 
 // 切到增量 / 趋势 Tab 时容器才有宽度，这里补一次绘制
@@ -1767,6 +2217,175 @@ watch(trendSites, (value) => {
   void renderTrend()
 })
 
+// ───────────────────────── 单站数据弹框（近 N 天折线 + 明细表） ─────────────────────────
+
+type SiteHistoryPreset = '7' | '30' | '90' | 'custom'
+
+const siteHistoryVisible = ref(false)
+const siteHistorySite = ref('')
+const siteHistoryCode = ref('')
+const siteHistoryPreset = ref<SiteHistoryPreset>('7')
+const siteHistoryRange = ref<[string, string] | null>(null)
+const siteHistoryLoading = ref(false)
+const siteHistoryData = ref<SiteHistoryData | null>(null)
+const siteHistoryChartRef = ref<HTMLDivElement | null>(null)
+let siteHistoryChart: EChartsType | null = null
+
+/** 打开某站的数据弹框：默认近 7 天，切站点时把上一次的区间选择复位 */
+const openSiteHistory = (row: SiteProfileRow) => {
+  if (!row.site_code) return
+  const switching = siteHistoryCode.value !== row.site_code
+  siteHistoryCode.value = row.site_code
+  siteHistorySite.value = row.nickname || row.site_code
+  if (switching) {
+    siteHistoryPreset.value = '7'
+    siteHistoryRange.value = null
+    siteHistoryData.value = null
+  }
+  siteHistoryVisible.value = true
+  void loadSiteHistory()
+}
+
+/** 弹框里的区间换算：预设按「近 N 天（含今天）」，自定义用用户选的两天 */
+const resolveSiteHistoryQuery = (): { from: string; to: string } => {
+  const to = formatLocalDate(new Date())
+  if (siteHistoryPreset.value === 'custom') {
+    return siteHistoryRange.value?.length === 2
+      ? { from: siteHistoryRange.value[0], to: siteHistoryRange.value[1] }
+      : { from: '', to }
+  }
+  const days = Number(siteHistoryPreset.value) || 7
+  const start = new Date()
+  start.setDate(start.getDate() - (days - 1))
+  return { from: formatLocalDate(start), to }
+}
+
+const onSiteHistoryPresetChange = () => {
+  // 自定义要等用户选完日期再请求，避免拿旧区间去查
+  if (siteHistoryPreset.value === 'custom' && !(siteHistoryRange.value?.length === 2)) return
+  void loadSiteHistory()
+}
+
+/** 拉取单站历史：一次拿回折线点和明细行 */
+const loadSiteHistory = async () => {
+  if (!siteHistoryCode.value) return
+  if (siteHistoryPreset.value === 'custom' && !(siteHistoryRange.value?.length === 2)) return
+  const query = resolveSiteHistoryQuery()
+  siteHistoryLoading.value = true
+  try {
+    const response = await axios.get('/api/sites/profiles/history', {
+      params: { site: siteHistoryCode.value, ...query },
+    })
+    siteHistoryData.value = (response.data?.data as SiteHistoryData | undefined) ?? null
+    await renderSiteHistory()
+  } catch (error) {
+    ElMessage.error(`加载站点历史数据失败：${errorReason(error)}`)
+    console.error('加载站点历史数据失败:', error)
+  } finally {
+    siteHistoryLoading.value = false
+  }
+}
+
+/** 区间内有没有可画的上传增量（全 null 时画图没有意义，让位给空态） */
+const siteHistoryHasData = computed(() =>
+  (siteHistoryData.value?.points || []).some((point) => point.uploaded_delta !== null),
+)
+
+/** 弹框顶部的区间汇总：合计 / 日均 / 有采样天数 */
+const siteHistorySummary = computed(() => {
+  const data = siteHistoryData.value
+  if (!data) return ''
+  const average = data.sampled_days > 0 ? data.total_uploaded_delta / data.sampled_days : 0
+  return `区间合计 ${formatDeltaBytes(data.total_uploaded_delta)} · 日均 ${formatBytes(average)} · 有采样 ${data.sampled_days}/${data.days} 天`
+})
+
+const buildSiteHistoryOption = (data: SiteHistoryData) => {
+  const textColor = cssColor('--el-text-color-secondary', '#909399')
+  const lineColor = cssColor('--el-border-color-lighter', '#ebeef5')
+  return {
+    grid: { left: 12, right: 18, top: 18, bottom: 8, containLabel: true },
+    tooltip: {
+      trigger: 'axis',
+      axisPointer: { type: 'line' },
+      formatter: (params: unknown) => {
+        const list = Array.isArray(params) ? params : [params]
+        const first = list[0] as { dataIndex?: number; axisValue?: string } | undefined
+        const index = first?.dataIndex ?? -1
+        const point = index >= 0 ? data.points[index] : undefined
+        if (!point) return ''
+        const lines = [`<b>${point.stat_date}</b>`]
+        if (!point.has_sample) {
+          lines.push('无采样')
+          return lines.join('<br/>')
+        }
+        lines.push(`上传增量：${formatDeltaBytes(point.uploaded_delta)}`)
+        lines.push(`下载增量：${formatDeltaBytes(point.downloaded_delta)}`)
+        lines.push(`累计上传：${formatBytes(point.uploaded)}`)
+        lines.push(`累计下载：${formatBytes(point.downloaded)}`)
+        if (point.samples > 0) lines.push(`采样 ${point.samples} 次`)
+        return lines.join('<br/>')
+      },
+    },
+    xAxis: {
+      type: 'category',
+      boundaryGap: false,
+      data: data.labels,
+      axisLabel: {
+        color: textColor,
+        fontSize: 11,
+        hideOverlap: true,
+        rotate: data.labels.length > 31 ? 35 : 0,
+      },
+      axisLine: { lineStyle: { color: lineColor } },
+    },
+    yAxis: {
+      type: 'value',
+      axisLabel: {
+        color: textColor,
+        fontSize: 11,
+        formatter: (value: number) => formatBytes(value, 1),
+      },
+      splitLine: { lineStyle: { color: lineColor, type: 'dashed' } },
+    },
+    series: [
+      {
+        name: '上传增量',
+        type: 'line' as const,
+        smooth: true,
+        // 点数少时画出圆点，方便对着下方表格核对某一天
+        showSymbol: data.points.length <= 31,
+        symbolSize: 5,
+        connectNulls: false,
+        data: data.points.map((point) => point.uploaded_delta),
+        lineStyle: { width: 2 },
+        areaStyle: { opacity: 0.14 },
+        color: PIE_COLORS[0],
+      },
+    ],
+  }
+}
+
+/** 重绘弹框折线图：弹框未打开 / 容器不存在时不动（等 @opened 再画） */
+const renderSiteHistory = async () => {
+  await nextTick()
+  const data = siteHistoryData.value
+  if (!siteHistoryVisible.value || !data || !siteHistoryHasData.value || !siteHistoryChartRef.value) {
+    siteHistoryChart?.dispose()
+    siteHistoryChart = null
+    return
+  }
+  siteHistoryChart = siteHistoryChart ?? echarts.init(siteHistoryChartRef.value)
+  siteHistoryChart.setOption(buildSiteHistoryOption(data), true)
+  siteHistoryChart.resize()
+}
+
+/** destroy-on-close 会把容器一起销毁，关弹框时顺手释放图表实例 */
+const closeSiteHistory = () => {
+  siteHistoryChart?.dispose()
+  siteHistoryChart = null
+  siteHistoryData.value = null
+}
+
 // 等级详情弹层
 const levelDialogVisible = ref(false)
 const levelDialogSite = ref('')
@@ -1871,6 +2490,14 @@ const ratioClass = (row: SiteProfileRow): string => {
 const formatBonus = (bonus: number | null | undefined): string => {
   if (!bonus) return '0'
   return bonus >= 1000 ? Math.round(bonus).toLocaleString() : bonus.toFixed(1)
+}
+
+/** 做种列悬停说明：做种体积 + 发种数（站点没给这两项时返回空串，tooltip 自动禁用） */
+const seedDetailText = (row: SiteProfileRow): string => {
+  const parts: string[] = []
+  if (row.seeding_size > 0) parts.push(`做种体积：${formatBytes(row.seeding_size)}`)
+  if (row.uploads > 0) parts.push(`发种数：${row.uploads}`)
+  return parts.join(' · ')
 }
 
 /** 注册时间：站点格式五花八门（2025-11-13 / 2025/11/13 / 2025-11-13 08:30），统一显示成 YYYY-MM-DD */
@@ -2037,6 +2664,8 @@ const keepAliveState = (row: SiteProfileRow): KeepAliveState => {
   if (keepIndex < 0) return 'unknown'
   const currentIndex = findCurrentLevelIndex(levels, row.user_class)
   if (currentIndex < 0) return 'unknown'
+  // 隐藏/工作组等级（保种员、发布员…）不在升级阶梯上，不能按下标算成「已保号」。
+  if (levels[currentIndex]?.special) return 'unknown'
   return currentIndex >= keepIndex ? 'kept' : 'unmet'
 }
 
@@ -2074,6 +2703,7 @@ const keepProgressText = (row: SiteProfileRow): string => {
   const current = (row.user_class || '').trim()
   const currentIndex = findCurrentLevelIndex(levels, row.user_class)
   if (currentIndex < 0) return current ? `当前等级 ${current}，未在等级表中匹配到` : ''
+  if (levels[currentIndex]?.special) return `当前为特殊用户组（${current}），不参与保号判定`
   if (currentIndex >= keepIndex) return `当前 ${current}，已保号`
   return `当前 ${current}，还差 ${keepIndex - currentIndex} 级`
 }
@@ -2445,11 +3075,73 @@ const refreshSite = async (row: SiteProfileRow) => {
   }
 }
 
+/**
+ * 刷新期间轮询列表的间隔。
+ * ⚠️ 刷新走一次全量请求，不拆批次：后端 Refresh 内部已按 refreshConcurrency(6) 并发抓，
+ * 前端拆成多批串行只会把总耗时成倍拉长。但后端每抓完一个站就落库，
+ * 所以刷新期间 GET 列表就能拿到真实进度（已处理站点数）。
+ */
+const REFRESH_POLL_INTERVAL = 2500
+/** 刷新进度（已处理 / 总数），跑完置空 */
+const refreshProgress = ref<{ done: number; total: number } | null>(null)
+/** 组件卸载后停止轮询 */
+let refreshCancelled = false
+
+/** 定时刷新每天的时间点数：图标角标，不点开弹窗也知道定时开着 */
+const schedulePointCount = computed(
+  () => scheduleForm.value.times.filter((time) => Boolean(time)).length,
+)
+
+/** 刷新进度百分比（刷新图标角标） */
+const refreshPercent = computed(() => {
+  const progress = refreshProgress.value
+  if (!progress || !progress.total) return 0
+  return Math.round((progress.done / progress.total) * 100)
+})
+
+const refreshTooltip = computed(() => {
+  if (!refreshing.value) return '刷新全部站点数据'
+  const progress = refreshProgress.value
+  // 还没拿到总数（首次进入、列表为空）时只说在抓，不显示 0/0
+  return progress ? `正在抓取站点数据… ${progress.done}/${progress.total}` : '正在抓取站点数据…'
+})
+
 const refreshAll = async () => {
   if (refreshing.value) return
   refreshing.value = true
+  refreshCancelled = false
+
+  // 刷新前的抓取时间：本轮里 fetched_at 变了就说明这个站已经处理过（成功或失败都会落库）
+  const beforeFetchedAt = new Map<string, string>()
+  rows.value.forEach((row) => beforeFetchedAt.set(row.site_code, row.fetched_at || ''))
+  const total = rows.value.length
+  refreshProgress.value = total ? { done: 0, total } : null
+
+  let pollTimer: number | null = null
+  let polling = false
+  const pollProgress = async () => {
+    if (polling || refreshCancelled) return
+    polling = true
+    try {
+      const response = await axios.get('/api/sites/profiles', { timeout: 15000 })
+      const data = response.data?.data
+      if (!Array.isArray(data) || refreshCancelled) return
+      // 边抓边显示：已处理完的站点立刻出现在表格里
+      applyProfiles(data as SiteProfileRow[])
+      const done = (data as SiteProfileRow[]).filter(
+        (item) => item.fetched_at && item.fetched_at !== beforeFetchedAt.get(item.site_code),
+      ).length
+      refreshProgress.value = { done: Math.min(done, total), total }
+    } catch {
+      // 轮询失败（服务端正忙）不影响主流程，下一轮再试
+    } finally {
+      polling = false
+    }
+  }
+
   try {
-    const response = await axios.post('/api/sites/profiles/refresh', {})
+    if (total) pollTimer = window.setInterval(pollProgress, REFRESH_POLL_INTERVAL)
+    const response = await axios.post('/api/sites/profiles/refresh', {}, { timeout: 300000 })
     const data = response.data?.data
     if (Array.isArray(data)) {
       // 顺序即站点管理页的顺序（后端按 sort_order 返回），不在这里重排。
@@ -2460,16 +3152,21 @@ const refreshAll = async () => {
     const failed = rows.value.filter((row) => row.status === 'fail').length
     // 抓取成功会写当天快照，顺便把「当日增量」表刷新成最新值。
     await loadDaily(dailyDate.value || undefined)
+    if (refreshCancelled) return
     if (failed > 0) {
       ElMessage.warning(`站点数据已刷新，${failed} 个站点获取失败`)
     } else {
       ElMessage.success('站点数据已刷新')
     }
   } catch (error) {
-    ElMessage.error('刷新站点数据失败')
-    console.error('刷新站点数据失败:', error)
+    if (!refreshCancelled) {
+      ElMessage.error('刷新站点数据失败')
+      console.error('刷新站点数据失败:', error)
+    }
   } finally {
+    if (pollTimer !== null) window.clearInterval(pollTimer)
     refreshing.value = false
+    refreshProgress.value = null
   }
 }
 
@@ -2737,11 +3434,15 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  // 分批刷新走到一半就离开页面：不再发下一批，避免后台无谓地打站点
+  refreshCancelled = true
   window.removeEventListener('resize', resizeCharts)
   uploadPieChart = disposePie(uploadPieChart)
   downloadPieChart = disposePie(downloadPieChart)
   trendChart?.dispose()
   trendChart = null
+  siteHistoryChart?.dispose()
+  siteHistoryChart = null
 })
 </script>
 
@@ -2783,6 +3484,50 @@ onBeforeUnmount(() => {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+
+/* 顶部两个动作（定时刷新 / 刷新全部）只留图标：文案进 tooltip 与 aria-label，
+   手机端不再各占半行 */
+.header-icon-btn {
+  width: 34px;
+  height: 34px;
+  padding: 0;
+}
+
+.header-icon-btn :deep(.el-icon) {
+  font-size: 16px;
+}
+
+/* 图标按钮右上角的角标：定时刷新显示每天几个时间点，刷新中显示进度百分比 */
+.icon-btn-wrap {
+  position: relative;
+  display: inline-flex;
+}
+
+.icon-btn-badge {
+  position: absolute;
+  top: -5px;
+  right: -5px;
+  min-width: 15px;
+  height: 15px;
+  padding: 0 4px;
+  border-radius: 8px;
+  background: var(--el-color-primary);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 15px;
+  text-align: center;
+  pointer-events: none;
+}
+
+.icon-btn-badge.is-progress {
+  background: var(--el-color-success);
+}
+
+/* 清空筛选只服务移动端展开面板（桌面端各控件自带清除） */
+.filter-clear-btn {
+  display: none;
 }
 
 .search-input {
@@ -2864,11 +3609,16 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
-/* 展开/收起汇总按钮固定贴右：收起时靠 inline 指标撑开，展开时靠 margin-left 顶到同一位置，
+/* 展开/收起汇总：纯图标按钮，固定贴右。收起时靠 inline 指标撑开，展开时靠 margin-left 顶到同一位置，
    两种状态的按钮位置与外观保持一致。 */
 .collapse-toggle {
   margin-left: auto;
   flex: 0 0 auto;
+  /* 只剩图标后显式给一块 28×28 的热区，避免贴边的图标难点中 */
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  font-size: 16px;
 }
 
 .summary-head-inline b {
@@ -3010,6 +3760,33 @@ onBeforeUnmount(() => {
 .table-body {
   flex: 1;
   min-height: 0;
+}
+
+/* 手机端卡片列表：卡片视觉复用全局 .pt-m-card，这里只管滚动容器与几处微调 */
+.site-data-cards {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 2px;
+  -webkit-overflow-scrolling: touch;
+}
+
+.site-card-title {
+  min-width: 0;
+}
+
+/* 标签五字（上传 / 下载）在 60px 里会折行，给宽一点 */
+.site-card .pt-m-card__label {
+  flex: 0 0 58px;
+}
+
+.site-card-dim {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.site-card .is-fail {
+  color: var(--el-color-danger);
 }
 
 /* 当日上传 / 下载两张饼图并排；高度固定，剩下的空间留给增量明细表 */
@@ -3191,11 +3968,18 @@ onBeforeUnmount(() => {
 }
 
 /* 刷新只认这个图标：单独点击才抓数据，抓取中转圈、全量刷新中置灰 */
+/* 操作列：数据链接 + 刷新图标，两件并排 */
+.action-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .site-refresh-icon {
   flex-shrink: 0;
-  padding: 2px;
+  padding: 4px;
   border-radius: 4px;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--el-text-color-placeholder);
   cursor: pointer;
   transition:
@@ -3742,6 +4526,49 @@ onBeforeUnmount(() => {
   max-width: 94vw;
 }
 
+/* 单站数据弹框：工具栏一行放下区间预设 + 日期范围 + 汇总 + 刷新 */
+.history-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+
+.history-range {
+  width: 240px;
+}
+
+.history-summary {
+  flex: 1;
+  min-width: 180px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.history-chart {
+  width: 100%;
+  height: 260px;
+}
+
+.history-empty {
+  padding: 8px 0;
+}
+
+.history-table {
+  width: 100%;
+  margin-top: 8px;
+  background: transparent;
+}
+
+.no-sample-tag {
+  margin-left: 6px;
+}
+
+:global(.site-history-dialog) {
+  max-width: 94vw;
+}
+
 .mono {
   font-variant-numeric: tabular-nums;
 }
@@ -3795,6 +4622,70 @@ onBeforeUnmount(() => {
   }
 }
 
+/* 手机端：标题与两个图标按钮挤在同一行，卡片头把筛选图标留在标题右侧 */
+@media (max-width: 768px) {
+  .site-data-view {
+    padding: 8px;
+    gap: 8px;
+  }
+
+  .page-header {
+    padding: 8px 12px;
+  }
+
+  .page-title {
+    font-size: 16px;
+  }
+
+  .header-main {
+    flex-wrap: nowrap;
+    gap: 8px;
+  }
+
+  .header-actions {
+    flex-wrap: nowrap;
+  }
+
+  .header-icon-btn {
+    width: 32px;
+    height: 32px;
+  }
+
+  .card-head {
+    gap: 6px;
+  }
+
+  .card-head-left {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+
+  /* 手机端这句说明占满一整行还不一定看得全，图标本身已经说明用法，直接收起 */
+  .card-hint {
+    display: none;
+  }
+
+  .card-head-right {
+    flex: 0 0 auto;
+    margin-left: auto;
+  }
+
+  /* 筛选面板展开时卡片头让出整行，否则面板会被标题挤成半屏宽 */
+  .card-head-right.is-filter-open {
+    flex: 1 1 100%;
+    margin-left: 0;
+  }
+
+  .filter-clear-btn {
+    display: inline-flex;
+  }
+
+  /* 收起态只保留最关键的几项，避免一行指标在窄屏折成三四行 */
+  .summary-head-inline .sum-item.is-minor {
+    display: none;
+  }
+}
+
 @media (max-width: 900px) {
   .summary-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3802,6 +4693,70 @@ onBeforeUnmount(() => {
 
   .chart-row {
     grid-template-columns: minmax(0, 1fr);
+  }
+
+  /* 当日增量 / 上传趋势：小屏工具栏折行 + 饼图改纵排后，内容必然高于可视区，
+     而 el-tabs__content 默认 overflow:hidden —— 之前下面的明细表和折线图下端
+     被整块裁掉、也滚不到。这里改成整块纵向可滚，并给表格 / 图表固定高度
+     （它们还要各自内部滚动或撑开画布，不能靠 flex 收缩） */
+  .data-tabs :deep(.el-tabs__content) {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .tab-pane-body.is-scroll-pane {
+    height: auto;
+    padding-bottom: 8px;
+  }
+
+  .tab-pane-body.is-scroll-pane .table-card,
+  .tab-pane-body.is-scroll-pane .trend-card {
+    flex: none;
+  }
+
+  .tab-pane-body.is-scroll-pane .daily-card .table-body {
+    height: 60vh;
+    min-height: 300px;
+  }
+
+  .tab-pane-body.is-scroll-pane .pie-chart {
+    height: 160px;
+  }
+
+  .tab-pane-body.is-scroll-pane .pie-empty {
+    min-height: 160px;
+  }
+
+  .tab-pane-body.is-scroll-pane .trend-chart {
+    height: 45vh;
+    min-height: 240px;
+  }
+
+  /* 趋势筛选控件一律占满整行：375px 宽里塞「预设 + 区间 + 粒度 + 站点多选 + 刷新」
+     会横向溢出去，原来只有站点选择器有 min-width */
+  .trend-toolbar-row > .el-radio-group,
+  .trend-toolbar-row > .el-date-editor,
+  .trend-toolbar-row > .el-select {
+    flex: 1 1 100%;
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .trend-range {
+    max-width: 100%;
+  }
+
+  .toolbar-left {
+    width: 100%;
+  }
+
+  .daily-date {
+    flex: 1 1 140px;
+    width: auto;
+  }
+
+  .toolbar-hint {
+    width: 100%;
   }
 
   .search-input {

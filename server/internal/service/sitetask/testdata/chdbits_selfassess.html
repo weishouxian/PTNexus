@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<title>CHDBits :: 任务 - Powered by NexusPHP</title>
+<script type="text/javascript">
+function diag(id)
+{
+    var state = "tasking";
+    var donate = "no";
+    switch (state)
+    {
+    case ("tasking"):
+        alert("不能同时领取多个任务！");
+        return false;
+    case ("close"):
+        alert("任务系统已关闭！");
+        return false;
+    case ("excess"):
+        alert("任务系统名额已满！");
+        return false;
+    default:
+        if(confirm("确定要领取任务吗？")){
+            return true;
+        }else{
+            return false;
+        }
+    }
+}
+</script>
+</head><body>
+<tr><td class="rowfollow" valign="top" align="left"><section id="pricePlans"><ul id="plans">
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                <input type="hidden" value="1" name="id">
+                <input type="hidden" value="order" name="action">    
+                <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>Master</h2></li>
+					<li class="price"><p><span>骨灰</span><span style="font-weight: normal;color: gold; font-size: small">（原黄星及VIP专享）</span></p></li>
+					<li><ul class="options">
+							<li>上传指标：<span>2000G</span></li>
+							<li>下载指标：<span>600G</span></li>
+							<li>做种积分指标：<span>45000</span></li>
+							<li>任务期限： <span>30天</span></li>
+							<li>奖励魔力： <span>0</span></li>
+							<li>失败扣除魔力： <span>0</span></li>
+							<li>报名费： <span>100000(魔力)</span></li>
+					</ul></li>
+					<li class="button">  <input type="submit" name="" value="报名" onclick="return diag(1)"> </li>
+				</ul></li>
+            </form>
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                <input type="hidden" value="2" name="id">
+                <input type="hidden" value="order" name="action">    
+                <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>Ultimate</h2></li>
+					<li class="price"><p><span>走火入魔</span><span style="font-weight: normal;color: gold; font-size: small">（原黄星及VIP专享）</span></p></li>
+					<li><ul class="options">
+							<li>上传指标：<span>1500G</span></li>
+							<li>下载指标：<span>500G</span></li>
+							<li>做种积分指标：<span>40000</span></li>
+							<li>任务期限： <span>30天</span></li>
+							<li>奖励魔力： <span>0</span></li>
+							<li>失败扣除魔力： <span>0</span></li>
+							<li>报名费： <span>80000(魔力)</span></li>
+					</ul></li>
+					<li class="button">  <input type="submit" name="" value="报名" onclick="return diag(2)"> </li>
+				</ul></li>
+            </form>
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                <input type="hidden" value="3" name="id">
+                <input type="hidden" value="order" name="action">    
+                <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>Extreme</h2></li>
+					<li class="price"><p><span>烧糊涂</span><span style="font-weight: normal;color: gold; font-size: small"></span></p></li>
+					<li><ul class="options">
+							<li>上传指标：<span>1000G</span></li>
+							<li>下载指标：<span>400G</span></li>
+							<li>做种积分指标：<span>35000</span></li>
+							<li>任务期限： <span>30天</span></li>
+							<li>奖励魔力： <span>0</span></li>
+							<li>失败扣除魔力： <span>0</span></li>
+							<li>报名费： <span>50000(魔力)</span></li>
+					</ul></li>
+					<li class="button">  <input type="submit" name="" value="报名" onclick="return diag(3)"> </li>
+				</ul></li>
+            </form>
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                <input type="hidden" value="4" name="id">
+                <input type="hidden" value="order" name="action">    
+                <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>Veteran</h2></li>
+					<li class="price"><p><span>高烧</span><span style="font-weight: normal;color: gold; font-size: small"></span></p></li>
+					<li><ul class="options">
+							<li>上传指标：<span>500G</span></li>
+							<li>下载指标：<span>300G</span></li>
+							<li>做种积分指标：<span>30000</span></li>
+							<li>任务期限： <span>30天</span></li>
+							<li>奖励魔力： <span>0</span></li>
+							<li>失败扣除魔力： <span>0</span></li>
+							<li>报名费： <span>30000(魔力)</span></li>
+					</ul></li>
+					<li class="button">  <input type="submit" name="" value="报名" onclick="return diag(4)"> </li>
+				</ul></li>
+            </form>
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                <input type="hidden" value="5" name="id">
+                <input type="hidden" value="order" name="action">    
+                <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>Insane</h2></li>
+					<li class="price"><p><span>中烧</span><span style="font-weight: normal;color: gold; font-size: small"></span></p></li>
+					<li><ul class="options">
+							<li>上传指标：<span>300G</span></li>
+							<li>下载指标：<span>100G</span></li>
+							<li>做种积分指标：<span>20000</span></li>
+							<li>任务期限： <span>30天</span></li>
+							<li>奖励魔力： <span>15000</span></li>
+							<li>失败扣除魔力： <span>0</span></li>
+							<li>报名费： <span>1000(魔力)</span></li>
+					</ul></li>
+					<li class="button">  <input type="submit" name="" value="报名" onclick="return diag(5)"> </li>
+				</ul></li>
+            </form>
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                    <input type="hidden" value="1" name="id">
+                    <input type="hidden" value="price" name="action">                                  
+                    <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>VIP</h2></li>
+					<li class="price"><p><span>九十天</span></p></li>
+					<li><ul class="options">
+							<li>完成Master任务：<span>12次</span></li>
+							<li>费用：<span>1（魔力）</span></li>
+							<li>库存：<span>71</span></li>
+							<li>说明：<span>免考等</span></li>					
+						</ul></li>
+					<li class="button">  <input type="submit" name="" value="购买" onclick="return diag1(1)"></li>
+				    </ul></li>
+                    </form>
+<form name="myform" enctype="multipart/form-data" action="selfassess.php" method="post">
+                    <input type="hidden" value="2" name="id">
+                    <input type="hidden" value="price" name="action">                                  
+                    <li class="plan"><ul class="planContainer">
+					<li class="title"><h2>VIP</h2></li>
+					<li class="price"><p><span>三十天</span></p></li>
+					<li><ul class="options">
+							<li>完成Ultimate任务：<span>6次</span></li>
+							<li>费用：<span>1（魔力）</span></li>
+							<li>库存：<span>37</span></li>
+							<li>说明：<span>免考等</span></li>					
+						</ul></li>
+					<li class="button">  <input type="submit" name="" value="购买" onclick="return diag1(2)"></li>
+				    </ul></li>
+                    </form>
+</ul></section></td></tr>
+<tr><td><p>任务系统当前人数：193人。</p></td></tr>
+</body></html>

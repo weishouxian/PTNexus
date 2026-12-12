@@ -7,7 +7,11 @@
  */
 
 /** 等级行的最小结构（只需要名字，方便直接喂站点资料里的等级数组） */
-export type LevelRowLike = { name: string }
+export type LevelRowLike = {
+  name: string
+  /** 后端标记的隐藏等级（VIP / 工作组 / 管理组），优先级高于按名字猜测 */
+  special?: boolean
+}
 
 /** 归一化等级名，用于「当前等级」与站点等级表对齐（容忍大小写/空格/括号差异） */
 export const normalizeLevel = (value: string): string =>
@@ -103,6 +107,9 @@ export const findCurrentLevelIndex = (levels: LevelRowLike[], userClass: string)
  * - 当前等级本身就在特殊组（发布员 / 管理员 / Rainbow…）：**它的那一行要留下**
  *   （否则看不到自己），其余普通等级照常全部显示，其他特殊组仍然隐藏。
  *
+ * 特殊组判定优先用后端给的 `special` 标记（猪猪这类内置表会把「官窑大使 / 客服 / 审核员」
+ * 这些名字不在别名表里的隐藏组也标出来），没有标记时再按名字猜。
+ *
  * `hidden` 是隐藏掉的行数，用于在完整表上方提示「已隐藏 N 个特殊组」，
  * 避免用户误以为数据没抓到。
  */
@@ -114,9 +121,13 @@ export const splitLevelsForUser = <T extends LevelRowLike>(
   const currentIndex = findCurrentLevelIndex(levels, userClass)
   const currentLevel = currentIndex >= 0 ? levels[currentIndex] : null
   const kept = levels.filter(
-    (level) => level === currentLevel || !isSpecialUserGroup(level.name),
+    (level) => level === currentLevel || !isHiddenLevel(level),
   )
   // 整张表都是特殊组时不做裁剪，否则弹窗会空掉
   if (!kept.length) return { levels, hidden: 0 }
   return { levels: kept, hidden: levels.length - kept.length }
 }
+
+/** 判断某行是否为隐藏等级：后端标记优先，没有标记时按名字猜。 */
+export const isHiddenLevel = (level: LevelRowLike): boolean =>
+  level.special === true || isSpecialUserGroup(level.name)

@@ -72,7 +72,7 @@ for arch in $ARCHES; do
   echo "[proxy/release] building linux/${arch} -> ${out_file}"
   (
     cd "$PROXY_ROOT"
-    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -ldflags="-s -w" -o "$out_file" .
+    CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -buildvcs=false -ldflags="-s -w" -o "$out_file" .
   )
   chmod +x "$out_file"
 done
@@ -101,7 +101,7 @@ mkdir -p "${WINDOWS_STAGE_DIR}/runtime/pid"
 
 (
   cd "$PROXY_ROOT"
-  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags="-s -w" -o "${WINDOWS_STAGE_DIR}/pt-nexus-box-proxy.exe" .
+  CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -buildvcs=false -ldflags="-s -w" -o "${WINDOWS_STAGE_DIR}/pt-nexus-box-proxy.exe" .
 )
 
 install -m 0644 "$PROXY_ROOT/start.ps1" "${WINDOWS_STAGE_DIR}/start.ps1"

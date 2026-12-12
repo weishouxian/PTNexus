@@ -10,9 +10,7 @@
         </div>
         <div class="header-actions">
           <el-button size="small" :loading="loading" @click="loadVisibility">重新载入</el-button>
-          <el-button type="primary" size="small" :loading="saving" @click="saveVisibility">
-            保存
-          </el-button>
+          <span v-if="saving" class="saving-hint">保存中…</span>
         </div>
       </div>
 
@@ -24,8 +22,7 @@
           class="visibility-tip"
         >
           只控制导航菜单是否展示，不影响直接访问页面链接。「设置」菜单会始终保留，避免隐藏后无法恢复。
-          「自动发种」需部署环境设置 <code>PTNEXUS_SHOW_AUTO_SEED=true</code> 才会出现在本列表，
-          并在此处开启后才会显示在导航菜单里。
+          开关改动后即时保存，仅写入本模块配置，不影响其他设置项。
         </el-alert>
 
         <div class="visibility-list" v-loading="loading">
@@ -40,6 +37,7 @@
               :inline-prompt="false"
               active-text="显示"
               inactive-text="隐藏"
+              @change="onVisibilityChange"
             />
           </div>
         </div>
@@ -84,14 +82,16 @@ const menuItems: MenuItem[] = [
 ]
 
 const visibility = reactive<Record<string, boolean>>({})
-// envFlags[key] === false 表示该菜单项由部署环境关闭：导航不显示，本列表里也不出现。
-const envFlags = ref<Record<string, boolean>>({})
 const loading = ref(false)
 const saving = ref(false)
 
-const visibleMenuItems = computed(() =>
-  menuItems.filter((item) => envFlags.value[item.key] !== false),
-)
+// 自动保存：开关一动就落盘，不再有独立的「保存」按钮。
+// 同一时刻只允许一个写请求在途；期间来的改动只置 pending，请求结束后再补一次，
+// 保证最后一次点击一定被持久化（后端按 key 合并，不会互相覆盖）。
+let pendingSave = false
+let lastSavedSnapshot = ''
+
+const visibleMenuItems = computed(() => menuItems)
 
 // 与 App.vue 的 defaultHiddenMenuKeys、后端 settings/menu_visibility.go 的
 // menuVisibilityDefaultHidden 保持一致：这些低频维护入口默认不显示。
@@ -104,16 +104,23 @@ const defaultHiddenMenuKeys = new Set([
 ])
 const defaultValue = (key: string) => key === 'settings' || !defaultHiddenMenuKeys.has(key)
 
+const buildPayload = (): Record<string, boolean> => {
+  const items: Record<string, boolean> = {}
+  for (const item of visibleMenuItems.value) {
+    items[item.key] = item.key === 'settings' ? true : Boolean(visibility[item.key])
+  }
+  return items
+}
+
 const loadVisibility = async () => {
   loading.value = true
   try {
     const response = await axios.get('/api/config/menu_visibility')
     const saved = response.data?.data ?? {}
-    const env = response.data?.env
-    envFlags.value = env && typeof env === 'object' ? { ...env } : {}
-    for (const item of visibleMenuItems.value) {
+    for (const item of menuItems) {
       visibility[item.key] = item.key === 'settings' ? true : saved[item.key] ?? defaultValue(item.key)
     }
+    lastSavedSnapshot = JSON.stringify(buildPayload())
   } catch (error) {
     console.error('加载菜单显示配置失败:', error)
     ElMessage.error('加载菜单显示配置失败')
@@ -122,32 +129,55 @@ const loadVisibility = async () => {
   }
 }
 
+const persistVisibility = async () => {
+  if (loading.value) {
+    return
+  }
+  const items = buildPayload()
+  const snapshot = JSON.stringify(items)
+  if (snapshot === lastSavedSnapshot) {
+    return
+  }
+  if (saving.value) {
+    pendingSave = true
+    return
+  }
+  saving.value = true
+  try {
+    await axios.post('/api/config/menu_visibility', { items })
+    lastSavedSnapshot = snapshot
+    window.dispatchEvent(new CustomEvent('ptn:menu-visibility-changed'))
+    ElMessage.success({ message: '菜单显示设置已保存', duration: 1200, grouping: true })
+  } catch (error) {
+    console.error('保存菜单显示配置失败:', error)
+    ElMessage.error('保存菜单显示配置失败')
+    // 落盘失败时以服务端为准，避免界面停在「看起来已保存」的状态。
+    void loadVisibility()
+  } finally {
+    saving.value = false
+    if (pendingSave) {
+      pendingSave = false
+      void persistVisibility()
+    }
+  }
+}
+
+const onVisibilityChange = () => {
+  void persistVisibility()
+}
+
 const showAll = () => {
   for (const item of visibleMenuItems.value) {
     visibility[item.key] = true
   }
+  void persistVisibility()
 }
 
 const restoreDefaults = () => {
   for (const item of visibleMenuItems.value) {
     visibility[item.key] = defaultValue(item.key) || item.key === 'settings'
   }
-}
-
-const saveVisibility = async () => {
-  saving.value = true
-  try {
-    await axios.post('/api/config/menu_visibility', {
-      items: { ...visibility },
-    })
-    ElMessage.success('菜单显示设置已保存')
-    window.dispatchEvent(new CustomEvent('ptn:menu-visibility-changed'))
-  } catch (error) {
-    console.error('保存菜单显示配置失败:', error)
-    ElMessage.error('保存菜单显示配置失败')
-  } finally {
-    saving.value = false
-  }
+  void persistVisibility()
 }
 
 onMounted(() => {
@@ -193,6 +223,12 @@ onMounted(() => {
 .header-actions {
   display: flex;
   gap: 8px;
+  align-items: center;
+}
+
+.saving-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 .card-content {

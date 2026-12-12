@@ -32,19 +32,49 @@ func resolvePayloadPublishIntervalMinutes(payload map[string]any) int {
 	return minutes
 }
 
+// resolvePayloadPublishConcurrency 从发布 payload 中解析显式设置的每波并发数（个/波）。
+// 参数/返回：payload 读取 publish_concurrency；缺失或 <=0 返回 0，表示不覆盖下载器并发；
+// 超过上限（publishPacingMaxConcurrency）按上限收敛。
+// 失败场景：无。
+// 副作用：无。
+func resolvePayloadPublishConcurrency(payload map[string]any) int {
+	if payload == nil {
+		return 0
+	}
+	value := int(processingshared.ToFloat(payload["publish_concurrency"]))
+	if value <= 0 {
+		return 0
+	}
+	if value > publishPacingMaxConcurrency {
+		value = publishPacingMaxConcurrency
+	}
+	return value
+}
+
 // resolvePublishPacing 解析本次发布最终生效的节奏（间隔 + 并发数）。
-// 参数/返回：downloaderID 用于读取下载器配置；overrideMinutes 为页面显式设置的发种间隔（分钟）。
+// 参数/返回：downloaderID 用于读取下载器配置；overrideMinutes 为调用方显式设置的发种间隔（分钟）；
+// overrideConcurrency 为调用方显式设置的每波并发数（0 表示沿用下载器配置）。
 // 返回 interval（>0 表示启用分波）与并发数（>=1）。
-// 规则：overrideMinutes > 0 时用它作为间隔，并发仍取该下载器配置的「并发数」（未配置则为 1）；
-// 否则完全沿用下载器配置——其「分钟间隔」<=0 时返回 (0, 1)，表示不接管批量并发策略。
+// 规则：间隔 overrideMinutes > 0 时用它，否则沿用下载器「分钟间隔」；
+// 并发 overrideConcurrency > 0 时用它，否则沿用下载器「并发数」。
+// 下载器间隔 <=0 且无覆盖时间隔返回 (0, 1)，表示不接管批量并发策略。
 // 失败场景：无。
 // 副作用：只读配置。
-func (s *MigrateService) resolvePublishPacing(downloaderID string, overrideMinutes int) (time.Duration, int) {
+func (s *MigrateService) resolvePublishPacing(downloaderID string, overrideMinutes, overrideConcurrency int) (time.Duration, int) {
+	interval, concurrency := s.resolveDownloaderPublishPacing(downloaderID)
 	if overrideMinutes > 0 {
-		_, concurrency := s.resolveDownloaderPublishPacing(downloaderID)
-		return time.Duration(overrideMinutes) * time.Minute, concurrency
+		interval = time.Duration(overrideMinutes) * time.Minute
 	}
-	return s.resolveDownloaderPublishPacing(downloaderID)
+	if overrideConcurrency > 0 {
+		concurrency = overrideConcurrency
+	}
+	if concurrency > publishPacingMaxConcurrency {
+		concurrency = publishPacingMaxConcurrency
+	}
+	if concurrency < 1 {
+		concurrency = 1
+	}
+	return interval, concurrency
 }
 
 // pacingIntervalSourceLabel 返回节奏间隔的来源，仅用于日志区分「页面设置」与「下载器设置」。

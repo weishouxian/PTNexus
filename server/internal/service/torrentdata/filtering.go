@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/pt-nexus/server/internal/repository"
+	"github.com/pt-nexus/server/internal/service/seriespack"
 )
 
 func (s *TorrentDataService) applyFilters(data []map[string]any, params TorrentsDataParams, siteConfigMap map[string]repository.SiteConfig) []map[string]any {
@@ -13,6 +14,29 @@ func (s *TorrentDataService) applyFilters(data []map[string]any, params Torrents
 	if nameSearch != "" {
 		filtered = filterData(filtered, func(item map[string]any) bool {
 			return strings.Contains(strings.ToLower(stringValue(item["name"], "")), nameSearch)
+		})
+	}
+
+	// 剧集坐标筛选：删种保护的「查看该资源全部种子」跳转带 series_key 进来，
+	// 把同一部剧（同一季）的分集、合集、不同站点版本一次性筛出来。
+	if seriesKey := strings.TrimSpace(params.SeriesKey); seriesKey != "" {
+		filtered = filterData(filtered, func(item map[string]any) bool {
+			key := stringValue(item["series_key"], "")
+			if key == "" {
+				// 存量行尚未回填（升级后第一次同步前）：现算一次兜底，避免跳过来是空列表。
+				key = seriespack.FromName(stringValue(item["name"], "")).SeriesID()
+			}
+			if key != seriesKey {
+				return false
+			}
+			if params.SeriesSeason > 0 {
+				season := int(numberValue(item["series_season"]))
+				// 季号为 0 的整季包没有季号信息，一并在该季里显示。
+				if season != 0 && season != params.SeriesSeason {
+					return false
+				}
+			}
+			return true
 		})
 	}
 

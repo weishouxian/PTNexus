@@ -1,6 +1,7 @@
 package repository
 
 import (
+	"sync"
 	"testing"
 
 	"github.com/glebarez/sqlite"
@@ -100,5 +101,41 @@ func TestUpsertResourceInfoSkipsIdenticalYear(t *testing.T) {
 	}
 	if rows[0].UpdatedAt != before {
 		t.Fatalf("年份未变化时不应更新 updated_at：before=%s after=%s", before, rows[0].UpdatedAt)
+	}
+}
+
+// TestUpsertResourceInfoNoDuplicateUnderConcurrency 验证并发写入同一作品只落一行。
+// 历史库里的重复行（同一 douban_id 两行、同秒写入）就是并发 upsert 各插一行造成的。
+func TestUpsertResourceInfoNoDuplicateUnderConcurrency(t *testing.T) {
+	repo := newResourceInfoTestRepo(t)
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errs := make([]error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = repo.UpsertResourceInfo(&ResourceInfo{
+				Title:    "猫与龙",
+				Year:     "2026",
+				DoubanID: "36000001",
+				Summary:  "◎片　　名　猫与龙",
+			})
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("第 %d 个并发写入失败: %v", i, err)
+		}
+	}
+	_, total, err := repo.ListResourceInfos("猫与龙", 1, 20)
+	if err != nil {
+		t.Fatalf("查询失败: %v", err)
+	}
+	if total != 1 {
+		t.Fatalf("并发写入应只留 1 行，实际 %d 行", total)
 	}
 }

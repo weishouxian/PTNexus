@@ -9,7 +9,26 @@
       style="margin: 0; border-radius: 0"
     />
 
+    <!-- 加种补偿概况：发布成功但种子没进下载器的记录（站点有种子、本地 0 做种） -->
+    <div class="auto-add-stats">
+      <button
+        v-for="card in autoAddStatCards"
+        :key="card.value"
+        type="button"
+        class="auto-add-stat-card"
+        :class="[`is-${card.tone}`, { 'is-active': autoAddStatusFilter === card.value }]"
+        @click="selectAutoAddStat(card.value)"
+      >
+        <span class="auto-add-stat-value">{{ card.count }}</span>
+        <span class="auto-add-stat-label">{{ card.label }}</span>
+      </button>
+      <span class="auto-add-stats-hint">
+        站点已发布、种子没进下载器的记录会自动按 30 分钟 → 1 小时 → 3 小时 → 6 小时重试
+      </span>
+    </div>
+
     <div class="search-and-controls glass-table">
+      <MobileFilterCollapse>
       <el-input
         v-model="searchQuery"
         placeholder="搜索标题/副标题/种子ID/站点/触发/场景..."
@@ -27,6 +46,8 @@
       >
         <el-option label="一种多站" value="multi_site" />
         <el-option label="一站多种" value="multi_torrent" />
+        <el-option label="自动发种" value="auto_seed" />
+        <el-option label="定时发种" value="scheduled_seeding" />
       </el-select>
 
       <el-select
@@ -67,6 +88,18 @@
         <el-option label="预检查限制" value="pre_check_limit" />
       </el-select>
 
+      <el-select
+        v-model="autoAddStatusFilter"
+        placeholder="加种补偿"
+        clearable
+        style="width: 150px; margin-right: 15px"
+      >
+        <el-option label="待补偿" value="pending" />
+        <el-option label="已加入" value="ok,shared" />
+        <el-option label="已放弃" value="abandoned" />
+        <el-option label="已忽略" value="ignored" />
+      </el-select>
+
       <el-input
         v-model="targetSiteFilter"
         placeholder="目标站点"
@@ -77,6 +110,7 @@
 
       <el-button type="primary" plain @click="applyFilters">查询</el-button>
       <el-button type="danger" plain style="margin-left: 8px" @click="clearFilters">清空</el-button>
+      </MobileFilterCollapse>
       <el-button
         type="danger"
         plain
@@ -86,6 +120,23 @@
       >
         批量删除{{ selectedRows.length > 0 ? ` (${selectedRows.length})` : '' }}
       </el-button>
+      <el-button
+        type="warning"
+        plain
+        style="margin-left: 8px"
+        :disabled="selectedReAddRows.length === 0"
+        @click="batchReAddSelected"
+      >
+        批量补偿{{ selectedReAddRows.length > 0 ? ` (${selectedReAddRows.length})` : '' }}
+      </el-button>
+      <el-button
+        plain
+        style="margin-left: 8px"
+        :disabled="selectedPendingRows.length === 0"
+        @click="batchIgnoreSelected"
+      >
+        忽略{{ selectedPendingRows.length > 0 ? ` (${selectedPendingRows.length})` : '' }}
+      </el-button>
 
       <div class="pagination-controls" v-if="total > 0">
         <el-pagination
@@ -93,7 +144,9 @@
           v-model:page-size="pageSize"
           :page-sizes="[5, 10, 20, 50, 100]"
           :total="total"
-          layout="total, sizes, prev, pager, next"
+          :layout="paginationLayout"
+          :pager-count="isMobile ? 5 : 7"
+          :small="isMobile"
           @size-change="handleSizeChange"
           @current-change="handleCurrentChange"
           background
@@ -101,7 +154,7 @@
       </div>
     </div>
 
-    <div class="table-container">
+    <div v-if="!isMobile" class="table-container">
       <el-table
         ref="tableRef"
         :data="rows"
@@ -176,9 +229,9 @@
           </template>
         </el-table-column>
 
-        <el-table-column label="下载器" width="160" align="center">
+        <el-table-column label="下载器" width="230" align="center">
           <template #default="scope">
-            <div class="status-tags">
+            <div class="downloader-cell">
               <el-tag
                 v-if="scope.row.status !== 'queued' && scope.row.status !== 'cancelled'"
                 :type="downloaderTagType(scope.row)"
@@ -187,17 +240,28 @@
               >
                 {{ formatDownloaderStatus(scope.row) }}
               </el-tag>
+              <el-tag
+                v-if="formatAutoAddStatus(scope.row)"
+                :type="autoAddTagType(scope.row)"
+                size="small"
+                effect="plain"
+                :title="rowAutoAddHint(scope.row)"
+              >
+                {{ formatAutoAddStatus(scope.row) }}
+              </el-tag>
               <el-button
                 v-if="canReAddToDownloader(scope.row)"
                 link
                 type="primary"
                 size="small"
-                style="margin-left: 6px"
-                title="发布已成功，仅自动添加到下载器失败；点击重新添加"
+                title="发布已成功，种子没进下载器；点击立即重新添加"
                 @click="openReAddDialog(scope.row)"
               >
-                重试
+                补偿
               </el-button>
+              <div v-if="rowAutoAddHint(scope.row)" class="auto-add-next">
+                {{ rowAutoAddHint(scope.row) }}
+              </div>
             </div>
           </template>
         </el-table-column>
@@ -227,6 +291,108 @@
           </template>
         </el-table-column>
       </el-table>
+    </div>
+
+    <!-- 手机端：同一条记录渲染成卡片，桌面端用上面的表格 -->
+    <div v-else v-loading="loading" class="mobile-log-list pt-mobile-cards">
+      <div v-for="row in rows" :key="row.id" class="pt-m-card">
+        <div class="pt-m-card__head">
+          <div class="pt-m-card__head-main">
+            <el-checkbox
+              class="pt-m-card__checkbox"
+              :model-value="isCardSelected(row)"
+              @change="toggleCardSelection(row)"
+            />
+            <div class="card-title-block">
+              <div class="pt-m-card__title">{{ row.title || '（无标题）' }}</div>
+              <div v-if="row.subtitle" class="pt-m-card__sub">{{ row.subtitle }}</div>
+            </div>
+          </div>
+          <el-tag :type="publishStatusTagType(row.status)" size="small">
+            {{ formatPublishStatus(row.status) }}
+          </el-tag>
+        </div>
+
+        <div class="pt-m-card__tags">
+          <el-tag size="small" type="info" effect="plain">{{ formatScene(row.scene) }}</el-tag>
+          <el-tag size="small" type="info" effect="plain">{{ formatTrigger(row.trigger) }}</el-tag>
+          <el-tag v-if="row.target_site" size="small" effect="plain">{{ row.target_site }}</el-tag>
+          <el-tag v-if="row.size_formatted" size="small" type="info" effect="plain">
+            {{ row.size_formatted }}
+          </el-tag>
+        </div>
+
+        <div class="pt-m-card__rows">
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">源站 → 目标</span>
+            <span class="pt-m-card__value">
+              {{ row.source_site || '-' }} → {{ row.target_site || '-' }}
+            </span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">种子 ID</span>
+            <span class="pt-m-card__value">{{ row.torrent_id || '-' }}</span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">加入时间</span>
+            <span class="pt-m-card__value">{{ formatDateTimeOneLine(row.created_at) }}</span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">更新时间</span>
+            <span class="pt-m-card__value">{{ formatDateTimeOneLine(row.updated_at) }}</span>
+          </div>
+          <div class="pt-m-card__row">
+            <span class="pt-m-card__label">下载器</span>
+            <span class="pt-m-card__value downloader-cell">
+              <el-tag
+                v-if="row.status !== 'queued' && row.status !== 'cancelled'"
+                :type="downloaderTagType(row)"
+                size="small"
+                :style="downloaderTagStyle(row)"
+              >
+                {{ formatDownloaderStatus(row) }}
+              </el-tag>
+              <el-tag
+                v-if="formatAutoAddStatus(row)"
+                :type="autoAddTagType(row)"
+                size="small"
+                effect="plain"
+              >
+                {{ formatAutoAddStatus(row) }}
+              </el-tag>
+              <el-button
+                v-if="canReAddToDownloader(row)"
+                link
+                type="primary"
+                size="small"
+                title="发布已成功，种子没进下载器；点击立即重新添加"
+                @click="openReAddDialog(row)"
+              >
+                补偿
+              </el-button>
+              <span v-if="rowAutoAddHint(row)" class="auto-add-next">{{ rowAutoAddHint(row) }}</span>
+            </span>
+          </div>
+          <div v-if="failureReason(row)" class="pt-m-card__row">
+            <span class="pt-m-card__label">失败原因</span>
+            <span class="pt-m-card__value failure-reason">{{ failureReason(row) }}</span>
+          </div>
+        </div>
+
+        <div class="pt-m-card__actions">
+          <el-button size="small" type="primary" @click="openLogs(row)">日志</el-button>
+          <el-button
+            size="small"
+            type="success"
+            :disabled="!row.result_url"
+            @click="openResultURL(row)"
+          >
+            打开
+          </el-button>
+          <el-button size="small" type="danger" @click="deleteSingleLog(row)">删除</el-button>
+        </div>
+      </div>
+      <div v-if="!loading && rows.length === 0" class="pt-m-card__empty">暂无发种日志</div>
     </div>
 
     <el-dialog
@@ -284,9 +450,11 @@ import axios from 'axios'
 import { useTorrentsViewState } from '@/stores/torrentsViewState'
 import { useGlobalDownloaderStore } from '@/stores/globalDownloader'
 import LogViewerCard from '@/components/LogViewerCard.vue'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 import type { Downloader } from '@/types'
 import { ElMessage } from '@/utils/uiNotify'
 import { resolvePublishFailureReason } from '@/utils/publishReason'
+import { useIsMobile } from '@/utils/useIsMobile'
 
 const emits = defineEmits(['ready'])
 
@@ -306,6 +474,11 @@ type PublishLogRow = {
   queue_task_id?: number | string | null
   logs?: string | null
   auto_add_result?: string | null
+  /** 加种补偿状态：空=未涉及 / ok / shared / failed / retrying / abandoned / ignored */
+  auto_add_status?: string | null
+  auto_add_attempts?: number | null
+  auto_add_error?: string | null
+  auto_add_next_at?: string | null
   /** 种子体积（字节）与人类可读文本，由后端按 torrent_id 关联 seed_parameters.hash → torrents.size 得到；0/空表示未取到。 */
   size?: number | null
   size_formatted?: string | null
@@ -338,12 +511,58 @@ const total = ref(0)
 const currentPage = ref(1)
 const pageSize = ref(20)
 
+/** 手机端：分页去掉「总条数 / 每页条数」两块，只留翻页，否则一行放不下 */
+const isMobile = useIsMobile()
+const paginationLayout = computed(() =>
+  isMobile.value ? 'prev, pager, next' : 'total, sizes, prev, pager, next',
+)
+
 const searchQuery = ref('')
 const statusFilter = ref('')
 const triggerFilter = ref('')
 const sceneFilter = ref('')
 const queueGroupFilter = ref('')
 const targetSiteFilter = ref('')
+/** 加种补偿筛选：pending（failed+retrying）/ ok,shared / abandoned / ignored */
+const autoAddStatusFilter = ref('')
+
+/** 加种补偿计数（顶部卡片）：只统计「站点已发布」的记录，与后端 CountAutoAddStatus 口径一致。 */
+type AutoAddStats = {
+  pending: number
+  ok: number
+  shared: number
+  failed: number
+  retrying: number
+  abandoned: number
+  ignored: number
+}
+const autoAddStats = ref<AutoAddStats>({
+  pending: 0,
+  ok: 0,
+  shared: 0,
+  failed: 0,
+  retrying: 0,
+  abandoned: 0,
+  ignored: 0,
+})
+
+const autoAddStatCards = computed(() => [
+  { value: 'pending', label: '待补偿', count: autoAddStats.value.pending, tone: 'danger' },
+  { value: 'ok,shared', label: '已加入下载器', count: autoAddStats.value.ok + autoAddStats.value.shared, tone: 'success' },
+  { value: 'abandoned', label: '已放弃', count: autoAddStats.value.abandoned, tone: 'warning' },
+  { value: 'ignored', label: '已忽略', count: autoAddStats.value.ignored, tone: 'info' },
+])
+
+/** 批量补偿只针对「需要补偿」的勾选行，其余行不参与（避免把已加入的记录又加一遍）。 */
+const selectedReAddRows = computed(() => selectedRows.value.filter((row) => canReAddToDownloader(row)))
+
+/** 批量忽略只针对「真正待补偿」的行：已放弃/已加入的忽略没有意义。 */
+const selectedPendingRows = computed(() =>
+  selectedRows.value.filter((row) => {
+    const status = String(row?.auto_add_status || '').trim()
+    return status === 'failed' || status === 'retrying'
+  }),
+)
 
 const dialogVisible = ref(false)
 const dialogTitle = ref('日志')
@@ -376,6 +595,7 @@ const buildUiSettings = () => ({
     scene: sceneFilter.value,
     queue_group_id: queueGroupFilter.value,
     target_site: targetSiteFilter.value,
+    auto_add_status: autoAddStatusFilter.value,
   },
 })
 
@@ -394,6 +614,7 @@ const loadUiSettings = async () => {
       sceneFilter.value = readStringSetting(activeFilters.scene)
       queueGroupFilter.value = readStringSetting(activeFilters.queue_group_id)
       targetSiteFilter.value = readStringSetting(activeFilters.target_site)
+      autoAddStatusFilter.value = readStringSetting(activeFilters.auto_add_status)
     }
   } catch (e) {
     console.error('加载发布日志 UI 设置时出错:', e)
@@ -447,6 +668,9 @@ const failureReason = (row: PublishLogRow): string =>
 const formatScene = (scene: string) => {
   if (scene === 'multi_site') return '一种多站'
   if (scene === 'multi_torrent') return '一站多种'
+  // 自动发种 / 定时发种的日志同样写进 publish_logs，场景要显示中文而不是裸 key
+  if (scene === 'auto_seed') return '自动发种'
+  if (scene === 'scheduled_seeding') return '定时发种'
   return scene || '未知'
 }
 
@@ -473,6 +697,21 @@ const formatDateTimeTwoLines = (raw: string) => {
   }
 
   return trimmed
+}
+
+/** 卡片里时间压成一行，表格用的两行版在窄屏会把卡片撑高 */
+const formatDateTimeOneLine = (raw: string) => formatDateTimeTwoLines(raw).replace(/\n/g, ' ')
+
+/** 卡片勾选与表格 selection 共用 selectedRows，批量删除按钮不用区分来源 */
+const isCardSelected = (row: PublishLogRow) =>
+  selectedRows.value.some((item) => String(item.id) === String(row.id))
+
+const toggleCardSelection = (row: PublishLogRow) => {
+  if (isCardSelected(row)) {
+    selectedRows.value = selectedRows.value.filter((item) => String(item.id) !== String(row.id))
+    return
+  }
+  selectedRows.value = [...selectedRows.value, row]
 }
 
 const parseAutoAddResult = (row: PublishLogRow | null | undefined): ParsedAutoAddResult => {
@@ -591,6 +830,7 @@ const fetchLogs = async (options: { silent?: boolean } = {}) => {
         scene: sceneFilter.value,
         queue_group_id: queueGroupFilter.value.trim(),
         target_site: targetSiteFilter.value.trim(),
+        auto_add_status: autoAddStatusFilter.value.trim(),
       },
     })
 
@@ -603,6 +843,7 @@ const fetchLogs = async (options: { silent?: boolean } = {}) => {
     total.value = Number(response.data.total || 0)
     selectedRows.value = []
     tableRef.value?.clearSelection?.()
+    void fetchAutoAddStats()
     if (error.value) {
       error.value = ''
     }
@@ -625,6 +866,31 @@ const fetchLogs = async (options: { silent?: boolean } = {}) => {
   }
 }
 
+const fetchAutoAddStats = async () => {
+  try {
+    const response = await axios.get('/api/publish_logs/auto_add_stats')
+    const data = response.data || {}
+    if (data.success === false) return
+    autoAddStats.value = {
+      pending: Number(data.pending || 0),
+      ok: Number(data.ok || 0),
+      shared: Number(data.shared || 0),
+      failed: Number(data.failed || 0),
+      retrying: Number(data.retrying || 0),
+      abandoned: Number(data.abandoned || 0),
+      ignored: Number(data.ignored || 0),
+    }
+  } catch (e) {
+    console.error('获取加种补偿统计失败:', e)
+  }
+}
+
+/** 点统计卡片直接切筛选：再点一次同卡片等于取消筛选。 */
+const selectAutoAddStat = async (value: string) => {
+  autoAddStatusFilter.value = autoAddStatusFilter.value === value ? '' : value
+  await applyFilters()
+}
+
 const applyFilters = async () => {
   currentPage.value = 1
   await fetchLogs()
@@ -638,6 +904,7 @@ const clearFilters = async () => {
   sceneFilter.value = ''
   queueGroupFilter.value = ''
   targetSiteFilter.value = ''
+  autoAddStatusFilter.value = ''
   currentPage.value = 1
   if (Object.keys(route.query || {}).length > 0) {
     await router.replace({ path: '/publish-logs', query: {} })
@@ -690,7 +957,58 @@ const PUBLISHED_LOG_STATUSES = new Set(['success', 'exists', 'edited'])
 const canReAddToDownloader = (row: PublishLogRow) => {
   if (!PUBLISHED_LOG_STATUSES.has(String(row?.status || '').trim())) return false
   if (!String(row?.result_url || '').trim()) return false
+
+  const autoAddStatus = String(row?.auto_add_status || '').trim()
+  if (autoAddStatus) {
+    // 新口径：按后端的补偿状态判断。ok/shared/retrying 不需要人工再点。
+    return autoAddStatus === 'failed' || autoAddStatus === 'abandoned' || autoAddStatus === 'ignored'
+  }
+  // 历史记录没有 auto_add_status（补列之前写入的）：沿用旧判定。
   return parseAutoAddResult(row).success !== true
+}
+
+/** 加种补偿状态的展示文案；空字符串表示不显示（未涉及自动加种 / 已正常加入）。 */
+const formatAutoAddStatus = (row: PublishLogRow): string => {
+  const status = String(row?.auto_add_status || '').trim()
+  if (status === 'failed') return '未加入'
+  if (status === 'retrying') return '补偿中'
+  if (status === 'abandoned') return '已放弃'
+  if (status === 'ignored') return '已忽略'
+  if (status === 'shared') return '已有任务'
+  return ''
+}
+
+const autoAddTagType = (row: PublishLogRow) => {
+  const status = String(row?.auto_add_status || '').trim()
+  if (status === 'failed') return 'danger'
+  if (status === 'retrying') return 'primary'
+  if (status === 'abandoned') return 'warning'
+  if (status === 'ignored') return 'info'
+  if (status === 'shared') return 'success'
+  return 'info'
+}
+
+/** 待补偿行的补充说明：失败原因 + 下次自动补偿时间。 */
+const rowAutoAddHint = (row: PublishLogRow): string => {
+  const status = String(row?.auto_add_status || '').trim()
+  const errorText = String(row?.auto_add_error || '').trim()
+  const nextAt = String(row?.auto_add_next_at || '').trim()
+  const attempts = Number(row?.auto_add_attempts || 0)
+
+  if (status === 'retrying') return '补偿进行中…'
+  if (status === 'abandoned') {
+    const parts = [`已补偿 ${attempts} 次`]
+    if (errorText) parts.push(errorText)
+    return parts.join('｜')
+  }
+  if (status === 'ignored') return ''
+  if (status !== 'failed') return ''
+
+  const parts: string[] = []
+  if (attempts > 0) parts.push(`已试 ${attempts} 次`)
+  if (nextAt) parts.push(`下次 ${nextAt.slice(5, 16)}`)
+  if (errorText) parts.push(errorText)
+  return parts.join('｜')
 }
 
 const openReAddDialog = async (row: PublishLogRow) => {
@@ -829,6 +1147,78 @@ const batchDeleteSelected = async () => {
       : error instanceof Error
         ? error.message
         : '删除失败'
+    ElMessage.error(message)
+  }
+}
+
+const batchReAddSelected = async () => {
+  const targets = selectedReAddRows.value
+  if (targets.length === 0) {
+    ElMessage.warning('选中的记录里没有「未加入下载器」的项')
+    return
+  }
+  const ids = targets.map((row) => Number(row.id)).filter((id) => id > 0)
+  if (ids.length === 0) return
+
+  try {
+    await ElMessageBox.confirm(`确认把选中的 ${ids.length} 条种子重新添加到下载器？`, '批量补偿', {
+      confirmButtonText: '开始补偿',
+      cancelButtonText: '取消',
+      type: 'warning',
+    })
+
+    const response = await axios.post('/api/publish_logs/re_add_downloader', { ids })
+    const data = response.data || {}
+    if (data.success === false) {
+      throw new Error(data.message || '批量补偿失败')
+    }
+    ElMessage.success(data.message || `批量补偿完成：成功 ${data.succeeded ?? 0} 条`)
+    selectedRows.value = []
+    tableRef.value?.clearSelection?.()
+    await fetchLogs()
+  } catch (error: unknown) {
+    if (error === 'cancel' || error === 'close') return
+    const message = axios.isAxiosError(error)
+      ? ((error.response?.data as { message?: string } | undefined)?.message || error.message)
+      : error instanceof Error
+        ? error.message
+        : '批量补偿失败'
+    ElMessage.error(message)
+  }
+}
+
+const batchIgnoreSelected = async () => {
+  const targets = selectedPendingRows.value
+  if (targets.length === 0) {
+    ElMessage.warning('选中的记录里没有待补偿的项')
+    return
+  }
+  const ids = targets.map((row) => Number(row.id)).filter((id) => id > 0)
+  if (ids.length === 0) return
+
+  try {
+    await ElMessageBox.confirm(
+      `确认忽略选中的 ${ids.length} 条记录？忽略后不再自动补偿，需要手动点「补偿」才会重试。`,
+      '忽略加种补偿',
+      { confirmButtonText: '忽略', cancelButtonText: '取消', type: 'warning' },
+    )
+
+    const response = await axios.post('/api/publish_logs/auto_add_ignore', { ids })
+    const data = response.data || {}
+    if (data.success === false) {
+      throw new Error(data.message || '忽略失败')
+    }
+    ElMessage.success(data.message || '已忽略')
+    selectedRows.value = []
+    tableRef.value?.clearSelection?.()
+    await fetchLogs()
+  } catch (error: unknown) {
+    if (error === 'cancel' || error === 'close') return
+    const message = axios.isAxiosError(error)
+      ? ((error.response?.data as { message?: string } | undefined)?.message || error.message)
+      : error instanceof Error
+        ? error.message
+        : '忽略失败'
     ElMessage.error(message)
   }
 }
@@ -991,6 +1381,38 @@ watch(
   height: 100%;
 }
 
+/* 手机卡片列表：占满表格原来的剩余高度，自己内部滚动 */
+.mobile-log-list {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+.card-title-block {
+  min-width: 0;
+}
+
+.downloader-cell {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 768px) {
+  .mobile-log-list {
+    overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  /* 卡片里失败原因折两行即可；表格那套「单行省略」会把原因截得看不见 */
+  .mobile-log-list .failure-reason {
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    white-space: normal;
+  }
+}
+
 .title-cell {
   display: flex;
   flex-direction: column;
@@ -1037,5 +1459,98 @@ watch(
   font-size: 12px;
   color: #909399;
   line-height: 1.4;
+}
+
+/* 加种补偿概况：待补偿 / 已加入 / 已放弃 / 已忽略，点卡片直接切筛选 */
+.auto-add-stats {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 15px;
+  background-color: #ffffff;
+  border-bottom: 1px solid #ebeef5;
+}
+
+.auto-add-stat-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  min-width: 96px;
+  padding: 6px 12px;
+  border: 1px solid #e4e7ed;
+  border-radius: 6px;
+  background: #ffffff;
+  cursor: pointer;
+  transition:
+    border-color 0.15s,
+    box-shadow 0.15s;
+}
+
+.auto-add-stat-card:hover {
+  border-color: #c0c4cc;
+}
+
+.auto-add-stat-card.is-active {
+  border-color: currentColor;
+  box-shadow: 0 0 0 1px currentColor inset;
+}
+
+.auto-add-stat-value {
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+
+.auto-add-stat-label {
+  font-size: 12px;
+  color: #909399;
+}
+
+.auto-add-stat-card.is-danger .auto-add-stat-value {
+  color: #f56c6c;
+}
+
+.auto-add-stat-card.is-success .auto-add-stat-value {
+  color: #67c23a;
+}
+
+.auto-add-stat-card.is-warning .auto-add-stat-value {
+  color: #e6a23c;
+}
+
+.auto-add-stat-card.is-info .auto-add-stat-value {
+  color: #909399;
+}
+
+.auto-add-stats-hint {
+  margin-left: auto;
+  font-size: 12px;
+  color: #a8abb2;
+}
+
+/* 下载器列里的「下次补偿时间/失败原因」：独占一行，不跟标签抢宽度 */
+.auto-add-next {
+  width: 100%;
+  font-size: 11px;
+  line-height: 1.3;
+  color: #e6a23c;
+  word-break: break-all;
+}
+
+@media (max-width: 768px) {
+  .auto-add-stats-hint {
+    display: none;
+  }
+
+  .auto-add-stat-card {
+    min-width: 72px;
+    padding: 4px 8px;
+  }
+
+  .auto-add-stat-value {
+    font-size: 16px;
+  }
 }
 </style>

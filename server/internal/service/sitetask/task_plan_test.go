@@ -466,3 +466,157 @@ func TestDeleteTaskPlan(t *testing.T) {
 		t.Fatal("重复删除应返回错误")
 	}
 }
+
+// TestSigninPlansAreRetired 校验自动签到下线后的三条口径：
+// 历史签到计划不再被调度（DueTaskPlans）、不出现在计划列表（ListTaskPlans）、
+// 也不允许再新建或手动执行。
+func TestSigninPlansAreRetired(t *testing.T) {
+	service, repo := newPlanTestService(t)
+	due := formatTaskTime(time.Now().Add(-time.Minute))
+	for _, plan := range []repository.SiteTaskConfig{
+		{SiteCode: "zm", TaskID: "5", TaskName: "发种发种", Enabled: true, FirstRunAt: due, IntervalValue: 1, IntervalUnit: intervalUnitDay, NextRunAt: due},
+		{SiteCode: "zm", TaskID: builtinSigninTaskID, TaskName: "每日签到", Enabled: true, FirstRunAt: due, IntervalValue: 1, IntervalUnit: intervalUnitDay, NextRunAt: due},
+	} {
+		if err := repo.Save(plan); err != nil {
+			t.Fatalf("准备计划失败: %v", err)
+		}
+	}
+
+	plans, err := service.DueTaskPlans(time.Now())
+	if err != nil {
+		t.Fatalf("读取到点计划失败: %v", err)
+	}
+	for _, plan := range plans {
+		if isSigninPlan(plan.TaskID) {
+			t.Fatalf("签到计划不该被调度: %+v", plan)
+		}
+	}
+	if len(plans) != 1 {
+		t.Fatalf("应只剩 1 条普通任务计划，实际=%d", len(plans))
+	}
+
+	rows, err := service.ListTaskPlans()
+	if err != nil {
+		t.Fatalf("读取计划列表失败: %v", err)
+	}
+	if len(rows) != 1 || rows[0].TaskID != "5" {
+		t.Fatalf("计划列表应只剩普通任务，实际=%+v", rows)
+	}
+
+	if err := service.RunTaskNow("zm", builtinSigninTaskID); err == nil {
+		t.Fatal("签到计划不该允许手动执行")
+	}
+	if _, err := service.SaveTaskPlan(TaskPlanInput{SiteCode: "zm", TaskID: builtinSigninTaskID, TaskName: "每日签到", Enabled: true}); err == nil {
+		t.Fatal("不该允许新建签到计划")
+	}
+}
+
+// TestFinishPlanSkipsDuplicateRound 是 12-10 HDvideo 刮刮乐的回归用例：
+// 同一个计划到点后被两个执行实体各跑一遍，两次 finishPlan 各推进一次轮次，
+// runs_done 多算 1、next_run_at 直接跳过一整天。第二次收尾必须只写结果、不推轮次。
+func TestFinishPlanSkipsDuplicateRound(t *testing.T) {
+	service, repo := newPlanTestService(t)
+
+	due := formatTaskTime(time.Now().Add(-10 * time.Minute))
+	plan := repository.SiteTaskConfig{
+		SiteCode:      "hdvideo",
+		Nickname:      "HDvideo",
+		TaskID:        builtinScratchTaskID,
+		TaskName:      "任务刮刮乐",
+		Enabled:       true,
+		FirstRunAt:    due,
+		IntervalValue: 1,
+		IntervalUnit:  intervalUnitDay,
+		RunsDone:      0,
+		NextRunAt:     due,
+	}
+	if err := repo.Save(plan); err != nil {
+		t.Fatalf("保存计划失败: %v", err)
+	}
+
+	// 第一个执行实体收尾：正常推进一轮。
+	service.finishPlan(plan, "schedule", "success", "刮了 52 次", 0)
+	after, err := repo.Get("hdvideo", builtinScratchTaskID)
+	if err != nil {
+		t.Fatalf("读取计划失败: %v", err)
+	}
+	if after.RunsDone != 1 {
+		t.Fatalf("第一轮应推进到 1 实际=%d", after.RunsDone)
+	}
+	firstNext := after.NextRunAt
+
+	// 第二个执行实体用同一份旧快照收尾：轮次与下次时间都不许再动。
+	service.finishPlan(plan, "schedule", "success", "刮了 48 次", 0)
+	dup, err := repo.Get("hdvideo", builtinScratchTaskID)
+	if err != nil {
+		t.Fatalf("读取计划失败: %v", err)
+	}
+	if dup.RunsDone != 1 {
+		t.Fatalf("重复收尾不该推进轮次 实际=%d", dup.RunsDone)
+	}
+	if dup.NextRunAt != firstNext {
+		t.Fatalf("重复收尾不该改下次时间 期望=%s 实际=%s", firstNext, dup.NextRunAt)
+	}
+	if !strings.Contains(dup.LastMessage, "跳过轮次推进") {
+		t.Fatalf("结论里应说明跳过轮次推进 实际=%s", dup.LastMessage)
+	}
+
+	page, err := repo.QueryLogs(repository.SiteTaskLogQuery{SiteCode: "hdvideo", TaskID: builtinScratchTaskID, Page: 1, PageSize: 10})
+	if err != nil {
+		t.Fatalf("查询日志失败: %v", err)
+	}
+	if page.Total != 2 {
+		t.Fatalf("两次执行应各留一条日志 实际=%d", page.Total)
+	}
+}
+
+// TestRoundAlreadyConsumed 校验「本轮是否已被收尾」的判据边界。
+func TestRoundAlreadyConsumed(t *testing.T) {
+	now := mustParse(t, "2026-12-10 01:08:19")
+	base := "2026-12-10 01:02:51"
+	nextDay := "2026-12-11 01:02:51"
+
+	cases := []struct {
+		name string
+		plan repository.SiteTaskConfig
+		live repository.SiteTaskConfig
+		want bool
+	}{
+		{
+			name: "快照与库一致：正常推进",
+			plan: repository.SiteTaskConfig{NextRunAt: base},
+			live: repository.SiteTaskConfig{ID: 1, NextRunAt: base},
+			want: false,
+		},
+		{
+			name: "库里已被推到下一轮：判重复",
+			plan: repository.SiteTaskConfig{NextRunAt: base},
+			live: repository.SiteTaskConfig{ID: 1, NextRunAt: nextDay},
+			want: true,
+		},
+		{
+			name: "库里时间不同但在过去：交给正常推进兜底",
+			plan: repository.SiteTaskConfig{NextRunAt: base},
+			live: repository.SiteTaskConfig{ID: 1, NextRunAt: "2026-12-09 01:02:51"},
+			want: false,
+		},
+		{
+			name: "库里时间格式非法：不误判",
+			plan: repository.SiteTaskConfig{NextRunAt: base},
+			live: repository.SiteTaskConfig{ID: 1, NextRunAt: "not-a-time"},
+			want: false,
+		},
+		{
+			name: "计划缺失（ID=0）：不误判",
+			plan: repository.SiteTaskConfig{NextRunAt: base},
+			live: repository.SiteTaskConfig{},
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		got, _ := roundAlreadyConsumed(tc.plan, tc.live, now)
+		if got != tc.want {
+			t.Errorf("%s：期望 %v 实际 %v", tc.name, tc.want, got)
+		}
+	}
+}

@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/pt-nexus/server/internal/platform/logx"
+	"github.com/pt-nexus/server/internal/service/seriespack"
 	"gorm.io/gorm/clause"
 )
 
@@ -71,6 +72,12 @@ type torrentUpsertRow struct {
 	IsHidden     int     `gorm:"column:is_hidden"`
 	HiddenReason string  `gorm:"column:hidden_reason"`
 	HiddenAt     *string `gorm:"column:hidden_at"`
+	// 剧集坐标：同步时由种子名解析后落库，供「分集/合集」关系判定与按资源筛选复用，
+	// 避免每次删种检查都重新解析全表（标题解析成本高）。
+	SeriesKey      string `gorm:"column:series_key"`
+	SeriesSeason   int    `gorm:"column:series_season"`
+	SeriesEpisodes string `gorm:"column:series_episodes"`
+	SeriesPack     int    `gorm:"column:series_pack"`
 }
 
 type torrentUploadUpsertRow struct {
@@ -231,6 +238,14 @@ func (r *TorrentDataRepository) SyncDownloaderTorrents(downloaderID string, reco
 			// 写库前统一截断到 1 位小数，避免 UI 展示长小数。
 			progress = math.Round(progress*10) / 10
 
+			// 剧集坐标随同步一起刷新：种子名解析结果稳定，重算成本可接受，
+			// 且不会因为「回填漏跑」留下空值。
+			seriesKey := seriespack.FromName(record.Name)
+			seriesPackFlag := 0
+			if seriesKey.Pack || seriesKey.SeasonOnly {
+				seriesPackFlag = 1
+			}
+
 			torrentRows = append(torrentRows, torrentUpsertRow{
 				Hash:         record.Hash,
 				Name:         strings.TrimSpace(record.Name),
@@ -251,6 +266,11 @@ func (r *TorrentDataRepository) SyncDownloaderTorrents(downloaderID string, reco
 				IsHidden:     0,
 				HiddenReason: "",
 				HiddenAt:     nil,
+
+				SeriesKey:      seriesKey.SeriesID(),
+				SeriesSeason:   seriesKey.Season,
+				SeriesEpisodes: seriespack.EncodeEpisodes(seriesKey.Episodes),
+				SeriesPack:     seriesPackFlag,
 			})
 			uploadRows = append(uploadRows, torrentUploadUpsertRow{
 				Hash:         record.Hash,
@@ -293,6 +313,10 @@ func (r *TorrentDataRepository) SyncDownloaderTorrents(downloaderID string, reco
 					"is_hidden",
 					"hidden_reason",
 					"hidden_at",
+					"series_key",
+					"series_season",
+					"series_episodes",
+					"series_pack",
 				}),
 			}).Create(&chunk).Error; err != nil {
 				tx.Rollback()

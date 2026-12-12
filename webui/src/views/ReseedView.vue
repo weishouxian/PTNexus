@@ -304,6 +304,7 @@
         <div class="card-header">
           <span>辅种记录</span>
           <div class="record-filters">
+            <MobileFilterCollapse>
             <el-select v-model="filters.target_site" placeholder="站点" clearable class="filter">
               <el-option v-for="site in recordSiteOptions" :key="site" :label="site" :value="site" />
             </el-select>
@@ -323,6 +324,7 @@
               @keyup.enter="applyFilters"
             />
             <el-button @click="applyFilters">筛选</el-button>
+            </MobileFilterCollapse>
             <el-button :loading="recordsLoading" @click="fetchRecords">刷新</el-button>
             <el-button
               type="danger"
@@ -510,6 +512,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { InfoFilled, QuestionFilled } from '@element-plus/icons-vue'
 import { useGlobalDownloaderStore } from '@/stores/globalDownloader'
 import { ensureSiteOrderLoaded, sortSitesByManagedOrder } from '@/utils/siteOrder'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 
 interface ReseedSiteRow {
   nickname: string

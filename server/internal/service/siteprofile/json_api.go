@@ -34,6 +34,7 @@ const (
 	jsonChannelYemaPT  = "yemapt"
 	jsonChannelZhuque  = "zhuque"
 	jsonChannelSunny   = "sunny"
+	jsonChannelPiggo   = "piggo"
 	requestTimeoutEach = 20 * time.Second
 )
 
@@ -58,16 +59,22 @@ func detectJSONChannel(siteCode, baseURL string) (jsonEndpoint, bool) {
 	case strings.Contains(haystack, "m-team") || strings.Contains(haystack, "mteam") || strings.Contains(haystack, "馒头"):
 		return jsonEndpoint{Channel: jsonChannelMTeam, Path: "/api/member/profile", Method: http.MethodPost}, true
 	case strings.Contains(haystack, "hxpt") || strings.Contains(haystack, "haoxue") || strings.Contains(haystack, "好学"):
-		return jsonEndpoint{Channel: jsonChannelHxpt, Path: "/api/v1/me", Method: http.MethodGet}, true
+		// 好学 2026-11 起由 NexusPHP 整体迁到 FluxTorrent（Rust + Next.js）：
+		//  - `/api/v1/me` 仍是网页会话鉴权（Cookie 里的 flux_token，JWT 有有效期），
+		//    Cookie 一过期整站数据就抓不到，且该端点不认开放 API Token；
+		//  - 兼容层 `/api/v1/compat/nexusphp/user.json` 按 NexusPHP userdetails 口径下发同一份账号数据，
+		//    用开放 API Token（不过期）鉴权，含 uploads（发种数）、seeding / seeding_size、
+		//    seedbonus（魔力）与 seedingPoints（做种积分）。资料抓取改走它。
+		// 站点页面是 SPA，HTML 侧没有 userdetails.php 可解析，只能走兼容层。
+		return jsonEndpoint{Channel: jsonChannelHxpt, Path: "/api/v1/compat/nexusphp/user.json", Method: http.MethodGet}, true
 	case strings.Contains(haystack, "colapt") || strings.Contains(haystack, "可乐"):
 		// /api/v1/me 只有身份，流量在 /api/v1/me/stats（raw_*/billed_* 字节、seeding、points_balance）。
 		return jsonEndpoint{Channel: jsonChannelColapt, Path: "/api/v1/me", Method: http.MethodGet, StatsPath: "/api/v1/me/stats"}, true
 	case strings.Contains(haystack, "rousi") || strings.Contains(haystack, "肉丝"):
-		// 肉丝 PeerGo 的 /api/v1/session 只返回身份，实测未开放流量统计端点。
-		// session 只回 csrf_token / expires_at / user{id,username,display_name}：
-		// 既没有等级字段，也没有流量统计端点（实测 /api/v1/me、/api/v1/me/stats 均 404）。
-		return jsonEndpoint{Channel: jsonChannelRousi, Path: "/api/v1/session", Method: http.MethodGet,
-			StatsNote: "该站接口未提供等级与流量统计（仅同步账号身份）"}, true
+		// 肉丝 PeerGo：`/api/v1/session` 只给身份（csrf_token + user{id,username,display_name}），
+		// 流量 / 发种数 / 魔力值 / 等级分散在 users/{username}、me/economy、me/tracker-activity，
+		// 由 rousiApplyPeerGo 逐个补抓（见 rousi_peergo.go）。
+		return jsonEndpoint{Channel: jsonChannelRousi, Path: "/api/v1/session", Method: http.MethodGet}, true
 	case strings.Contains(haystack, "yemapt") || strings.Contains(haystack, "yema"):
 		return jsonEndpoint{Channel: jsonChannelYemaPT, Path: "/api/user/profile", Method: http.MethodGet}, true
 	case strings.Contains(haystack, "zhuque") || strings.Contains(haystack, "朱雀"):
@@ -78,6 +85,11 @@ func detectJSONChannel(siteCode, baseURL string) (jsonEndpoint, bool) {
 		// 账号数据只能走 api.sunnypt.top 的 /api/v1/user/details/info。
 		// 鉴权也不是直接发 Cookie —— 要解出 AuthSession 里的 accessToken 再 Bearer（见 sunnyAccessToken）。
 		return jsonEndpoint{Channel: jsonChannelSunny, Path: "/api/v1/user/details/info", Method: http.MethodGet}, true
+	case strings.Contains(haystack, "piggo") || strings.Contains(haystack, "猪猪"):
+		// 猪猪改版成 Vue SPA 后旧 NexusPHP 页面（index.php / userdetails.php）全部 404，
+		// 账号数据走站点给第三方用的「实验室」接口（PT-depiler 的 piggo 定义用的也是它）：
+		// 独立域名 api.piggo.me、POST + JSON、Bearer 存取令牌，详见 piggo.go。
+		return jsonEndpoint{Channel: jsonChannelPiggo, Path: piggoMePath, Method: http.MethodPost}, true
 	}
 	return jsonEndpoint{}, false
 }
@@ -168,6 +180,9 @@ func jsonRequestBase(channel, webBase string) string {
 	}
 	if channel == jsonChannelSunny {
 		return sunnyAPIBase
+	}
+	if channel == jsonChannelPiggo {
+		return piggoAPIBase
 	}
 	return webBase
 }
@@ -350,6 +365,14 @@ func fetchJSONProfile(ctx context.Context, target SiteTarget, endpoint jsonEndpo
 		headers["Referer"] = webBase + "/"
 		headers["Origin"] = webBase
 		headers["Accept-Language"] = "zh-CN,zh;q=0.9,en;q=0.8"
+	case jsonChannelHxpt:
+		// FluxTorrent 兼容层只认开放 API Token（站点「开放API」页签发），不接受网页会话 Cookie。
+		// Token 与发种用的是同一枚，站点管理页填在 Passkey 栏；Cookie 栏兜底兼容旧填法。
+		token := hxptAPIToken(target)
+		if token == "" {
+			return Profile{}, fmt.Errorf("未填写好学开放 API Token（站点「开放API」页签发，填在 Passkey 栏）")
+		}
+		headers["Authorization"] = "Token " + token
 	case jsonChannelRousi:
 		if cookie == "" {
 			cookie = passkey
@@ -390,6 +413,16 @@ func fetchJSONProfile(ctx context.Context, target SiteTarget, endpoint jsonEndpo
 	root, err := requestJSON(ctx, endpoint.Method, base+endpoint.Path, headers)
 	if err != nil {
 		return Profile{}, err
+	}
+	// YemaPT 这类 umi/antd-pro 站点把「未登录」也回成 HTTP 200 + 业务失败信封
+	// （{"success":false,"showType":2,"errorMessage":"","errorCode":400}）。
+	// requestJSON 只按 HTTP 状态判失败，于是会话过期会被当成抓取成功：
+	// 字段全空、Status 仍是 ok（UserID 又被历史 uid 兜底，连「未返回用户信息」都不触发），
+	// 页面上只剩一片空白，完全看不出是 Cookie 过期。这里把业务失败直接报出来。
+	if endpoint.Channel == jsonChannelYemaPT {
+		if reason := jsonEnvelopeFailure(root); reason != "" {
+			return Profile{}, fmt.Errorf("接口返回业务失败（%s）：Cookie 可能已过期（YemaPT 会话约 60 天），需重新登录后复制 Cookie", reason)
+		}
 	}
 	roots := []any{root}
 	if endpoint.StatsPath != "" {
@@ -445,6 +478,23 @@ func fetchJSONProfile(ctx context.Context, target SiteTarget, endpoint jsonEndpo
 	if endpoint.Channel == jsonChannelSunny {
 		sunnyApplyProfile(&profile, root)
 	}
+	// 好学走 FluxTorrent 兼容层：class 是裸数字（7）、seedbonus 是魔力值而 seedingPoints 才是做种积分、
+	// join_at 是 RFC3339 —— 前两项与通用别名的语义相反，后一项别名表里没有，统一在 hxptApplyProfile 修正。
+	if endpoint.Channel == jsonChannelHxpt {
+		hxptApplyProfile(&profile, root)
+		// 等级门槛由站点动态下发（/api/v1/open/me/classes），没有 FAQ 页可解析；
+		// 抓不到时退回单条「当前等级」，不编造等级表。
+		if levels := fetchHxptLevels(ctx, base, headers); len(levels) > 0 {
+			profile.Levels = levels
+		}
+	}
+	// 肉丝 PeerGo：会话接口只有身份，流量 / 发种数 / 魔力值 / 等级要再打三个接口补。
+	// 站点展示的是「有效流量」（优惠结算后），不是 raw_* 原始量，统一在 rousiApplyPeerGo 里取。
+	if endpoint.Channel == jsonChannelRousi {
+		rousiApplyPeerGo(ctx, base, headers, root, &profile)
+	}
+	// 发种数：只有部分站点的账号接口带该项，其余要单独请求（见 enrichJSONUploads）。
+	enrichJSONUploads(ctx, base, endpoint, headers, &profile)
 	profile.UserID = firstNonEmpty(profile.UserID, target.UserID)
 	if profile.Username == "" && profile.UserID == "" {
 		return profile, fmt.Errorf("接口未返回用户信息（可能未登录）")
@@ -494,6 +544,39 @@ func requestJSON(ctx context.Context, method, rawURL string, headers map[string]
 		return nil, fmt.Errorf("响应不是合法 JSON: %s", snippet(body))
 	}
 	return root, nil
+}
+
+// jsonEnvelopeFailure 判断响应根对象是不是站点级别的「业务失败信封」。
+// 参数/返回：root 为 Unmarshal 后的 JSON 根节点；返回失败原因（空串表示没有业务失败）。
+// 失败场景：无。
+// 副作用：无。
+//
+// 判定口径：success 明确为 false，或 errorCode/code 给出非成功的错误码。
+// 只在确知会这么回信封的通道调用 —— 部分站点把业务码塞在无关字段上，全局启用会误判。
+func jsonEnvelopeFailure(root any) string {
+	payload, ok := root.(map[string]any)
+	if !ok {
+		return ""
+	}
+	reasons := make([]string, 0, 2)
+	for key, value := range payload {
+		switch normalizeJSONKey(key) {
+		case "success":
+			if failed, isBool := value.(bool); isBool && !failed {
+				reasons = append(reasons, "success=false")
+			}
+		case "errorcode", "code":
+			text, okScalar := scalarText(value)
+			// 0 / 200 是各站通用的成功码，不当作失败。
+			if !okScalar || text == "" || text == "0" || text == "200" {
+				continue
+			}
+			reasons = append(reasons, normalizeJSONKey(key)+"="+text)
+		}
+	}
+	// map 遍历无序，排序保证同一响应每次解析出的原因一致。
+	sort.Strings(reasons)
+	return strings.Join(reasons, ",")
 }
 
 // fetchCSRFToken 访问上传页，从 meta 标签提取 x-csrf-token（朱雀 TNode 站点要求）。
@@ -614,9 +697,21 @@ var (
 	// 流量字段：先取「原始/已上传」这类明确语义，再退到 upload/download（部分站另有 billed_* 计费口径）。
 	jsonAliasUploaded   = []string{"uploaded", "rawuploadedbytes", "uploadedbytes", "totaluploaded", "upload", "uploadsize", "realupload", "billeduploadedbytes"}
 	jsonAliasDownloaded = []string{"downloaded", "rawdownloadedbytes", "downloadedbytes", "totaldownloaded", "download", "downloadsize", "realdownload", "billeddownloadedbytes"}
-	jsonAliasRatio      = []string{"ratio", "sharerate", "shareratio", "uploadratio"}
-	jsonAliasBonus      = []string{"bonus", "bonuspoint", "bonuspoints", "bonusbalance", "pointsbalance", "karma", "points"}
-	jsonAliasSeedBonus  = []string{"seedbonus", "seedingbonus", "seedpoints", "seedpoint", "seedscore", "bonusseed"}
+	// 「实际」流量与分享率（剔除促销后的口径）：猪猪这类站会同时给 uploaded 与 true_uploaded。
+	jsonAliasTrueUploaded   = []string{"trueuploaded", "realuploaded", "actualuploaded", "trueupload", "trueuploadbytes"}
+	jsonAliasTrueDownloaded = []string{"truedownloaded", "realdownloaded", "actualdownloaded", "truedownload", "truedownloadbytes"}
+	jsonAliasTrueRatio      = []string{"trueratio", "realratio", "actualratio"}
+	jsonAliasRatio          = []string{"ratio", "sharerate", "shareratio", "uploadratio"}
+	jsonAliasBonus          = []string{"bonus", "bonuspoint", "bonuspoints", "bonusbalance", "pointsbalance", "karma", "points"}
+	jsonAliasSeedBonus      = []string{"seedbonus", "seedingbonus", "seedpoints", "seedpoint", "seedscore", "bonusseed"}
+	// 时魔（每小时魔力）：猪猪的 seedbonus_per_hour 就是站点「我的时魔」的基础值。
+	jsonAliasBonusPerHour = []string{"bonusperhour", "seedbonusperhour", "hourlybonus", "bonusrate"}
+	// 做种体积必须先于做种数取，并在取走后从命中里剔除 —— 否则 "seeding_size" 会被
+	// 「seeding + size」的后缀规则当成做种数。
+	jsonAliasSeedingSize = []string{"seedingsize", "totalseedingsize", "seedsize"}
+	// 发种数：uploads 与 uploaded 只差一个字母，靠「先取上传量」保证不会互相顶掉。
+	// 可乐把发种数放在个人资料的 contributions.torrents 里（用户对象上没有平铺字段），按点分路径补一条。
+	jsonAliasUploads = []string{"uploads", "uploadcount", "torrentsuploaded", "publishedcount", "contributions.torrents"}
 	// 只认「我的做种/下载中」语义，不收录 seeders/leechers —— 那是种子详情里的（下载者）数量。
 	jsonAliasSeeding  = []string{"seeding", "seedingcount", "seedcount", "torrentsseeding", "activeseeding", "seedingtorrents"}
 	jsonAliasLeeching = []string{"leeching", "leechingcount", "leechcount", "torrentsleeching", "leechingtorrents", "downloading", "downloadingcount"}
@@ -747,6 +842,24 @@ func applyJSONPayload(profile *Profile, roots ...any) {
 			profile.Downloaded = bytes
 		}
 	}
+	// 「实际」流量放在上传/下载之后：两者同名不同义，先让 uploaded/downloaded 落袋，
+	// 再取 true_* 就不会互相串（true_uploaded 的键名与 uploaded 不同，顺序其实不敏感，
+	// 这里保持与资料页解析一致的顺序，便于对照）。
+	if value := pickJSON(hits, jsonAliasTrueUploaded); value != "" {
+		if bytes, ok := toBytes(value); ok {
+			profile.TrueUploaded = bytes
+		}
+	}
+	if value := pickJSON(hits, jsonAliasTrueDownloaded); value != "" {
+		if bytes, ok := toBytes(value); ok {
+			profile.TrueDownloaded = bytes
+		}
+	}
+	if value := pickJSON(hits, jsonAliasTrueRatio); value != "" {
+		if ratio, ok := parseRatio(value); ok {
+			profile.TrueRatio = ratio
+		}
+	}
 	if value := pickJSON(hits, jsonAliasRatio); value != "" {
 		if ratio, ok := parseRatio(value); ok {
 			profile.Ratio = ratio
@@ -765,6 +878,18 @@ func applyJSONPayload(profile *Profile, roots ...any) {
 			profile.Bonus = bonus
 		}
 	}
+	if value := pickJSON(hits, jsonAliasBonusPerHour); value != "" {
+		if perHour, ok := parseLooseFloat(value); ok {
+			profile.BonusPerHour = perHour
+		}
+	}
+	// 做种体积先取并从候选里剔除，避免 seeding_size 被「seeding + size」后缀规则当成做种数。
+	if value := pickJSON(hits, jsonAliasSeedingSize); value != "" {
+		if bytes, ok := toBytes(value); ok {
+			profile.SeedingSize = bytes
+		}
+		hits = dropJSONHits(hits, jsonAliasSeedingSize)
+	}
 	if value := pickJSON(hits, jsonAliasSeeding); value != "" {
 		if count, ok := parseInteger(value); ok {
 			profile.Seeding = count
@@ -778,6 +903,11 @@ func applyJSONPayload(profile *Profile, roots ...any) {
 	if value := pickJSON(hits, jsonAliasInvites); value != "" {
 		if count, ok := parseInteger(value); ok {
 			profile.Invites = count
+		}
+	}
+	if value := pickJSON(hits, jsonAliasUploads); value != "" {
+		if count, ok := parseInteger(value); ok {
+			profile.Uploads = count
 		}
 	}
 	profile.JoinDate = pickJSON(hits, jsonAliasJoinDate)

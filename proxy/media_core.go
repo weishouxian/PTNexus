@@ -5,6 +5,9 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"log"
 	"math"
@@ -235,14 +238,20 @@ func takeScreenshot(videoPath, outputPath string, timePoint float64, subtitleSID
 // writes a full-resolution PNG. mpv 0.35's default vo=gpu does not understand DV Profile 5's
 // IPTPQc2 color space and would produce wrong colors, so DV sources bypass mpv entirely.
 func takeScreenshotDV(videoPath, outputPath string, timePoint float64) error {
-	if detectDolbyVisionProfile5(videoPath) {
-		// DV Profile 5 (IPTPQc2) carries no HDR10 backward-compatible layer. On the CPU-only hosts
-		// this proxy runs on, zscale has no color path (no path between colorspaces) and libplacebo
-		// renders DV through lavapipe with a broken IPTPQc2 conversion that emits a solid green frame
-		// (apply_dolbyvision makes no difference). Skipping is strictly better than a green image.
-		return fmt.Errorf("Dolby Vision Profile 5 source cannot be tone-mapped on this GPU-less host; skipping screenshot to avoid a green frame")
-	}
+	isProfile5 := detectDolbyVisionProfile5(videoPath)
 	candidates := buildToneMapFilterCandidates(true, dvImageToneMapChainOptions)
+	if isProfile5 {
+		// DV Profile 5 (IPTPQc2) carries no HDR10 backward-compatible layer, so zscale has no color
+		// path at all and libplacebo is the only decoder for it. Earlier libplacebo/lavapipe builds
+		// emitted a solid green frame here; current ones (system 5.1 and the static 9.0 used in
+		// production) render P5 correctly, so try it and validate the frame instead of refusing up
+		// front. A broken render is still dropped rather than published.
+		candidates = []toneMapFilterCandidate{{
+			Name:    "libplacebo-dv-p5",
+			Filter:  libplaceboFilter(dvImageToneMapChainOptions),
+			PreArgs: libplaceboHwDeviceArgs,
+		}}
+	}
 	_, output, err := runToneMapFilterAttempts(outputPath, candidates, func(candidate toneMapFilterCandidate) (string, error) {
 		args := prependToneMapPreArgs(candidate, []string{
 			"-y", "-v", "error",
@@ -258,12 +267,78 @@ func takeScreenshotDV(videoPath, outputPath string, timePoint float64) error {
 			outputPath,
 		})
 		_, stderrStr, cmdErr := executeCommandWithTimeoutAndStderr(600*time.Second, "ffmpeg", args...)
-		return stderrStr, cmdErr
+		if cmdErr != nil {
+			return stderrStr, cmdErr
+		}
+		if isProfile5 && looksLikeBrokenToneMap(outputPath) {
+			return stderrStr, fmt.Errorf("DV Profile 5 frame looked like a broken (green/blank) render, discarding it")
+		}
+		return stderrStr, nil
 	})
 	if err != nil {
 		return fmt.Errorf("ffmpeg DV screenshot failed: %v, stderr: %s", err, strings.TrimSpace(output))
 	}
 	return nil
+}
+
+// looksLikeBrokenToneMap reports whether a captured frame is a solid-color / near-solid-color image,
+// which is how a broken Dolby Vision Profile 5 tone-map shows up (lavapipe used to emit a uniform
+// green frame). Normal frames are never uniform, so this only rejects obvious garbage; it is used as
+// a guard rather than a color accuracy check.
+func looksLikeBrokenToneMap(imagePath string) bool {
+	file, err := os.Open(imagePath)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+
+	img, _, err := image.Decode(file)
+	if err != nil {
+		return false
+	}
+	bounds := img.Bounds()
+	width, height := bounds.Dx(), bounds.Dy()
+	if width <= 0 || height <= 0 {
+		return false
+	}
+
+	// Sample at most ~4096 pixels; a per-pixel walk over a 4K frame would be needlessly slow.
+	stepX, stepY := width/64, height/64
+	if stepX < 1 {
+		stepX = 1
+	}
+	if stepY < 1 {
+		stepY = 1
+	}
+
+	var samples, greenCount int
+	var minLuma, maxLuma int = 255, 0
+	for y := bounds.Min.Y; y < bounds.Max.Y; y += stepY {
+		for x := bounds.Min.X; x < bounds.Max.X; x += stepX {
+			r, g, b, _ := img.At(x, y).RGBA()
+			red, green, blue := int(r>>8), int(g>>8), int(b>>8)
+			luma := (red*299 + green*587 + blue*114) / 1000
+			if luma < minLuma {
+				minLuma = luma
+			}
+			if luma > maxLuma {
+				maxLuma = luma
+			}
+			if green > 60 && green > red*3/2 && green > blue*3/2 {
+				greenCount++
+			}
+			samples++
+		}
+	}
+	if samples == 0 {
+		return false
+	}
+	// Uniform brightness across the whole frame: nothing to publish.
+	if maxLuma-minLuma <= 2 {
+		return true
+	}
+	// Overwhelmingly green: the classic broken DV P5 render.
+	return greenCount*100 >= samples*85
 }
 
 // detectHDRFromVideo reports whether the video source should be treated as HDR.
@@ -542,12 +617,17 @@ func runToneMapFilterAttempts(outputPath string, candidates []toneMapFilterCandi
 }
 
 func takePreviewScreenshot(videoPath, outputPath string, timePoint float64, isHDR bool, isDVProfile5 bool) error {
-	if isDVProfile5 {
-		// DV P5 (IPTPQc2) has no correct color path on GPU-less hosts (zscale fails, libplacebo renders
-		// green via lavapipe). Skip instead of producing a misleading green frame.
-		return fmt.Errorf("Dolby Vision Profile 5 source cannot be tone-mapped on this GPU-less host; skipping preview frame")
-	}
 	candidates := buildToneMapFilterCandidates(isHDR, previewToneMapChainOptions)
+	if isDVProfile5 {
+		// DV P5 (IPTPQc2): zscale has no color path, libplacebo is the only decoder. It renders P5
+		// correctly on the current lavapipe build, so attempt it and validate the frame instead of
+		// refusing outright; a green/blank render is dropped by looksLikeBrokenToneMap.
+		candidates = []toneMapFilterCandidate{{
+			Name:    "libplacebo-dv-p5",
+			Filter:  libplaceboFilter(previewToneMapChainOptions),
+			PreArgs: libplaceboHwDeviceArgs,
+		}}
+	}
 	_, _, err := runToneMapFilterAttempts(outputPath, candidates, func(candidate toneMapFilterCandidate) (string, error) {
 		args := prependToneMapPreArgs(candidate, []string{
 			"-y",
@@ -563,7 +643,13 @@ func takePreviewScreenshot(videoPath, outputPath string, timePoint float64, isHD
 			outputPath,
 		})
 		_, stderrStr, cmdErr := executeCommandWithTimeoutAndStderr(180*time.Second, "ffmpeg", args...)
-		return stderrStr, cmdErr
+		if cmdErr != nil {
+			return stderrStr, cmdErr
+		}
+		if isDVProfile5 && looksLikeBrokenToneMap(outputPath) {
+			return stderrStr, fmt.Errorf("DV Profile 5 preview looked like a broken (green/blank) render, discarding it")
+		}
+		return stderrStr, nil
 	})
 	if err != nil {
 		return fmt.Errorf("ffmpeg preview capture failed: %v", err)

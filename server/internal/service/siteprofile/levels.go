@@ -31,6 +31,10 @@ type UserLevel struct {
 	// KeepAlive 标记「保号等级」——起点取「X 及以上用户会永远保留账号」的 X，
 	// 或该级权限直接写「保留帐号 / 账号永久保留」的那一级，前端用蓝色标出。
 	KeepAlive bool `json:"keep_alive"`
+	// Special 标记「隐藏等级」（VIP / 工作组 / 管理组这类不能靠做种量升上去的组）。
+	// 前端默认不展示，只有当前角色正好是这一级时才显示；保号判定也跳过这些行，
+	// 否则「保种员」会被算成排在天蓬元帅之后 = 已保号。
+	Special bool `json:"special"`
 }
 
 // levelCanonicalNames 是 NexusPHP 标准等级序列（含特殊/管理组之前的部分）。

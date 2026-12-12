@@ -151,26 +151,6 @@ func TestSigninLabelAndSnapshot(t *testing.T) {
 	}
 }
 
-// TestSigninTaskRowFromSnapshotHiddenWhenNoSupport 验证「只有能签到的站点才生成签到行」。
-func TestSigninTaskRowFromSnapshotHiddenWhenNoSupport(t *testing.T) {
-	none := normalizeSigninSnapshot(SigninSnapshot{Support: signinSupportNone})
-	if _, ok := signinTaskRowFromSnapshot(none); ok {
-		t.Fatal("无签到的站点不应该生成签到任务行")
-	}
-	empty := normalizeSigninSnapshot(SigninSnapshot{})
-	if _, ok := signinTaskRowFromSnapshot(empty); ok {
-		t.Fatal("未配置签到页的站点不应该生成签到任务行")
-	}
-	row, ok := signinTaskRowFromSnapshot(normalizeSigninSnapshot(SigninSnapshot{
-		Support: signinSupportAttendance,
-		Status:  signinStatusUnsigned,
-		Path:    "/attendance.php",
-	}))
-	if !ok || row.ID != builtinSigninTaskID || row.StatusText != "可签到" {
-		t.Fatalf("row = %+v, ok = %v", row, ok)
-	}
-}
-
 // TestIsSigninPlan 验证计划标识识别（大小写/空格不该影响判断）。
 func TestIsSigninPlan(t *testing.T) {
 	for _, value := range []string{builtinSigninTaskID, " Builtin:Signin ", "BUILTIN:SIGNIN"} {

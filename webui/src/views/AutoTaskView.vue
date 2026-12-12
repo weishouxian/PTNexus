@@ -75,6 +75,7 @@
         <div class="tab-pane-body">
           <div class="tab-toolbar glass-card glass-rounded">
             <div class="toolbar-left">
+              <MobileFilterCollapse>
               <el-input
                 v-model="siteKeyword"
                 size="small"
@@ -83,6 +84,7 @@
                 class="search-input"
               />
               <el-switch v-model="showAllSites" size="small" active-text="显示全部站点" />
+              </MobileFilterCollapse>
               <span v-if="SIGNIN_TAB_ENABLED" class="form-hint inline">
                 签到已独立成「签到」页签：批量签到与每日计划都在那里设置
               </span>
@@ -120,7 +122,7 @@
                       >抓取全部站点</el-button
                     >
                     <p class="empty-hint">
-                      还没有任务快照时列表是空的；抓取完成后只有「确实有任务」的站点会留在这里。
+                      还没有任务快照时列表是空的；抓取只读取任务列表、不领取任务，领哪些由「任务计划」决定。
                     </p>
                   </el-empty>
                 </template>
@@ -260,6 +262,7 @@
         <div class="tab-pane-body">
           <div class="tab-toolbar glass-card glass-rounded">
             <div class="toolbar-left">
+              <MobileFilterCollapse>
               <el-input
                 v-model="planKeyword"
                 size="small"
@@ -268,6 +271,7 @@
                 class="search-input"
               />
               <el-switch v-model="onlyEnabledPlans" size="small" active-text="只看已启用" />
+              </MobileFilterCollapse>
             </div>
             <div class="toolbar-right">
               <span class="toolbar-hint"> 第 1 次 = 开始时间，之后每轮推一个「间隔 + 延后」 </span>
@@ -517,10 +521,10 @@
       </el-tab-pane>
 
       <!-- ───────────── 签到 ───────────── -->
-      <!-- 签到是站点级动作，与「任务」不是一回事：批量签到、每日自动签到都在这里，
-           避免在站点任务表里塞一列按钮后既挤又难勾选多个站点。
+      <!-- 签到是站点级动作，与「任务」不是一回事：批量签到、每日自动签到都在这里。
            签到入口由后端 signin_targets.go 的静态清单决定，页面不再提供「探测」。
-           当前按需求整体隐藏（v-if=SIGNIN_TAB_ENABLED），代码与后端接口保留。 -->
+           自动签到已从「自动领取任务」下线，本页签保持隐藏（v-if=SIGNIN_TAB_ENABLED），
+           后端 /tasks/signin/* 路由也已撤掉；恢复时见下方 SIGNIN_TAB_ENABLED 的注释。 -->
       <el-tab-pane v-if="SIGNIN_TAB_ENABLED" name="signin">
         <template #label>
           签到
@@ -843,6 +847,7 @@
         <div class="tab-pane-body">
           <div class="tab-toolbar glass-card glass-rounded log-filter">
             <div class="toolbar-left">
+              <MobileFilterCollapse>
               <el-select
                 v-model="logQuery.site"
                 size="small"
@@ -889,6 +894,7 @@
                 class="filter-datetime"
                 @change="reloadLogs"
               />
+              </MobileFilterCollapse>
             </div>
             <div class="toolbar-right">
               <el-button v-if="logQuery.task_id" size="small" @click="clearTaskFilter"
@@ -1071,7 +1077,7 @@
           size="small"
           :loading="currentSite?.running"
           @click="currentSite && runSite(currentSite)"
-          >重新抓取并领取</el-button
+          >重新抓取（不领取）</el-button
         >
       </div>
 
@@ -1084,7 +1090,7 @@
         max-height="56vh"
       >
         <template #empty>
-          <el-empty description="还没有任务快照，点上方「重新抓取并领取」" :image-size="60" />
+          <el-empty description="还没有任务快照，点上方「重新抓取（不领取）」" :image-size="60" />
         </template>
 
         <!-- 操作列放最左：右侧有站点动态列 + 执行计划/最近执行，按钮在最右要横向滑很远。 -->
@@ -1181,7 +1187,7 @@
         <!-- 移动端卡片：名称 + 站点原表头字段竖排，长文本换行不截断 -->
         <el-empty
           v-if="!dialogTasks.length"
-          description="还没有任务快照，点上方「重新抓取并领取」"
+          description="还没有任务快照，点上方「重新抓取（不领取）」"
           :image-size="60"
         />
         <div v-for="row in dialogTasks" :key="row.rowKey" class="mobile-card">
@@ -1443,6 +1449,7 @@ import axios from 'axios'
 import { Delete, Loading, Refresh, Search } from '@element-plus/icons-vue'
 import { ElMessageBox } from 'element-plus'
 import { ElMessage } from '@/utils/uiNotify'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 import type {
   SigninDaySummary,
   SiteTaskItem,
@@ -1487,8 +1494,10 @@ const syncViewport = () => {
   isMobile.value = window.innerWidth <= MOBILE_BREAKPOINT
 }
 
-// 页签：站点任务 / 已设置任务 / 签到 / 执行日志（签到是站点级动作，单独一页更清楚）。
-// 签到页签当前整体隐藏（功能与后端接口都保留），置 true 即可恢复。
+// 页签：站点任务 / 已设置任务 / 签到 / 执行日志。
+// 签到页签整体隐藏，且后端已下线自动签到：/api/sites/tasks/signin/* 不再注册，
+// 站点任务里也不会再出现「每日签到」那一行。要恢复签到不能只把这里置 true，
+// 还得挂回后端路由、还原站点任务行的签到拼装与计划过滤。
 const SIGNIN_TAB_ENABLED = false
 const activeTab = ref<'sites' | 'plans' | 'signin' | 'logs'>('sites')
 
@@ -1763,16 +1772,21 @@ const startPolling = () => {
   }, 2500)
 }
 
-// ───────────────────────── 站点执行 ─────────────────────────
+// ───────────────────────── 站点抓取 ─────────────────────────
+//
+// 站点级只有「抓取」：这两个入口一律 fetch_only，只刷新任务快照、不提交领取请求。
+// 为什么：配计划前必须先从站点拉一次任务列表，若这一步顺带把可领取的任务全领了，
+// 用户就失去了「先看有哪些任务，再挑一个来领」的机会。领取统一由任务计划触发
+// （见 runPlan → /api/sites/tasks/items/run）。
 
 const runSite = async (row: SiteTaskRow) => {
   try {
-    await axios.post('/api/sites/tasks/run', { site: row.site_code })
+    await axios.post('/api/sites/tasks/run', { site: row.site_code, fetch_only: true })
     row.running = true
-    ElMessage.success(`已开始执行：${row.nickname || row.site_code}`)
+    ElMessage.success(`已开始抓取：${row.nickname || row.site_code}（不领取）`)
     startPolling()
   } catch (error) {
-    ElMessage.error(`执行失败：${errorReason(error)}`)
+    ElMessage.error(`抓取失败：${errorReason(error)}`)
   }
 }
 
@@ -1782,16 +1796,17 @@ const runAllSites = async () => {
   try {
     const response = await axios.post('/api/sites/tasks/run', {
       sites: sites.value.map((row) => row.site_code),
+      fetch_only: true,
     })
     const started = response.data?.data?.started ?? 0
-    ElMessage.success(`已开始执行 ${started} 个站点`)
+    ElMessage.success(`已开始抓取 ${started} 个站点（不领取）`)
     sites.value.forEach((row) => {
       row.running = true
     })
     startPolling()
   } catch (error) {
     runningAll.value = false
-    ElMessage.error(`执行失败：${errorReason(error)}`)
+    ElMessage.error(`抓取失败：${errorReason(error)}`)
   }
 }
 

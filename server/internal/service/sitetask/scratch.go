@@ -72,6 +72,8 @@ func builtinTasks(siteCode string) []Task {
 		return scratchBuiltinTasks()
 	case luckyDrawSiteCode:
 		return luckyDrawBuiltinTasks()
+	case playletDrawSiteCode:
+		return playletDrawBuiltinTasks()
 	}
 	return nil
 }
@@ -95,10 +97,10 @@ func isScratchPlan(taskID string) bool {
 	return strings.EqualFold(strings.TrimSpace(taskID), builtinScratchTaskID)
 }
 
-// isBuiltinPlan 判断这个计划是不是「站点内置动作」（刮刮乐 / 幸运大转盘等），
+// isBuiltinPlan 判断这个计划是不是「站点内置动作」（刮刮乐 / 幸运大转盘 / 抽卡等），
 // 内置动作不依赖 /task.php，要走独立执行链路。
 func isBuiltinPlan(taskID string) bool {
-	return isScratchPlan(taskID) || isLuckyDrawPlan(taskID)
+	return isScratchPlan(taskID) || isLuckyDrawPlan(taskID) || isPlayletDrawPlan(taskID)
 }
 
 // runTimeoutFor 按本轮计划类型取超时预算。

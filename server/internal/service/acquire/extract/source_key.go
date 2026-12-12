@@ -80,6 +80,31 @@ var sourceKeyAliasGroups = []sourceKeyAliasGroup{
 	newSourceKeyAliasGroup("source.other", []string{"其他"}, []string{"other"}),
 }
 
+// sourceKeyDisplayNames 记录 source.* 键对应的中文名，取各组首个中文别名（美国/英国/日本…）。
+var sourceKeyDisplayNames = func() map[string]string {
+	out := make(map[string]string, len(sourceKeyAliasGroups))
+	for _, group := range sourceKeyAliasGroups {
+		for _, alias := range group.cn {
+			if alias != "" {
+				out[group.key] = alias
+				break
+			}
+		}
+	}
+	return out
+}()
+
+// SourceKeyDisplayName 把标准化 source.* 键翻回可读中文名（source.western → 美国）。
+// 参数/返回：key 为标准键（大小写不敏感）；命中返回中文名，未命中返回空字符串。
+// 失败场景：key 为空或不在别名表内时返回空字符串。
+// 副作用：无。
+//
+// 用途：产地字段有时只拿到内部枚举（site 配置、draft.Source），直接落库会让「国家」
+// 出现 source.western 这种值，前端筛选与发种参数都拿不到可读国家名。
+func SourceKeyDisplayName(key string) string {
+	return sourceKeyDisplayNames[strings.ToLower(strings.TrimSpace(key))]
+}
+
 // NormalizeSourceKeyFromText 将产地/国家/地区文本归一为标准化 source.* 键。
 // 参数/返回：text 为任意产地文本（可为多国并列，如「美国 / 英国」）；命中返回标准值，无法识别返回空字符串。
 // 失败场景：text 为空或未命中任何别名时返回空字符串（由调用方决定兜底值）。

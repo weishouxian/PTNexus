@@ -11,7 +11,7 @@ import (
 )
 
 // SiteTaskHandler 提供「自动领取任务」页的接口：
-//   - 站点维度：任务快照列表、立即抓取并领取；
+//   - 站点维度：任务快照列表、立即抓取（fetch_only 时只抓取不领取）；
 //   - 任务维度：计划列表、保存计划、立即执行单任务；
 //   - 执行日志：分页查询。
 type SiteTaskHandler struct {
@@ -40,11 +40,12 @@ func (h *SiteTaskHandler) List(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{"success": true, "data": rows})
 }
 
-// Run 立即抓取指定站点的任务页并领取所有可领取任务（异步）。
-// 参数/返回：body {"site":"hdsky"} 或 {"sites":["hdsky","hhanclub"]}；返回
+// Run 立即抓取指定站点的任务页（异步）。
+// 参数/返回：body {"site":"hdsky"} 或 {"sites":["hdsky","hhanclub"]}，可选
+// {"fetch_only":true} 表示只抓取任务快照、不领取；返回
 // {"success":true,"data":{"started":N}}，前端随后轮询 List 看 running 与结果。
 // 失败场景：没有指定站点（不默认跑全站，避免把全部站点同时领一遍）返回 400。
-// 副作用：后台访问站点并写库。
+// 副作用：后台访问站点并写库；fetch_only 为 false 时还会提交领取请求。
 func (h *SiteTaskHandler) Run(c *gin.Context) {
 	if h == nil || h.service == nil {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"success": false, "message": "自动领取任务服务未初始化"})
@@ -55,6 +56,7 @@ func (h *SiteTaskHandler) Run(c *gin.Context) {
 		SiteCode  string   `json:"site_code"`
 		Sites     []string `json:"sites"`
 		SiteCodes []string `json:"site_codes"`
+		FetchOnly bool     `json:"fetch_only"`
 	}
 	_ = c.ShouldBindJSON(&payload)
 	codes := make([]string, 0, len(payload.Sites)+2)
@@ -74,7 +76,7 @@ func (h *SiteTaskHandler) Run(c *gin.Context) {
 		return
 	}
 
-	started := h.service.RunNow(codes)
+	started := h.service.RunNow(codes, payload.FetchOnly)
 	if started == 0 {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"success": false,
@@ -82,7 +84,11 @@ func (h *SiteTaskHandler) Run(c *gin.Context) {
 		})
 		return
 	}
-	c.JSON(http.StatusOK, gin.H{"success": true, "message": "已开始执行", "data": gin.H{"started": started}})
+	action := "已开始执行"
+	if payload.FetchOnly {
+		action = "已开始抓取（不领取）"
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": action, "data": gin.H{"started": started, "fetch_only": payload.FetchOnly}})
 }
 
 // ListPlans 返回全部任务级自动领取计划（供「已设置任务」Tab）。

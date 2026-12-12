@@ -12,10 +12,20 @@ const (
 	BatchPublishDefaultConcurrency = 5
 )
 
+// IYUUQueryLogEntry 是设置页「IYUU 查询日志」的一条记录。
+// 参数/返回：字段与前端渲染一一对应（时间 / 等级 / 内容），必须以结构化对象返回。
+// 失败场景：无。
+// 副作用：无。
+type IYUUQueryLogEntry struct {
+	Timestamp string `json:"timestamp"`
+	Level     string `json:"level"`
+	Message   string `json:"message"`
+}
+
 type SettingsService struct {
 	cfg      *config.Manager
 	logMu    sync.RWMutex
-	iyuuLogs []string
+	iyuuLogs []IYUUQueryLogEntry
 
 	iyuuTrigger func() map[string]any
 	// autoSeedSchedulerHook 在自动发种调度配置变更后触发，用于唤醒调度器立即重算轮询间隔。
@@ -23,7 +33,7 @@ type SettingsService struct {
 }
 
 func NewSettingsService(cfg *config.Manager) *SettingsService {
-	return &SettingsService{cfg: cfg, iyuuLogs: make([]string, 0)}
+	return &SettingsService{cfg: cfg, iyuuLogs: make([]IYUUQueryLogEntry, 0)}
 }
 
 func (s *SettingsService) SetIYUUTrigger(trigger func() map[string]any) {
@@ -37,22 +47,41 @@ func (s *SettingsService) SetIYUUTrigger(trigger func() map[string]any) {
 // 失败场景：无。
 // 副作用：写入内存日志队列（最多保留 500 条）。
 func (s *SettingsService) AppendIYUULog(level string, message string) {
-	level = strings.TrimSpace(level)
-	if level == "" {
-		level = "INFO"
-	}
 	message = strings.TrimSpace(message)
 	if message == "" {
 		return
 	}
-	logMessage := "[" + level + "] " + message
+	entry := IYUUQueryLogEntry{
+		Timestamp: nowString(),
+		Level:     normalizeIYUUQueryLogLevel(level),
+		Message:   message,
+	}
 
 	s.logMu.Lock()
-	s.iyuuLogs = append(s.iyuuLogs, logMessage)
+	s.iyuuLogs = append(s.iyuuLogs, entry)
 	if len(s.iyuuLogs) > 500 {
 		s.iyuuLogs = s.iyuuLogs[len(s.iyuuLogs)-500:]
 	}
 	s.logMu.Unlock()
+}
+
+// normalizeIYUUQueryLogLevel 把各调用方传入的等级统一成前端认识的 4 个值。
+// 参数/返回：level 为 INFO/WARN/ERR/成功 等写法；返回 INFO/WARNING/ERROR/SUCCESS。
+// 失败场景：无（未知等级按原样大写返回，前端退化为默认色）。
+// 副作用：无。
+func normalizeIYUUQueryLogLevel(level string) string {
+	switch strings.ToUpper(strings.TrimSpace(level)) {
+	case "", "INFO", "信息":
+		return "INFO"
+	case "WARN", "WARNING", "警告":
+		return "WARNING"
+	case "ERR", "ERROR", "错误":
+		return "ERROR"
+	case "SUCCESS", "成功":
+		return "SUCCESS"
+	default:
+		return strings.ToUpper(strings.TrimSpace(level))
+	}
 }
 
 func (s *SettingsService) GetSettingsMasked() map[string]any {
@@ -158,6 +187,10 @@ func (s *SettingsService) DownloadersList(enabledOnly bool) []map[string]any {
 			"name":    toString(downloader["name"], ""),
 			"enabled": enabled,
 			"color":   toString(downloader["color"], ""),
+			// 发布节奏随列表一起返回：自动发种「新增/修改规则」选下载器时直接带出，
+			// 不必再为下拉单独请求完整设置。默认值与下载器设置页保持一致（间隔 0、并发 1）。
+			"publish_interval_minutes": toIntWithDefault(downloader["publish_interval_minutes"], 0),
+			"publish_concurrency":      toIntWithDefault(downloader["publish_concurrency"], 1),
 		}
 		if paths := downloaderCommonPaths(downloader); len(paths) > 0 {
 			item["common_paths"] = paths

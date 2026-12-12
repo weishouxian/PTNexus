@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"github.com/pt-nexus/server/internal/repository"
@@ -36,7 +37,8 @@ func newPublishTestService(t *testing.T) (*Service, *gorm.DB) {
 			target_site TEXT,
 			status TEXT,
 			hash TEXT,
-			created_at TEXT
+			created_at TEXT,
+			finished_at TEXT
 		)
 	`).Error; err != nil {
 		t.Fatalf("create publish_logs: %v", err)
@@ -68,6 +70,18 @@ func insertPublishLog(t *testing.T, db *gorm.DB, site, status, createdAt string)
 	if err := db.Exec(
 		`INSERT INTO publish_logs (target_site, status, hash, created_at) VALUES (?, ?, ?, ?)`,
 		site, status, "hash-"+createdAt+status, createdAt,
+	).Error; err != nil {
+		t.Fatalf("insert publish log: %v", err)
+	}
+}
+
+// insertQueuedThenFinishedLog 写一条「先入队、后完成」的发布记录：
+// created_at 是入队时间，finished_at 是真正出结果的时刻。
+func insertQueuedThenFinishedLog(t *testing.T, db *gorm.DB, site, status, createdAt, finishedAt string) {
+	t.Helper()
+	if err := db.Exec(
+		`INSERT INTO publish_logs (target_site, status, hash, created_at, finished_at) VALUES (?, ?, ?, ?, ?)`,
+		site, status, "hash-"+createdAt+finishedAt, createdAt, finishedAt,
 	).Error; err != nil {
 		t.Fatalf("insert publish log: %v", err)
 	}
@@ -222,6 +236,88 @@ func TestPublishStatsRejectsInvalidParams(t *testing.T) {
 	}
 	if defaults.Days != publishDefaultRangeDays {
 		t.Fatalf("默认应为近 %d 天，实际 %d 天", publishDefaultRangeDays, defaults.Days)
+	}
+}
+
+// TestPublishStatsUsesFinishedAt 验证发布数按「完成时间」归日，而不是入队时间。
+//
+// 背景（2026-12-08 线上实测）：定时发种一次性入队上百条任务，再按间隔一条条发，
+// 当天的 17 条成功记录 created_at 全是前一天，报表「当日」因此是空的；
+// 更糟的是前一天已经结算过，这些迟到完成的记录永远不会被补算。
+func TestPublishStatsUsesFinishedAt(t *testing.T) {
+	service, db := newPublishTestService(t)
+	if err := db.Exec(`INSERT INTO sites (site, nickname, sort_order) VALUES ('hdsky','天空',1)`).Error; err != nil {
+		t.Fatalf("insert sites: %v", err)
+	}
+
+	now := time.Now().In(repository.DatabaseTimeZone)
+	today := now.Format("2006-01-02")
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+
+	// 昨天入队、今天才真正发出去的记录：应当算今天。
+	insertQueuedThenFinishedLog(t, db, "天空", "success", yesterday+" 00:28:43", today+" 08:47:17")
+	insertQueuedThenFinishedLog(t, db, "天空", "failed", yesterday+" 00:28:21", today+" 01:47:13")
+	// 今天入队、今天完成。
+	insertQueuedThenFinishedLog(t, db, "天空", "exists", today+" 09:10:00", today+" 09:12:00")
+
+	todayStats, err := service.GetPublishStats(today, today)
+	if err != nil {
+		t.Fatalf("publish stats today: %v", err)
+	}
+	sky, ok := findSite(todayStats, "hdsky")
+	if !ok {
+		t.Fatalf("今天的发布应出现在当日报表里，实际 %+v", todayStats.Sites)
+	}
+	if sky.Success != 1 || sky.Exists != 1 || sky.Failed != 1 || sky.Total != 3 {
+		t.Fatalf("当日应为 成功1/已存在1/失败1，实际 %+v", sky)
+	}
+
+	// 昨天只有入队记录、没有完成记录，报表里不该有它。
+	yesterdayStats, err := service.GetPublishStats(yesterday, yesterday)
+	if err != nil {
+		t.Fatalf("publish stats yesterday: %v", err)
+	}
+	if _, ok := findSite(yesterdayStats, "hdsky"); ok {
+		t.Fatalf("入队但未完成的记录不应算到入队那天，实际 %+v", yesterdayStats.Sites)
+	}
+	if yesterdayStats.Total != 0 {
+		t.Fatalf("昨天合计应为 0，实际 %d", yesterdayStats.Total)
+	}
+}
+
+// TestPublishStatsResettlesRecentDays 验证「迟到完成」的记录会被补算进已结算过的日期。
+//
+// 场景：先查了一次昨天（结算时那条记录还在排队），之后任务才发完；再查昨天时必须把新完成的那条算进去。
+func TestPublishStatsResettlesRecentDays(t *testing.T) {
+	service, db := newPublishTestService(t)
+	if err := db.Exec(`INSERT INTO sites (site, nickname, sort_order) VALUES ('hdsky','天空',1)`).Error; err != nil {
+		t.Fatalf("insert sites: %v", err)
+	}
+
+	now := time.Now().In(repository.DatabaseTimeZone)
+	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
+
+	// 只有一条排队中的记录：此时结算，昨天没有任何完成记录。
+	insertPublishLog(t, db, "天空", "queued", yesterday+" 00:28:43")
+	if _, err := service.GetPublishStats(yesterday, yesterday); err != nil {
+		t.Fatalf("first query: %v", err)
+	}
+
+	// 队列跑完，把这条记录改成昨天完成（模拟迟到完成）。
+	if err := db.Exec(
+		`UPDATE publish_logs SET status = 'success', finished_at = ? WHERE status = 'queued'`,
+		yesterday+" 23:59:00",
+	).Error; err != nil {
+		t.Fatalf("update log: %v", err)
+	}
+
+	again, err := service.GetPublishStats(yesterday, yesterday)
+	if err != nil {
+		t.Fatalf("second query: %v", err)
+	}
+	sky, ok := findSite(again, "hdsky")
+	if !ok || sky.Success != 1 {
+		t.Fatalf("已结算过的日期也要能补上迟到完成的记录，实际 %+v", again.Sites)
 	}
 }
 

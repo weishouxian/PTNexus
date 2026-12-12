@@ -38,6 +38,11 @@ type TorrentsDataParams struct {
 	SortOrder        string
 	ExcludeExisting  bool
 	OnlyCompleted    bool
+	// SeriesKey 按剧集坐标筛选（「一种多站」里查看同一部剧/同一季的全部种子）。
+	// 取值来自删种保护的跳转参数，语义等价于 torrents.series_key。
+	SeriesKey string
+	// SeriesSeason 与 SeriesKey 一起使用：大于 0 时只保留该季（季号为 0 的整季包同样命中）。
+	SeriesSeason int
 }
 
 type siteSummary struct {
@@ -63,6 +68,11 @@ type torrentSummary struct {
 	OfficialSite  string
 	// FirstSeen 是聚合行里最早的一条「首次收录时间」（同内容多个下载器/hash 时取最早）。
 	FirstSeen string
+	// 剧集坐标：同内容同名的多行坐标一致，取首条即可。
+	SeriesKey      string
+	SeriesSeason   int
+	SeriesEpisodes string
+	SeriesPack     int
 }
 
 type TorrentDataService struct {

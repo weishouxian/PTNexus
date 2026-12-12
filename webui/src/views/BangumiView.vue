@@ -25,6 +25,7 @@
     </div>
 
     <div class="search-and-controls glass-table">
+      <MobileFilterCollapse>
       <el-input
         v-model="searchQuery"
         placeholder="搜索标题/中文名/Bangumi ID/TMDb ID/MAL ID..."
@@ -60,6 +61,7 @@
       </el-select>
       <el-button type="primary" plain @click="applyFilters">查询</el-button>
       <el-button style="margin-left: 8px" @click="clearFilters">清空</el-button>
+      </MobileFilterCollapse>
       <el-button style="margin-left: 8px" @click="refreshAll">刷新</el-button>
     </div>
 
@@ -267,6 +269,7 @@ import { computed, onMounted, ref } from 'vue'
 import axios from 'axios'
 import { ElMessage } from 'element-plus'
 import { CopyDocument, Link, View } from '@element-plus/icons-vue'
+import MobileFilterCollapse from '@/components/MobileFilterCollapse.vue'
 
 interface BangumiSiteLink {
   site: string
