@@ -57,9 +57,19 @@ func (t *livePublishProgressTracker) progress(siteName string, phase string, res
 
 		// 目标站点早已存在该种子（且未走自动更新）：队列行单独归为「已存在」，与「已发布」区分开，
 		// 判定顺序与发种日志的 logStatus 保持一致（自动更新成功优先算「已发布」）。
+		// 「已存在」优先于「待加种」：别站早已发过、自己没有上传，不属于「自己发的种子没进下载器」。
 		if success && !batchResultAutoEdited(result) && processingshared.ToBool(result["is_existing_torrent"]) {
 			if err := t.service.queueRepo.MarkDispatchedExists(id, detail); err != nil {
 				logx.Warnf(publishQueueLogModule, "回写立即发布进度失败(已存在) queue_task_id=%d site=%s err=%v", id, siteName, err)
+			}
+			return
+		}
+
+		// 站点发布成功但自动加种失败：进度页改判「待加种」（加种补偿线程会继续重试），
+		// 不能显示成「已发布」—— 否则看不出还要补一次加种。
+		if awaitingAdd, addErr := publishResultAwaitingAdd(result); awaitingAdd {
+			if err := t.service.queueRepo.MarkDispatchedAwaitingAdd(id, detail, truncateProgressText(addErr, 500)); err != nil {
+				logx.Warnf(publishQueueLogModule, "回写立即发布进度失败(待加种) queue_task_id=%d site=%s err=%v", id, siteName, err)
 			}
 			return
 		}

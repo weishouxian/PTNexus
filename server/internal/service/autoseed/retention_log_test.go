@@ -80,13 +80,25 @@ func TestRetentionRetiredMessageDistinguishesNote(t *testing.T) {
 		"hash_unresolved": "文件可能仍在下载器",
 	}
 	for note, want := range cases {
-		got := retentionRetiredMessage("某资源", note, 1440, ts)
+		got := retentionRetiredMessage("某资源", note, 1440, ts, 0)
 		if !strings.Contains(got, want) {
 			t.Fatalf("note=%s 文案缺少 %q：%s", note, want, got)
 		}
 		if !strings.Contains(got, "1440 分钟") {
 			t.Fatalf("note=%s 文案缺少保种时长：%s", note, got)
 		}
+	}
+}
+
+// 一起删掉的同内容副本（转种/辅种产生的另一 infohash）必须在文案里可见，否则无法判断是否删干净。
+func TestRetentionRetiredMessageMentionsCopies(t *testing.T) {
+	ts := time.Date(2026, 12, 10, 19, 0, 0, 0, time.Local)
+	got := retentionRetiredMessage("某资源", "deleted", 1440, ts, 2)
+	if !strings.Contains(got, "含 2 个同内容副本") {
+		t.Fatalf("文案缺少副本数量：%s", got)
+	}
+	if plain := retentionRetiredMessage("某资源", "deleted", 1440, ts, 0); strings.Contains(plain, "同内容副本") {
+		t.Fatalf("没有副本时不应提副本：%s", plain)
 	}
 }
 

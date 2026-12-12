@@ -124,24 +124,6 @@ func taskRequirement(task Task) string {
 	return ""
 }
 
-// excludeSigninPlans 过滤掉签到计划。
-//
-// 为什么按计划过滤而不是删库：自动签到只是从「自动领取任务」下线，
-// site_task_configs 里的历史行保持不动，将来若要恢复签到不需要重建计划。
-func excludeSigninPlans(configs []repository.SiteTaskConfig) []repository.SiteTaskConfig {
-	if len(configs) == 0 {
-		return configs
-	}
-	kept := make([]repository.SiteTaskConfig, 0, len(configs))
-	for _, config := range configs {
-		if isSigninPlan(config.TaskID) {
-			continue
-		}
-		kept = append(kept, config)
-	}
-	return kept
-}
-
 // ListTaskPlans 返回全部任务级计划（含根据公式现算的下次执行时间）。
 // 参数/返回：无参数；返回按站点昵称 + 任务名排序的行。
 // 失败场景：查询失败。
@@ -162,15 +144,19 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 			}
 		}
 	}
-	// 签到能力不再参与计划列表（签到行已下线），所以这里不需要读 site_signin_caps。
+	// 签到能力在独立表里：计划列表判断「签到任务是否还在」必须用它，不能用任务快照的兼容列。
+	caps := map[string]repository.SiteSigninCap{}
+	if s.capRepo != nil {
+		if items, err := s.capRepo.List(); err == nil {
+			for _, item := range items {
+				caps[strings.ToLower(strings.TrimSpace(item.SiteCode))] = item
+			}
+		}
+	}
 
 	now := time.Now()
 	rows := make([]TaskPlanRow, 0, len(configs))
 	for _, config := range configs {
-		// 签到计划已下线：历史行不再出现在「已设置任务」里（也不参与今日汇总与调度）。
-		if isSigninPlan(config.TaskID) {
-			continue
-		}
 		row := TaskPlanRow{
 			ID:            config.ID,
 			SiteCode:      config.SiteCode,
@@ -217,8 +203,9 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 		// 从站点快照里补当前状态（找不到说明任务可能已下架）。
 		if state, ok := states[strings.ToLower(config.SiteCode)]; ok {
 			key := planKeyOf(config.TaskID, config.TaskName)
-			// 内置动作（刮刮乐 / 大转盘）不在快照里，要靠 mergeBuiltinTasks 现拼才能匹配上。
-			for _, task := range mergeBuiltinTasks(state.SiteCode, decodeTasks(state.TasksJSON)) {
+			signin := signinSnapshotFor(caps[strings.ToLower(config.SiteCode)], state)
+			// 内置动作（刮刮乐 / 每日签到）不在快照里，要靠 mergeSiteTasks 现拼才能匹配上。
+			for _, task := range mergeSiteTasks(signin, state, decodeTasks(state.TasksJSON)) {
 				if planKey(task) != key {
 					continue
 				}
@@ -236,15 +223,21 @@ func (s *Service) ListTaskPlans() ([]TaskPlanRow, error) {
 	return rows, nil
 }
 
-// validateSigninPlanRetired 挡掉签到任务。
+// validateSigninPlan 在保存签到计划前按站点真实能力把关。
 //
-// 自动签到已从「自动领取任务」下线：站点任务列表里不再有「每日签到」这一行，
-// 这里挡的是直接调接口建签到计划的情况（历史计划由 ListTaskPlans / DueTaskPlans 过滤掉）。
-func validateSigninPlanRetired(taskID string) error {
+// 为什么要在保存时挡：不是所有站点都有签到。没配签到入口的站点在「站点任务」里连签到行都不展示，
+// 正常点击进不来；这里挡的是直接调接口、以及站点改版后能力降级但旧计划还留着的情况 ——
+// 否则用户会在列表里看到一个每天刷红的签到计划，却不知道是自己那个站根本没有签到。
+func (s *Service) validateSigninPlan(target siteTarget, taskID string) error {
 	if !isSigninPlan(taskID) {
 		return nil
 	}
-	return fmt.Errorf("自动签到功能已下线，无法再设置签到计划")
+	// 签到能力由静态清单决定（signin_targets.go）：清单里没有这个站就不允许建签到计划，
+	// 免得计划每天跑一轮都只记「未配置签到页」。
+	if _, ok := signinSpecFor(target.SiteCode); !ok {
+		return fmt.Errorf("该站点未配置签到页，无法设置签到计划（请先在 signin_targets.go 里补充签到入口）")
+	}
+	return nil
 }
 
 // shouldRunImmediately 判断本次保存是否应该「立即执行第 1 次」。
@@ -287,11 +280,6 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 	if strings.TrimSpace(input.TaskID) == "" && strings.TrimSpace(input.TaskName) == "" {
 		return TaskPlanRow{}, fmt.Errorf("缺少任务标识")
 	}
-	// 签到计划已下线：这一步必须在 findTarget 之前 —— 与站点凭据无关，
-	// 也不该因为「站点没 Cookie」而给出误导性的提示。
-	if err := validateSigninPlanRetired(input.TaskID); err != nil {
-		return TaskPlanRow{}, err
-	}
 	target, err := s.findTarget(code)
 	if err != nil {
 		return TaskPlanRow{}, err
@@ -327,6 +315,9 @@ func (s *Service) SaveTaskPlan(input TaskPlanInput) (TaskPlanRow, error) {
 	taskID := strings.TrimSpace(input.TaskID)
 	if taskID == "" {
 		taskID = planKeyOf("", input.TaskName)
+	}
+	if err := s.validateSigninPlan(target, taskID); err != nil {
+		return TaskPlanRow{}, err
 	}
 	config, err := s.configRepo.Get(target.SiteCode, taskID)
 	if err != nil {
@@ -425,10 +416,6 @@ func (s *Service) RunTaskNow(siteCode, taskID string) error {
 func (s *Service) runPlanOnce(siteCode, taskID, trigger string) error {
 	if s == nil || s.configRepo == nil {
 		return fmt.Errorf("自动领取任务服务未初始化")
-	}
-	// 自动签到已下线：即使表里还残留 builtin:signin 的计划，也不允许从这里手动执行。
-	if isSigninPlan(taskID) {
-		return fmt.Errorf("自动签到功能已下线")
 	}
 	config, err := s.configRepo.Get(siteCode, taskID)
 	if err != nil {
@@ -534,10 +521,6 @@ func (s *Service) DueTaskPlans(now time.Time) ([]repository.SiteTaskConfig, erro
 	current := formatTaskTime(now)
 	due := make([]repository.SiteTaskConfig, 0, len(configs))
 	for _, config := range configs {
-		// 签到计划已下线：即使表里还留着已启用的历史行，调度器也不再捞它。
-		if isSigninPlan(config.TaskID) {
-			continue
-		}
 		// 缺开始时间的脏数据不参与调度，否则每次检查都会被判为「已到点」。
 		if strings.TrimSpace(config.FirstRunAt) == "" {
 			continue
@@ -633,7 +616,8 @@ func (s *Service) runTaskPlans(ctx context.Context, target siteTarget, plans []r
 
 	// 内置动作（站点的活动接口，例如 HDvideo 刮刮乐、音乐乌托邦幸运大转盘）不依赖任务页：
 	// 先按类型单独跑掉，剩下的计划再走「抓任务页 → 逐个领取」的原流程。
-	// 签到不在这条链路上：自动签到已下线，签到计划既不会被调度，也不会被这里执行。
+	// 每日签到也走这条旁路：它压根不需要任务页，签到入口由 signin_targets.go 的清单决定。
+	signinPlans := make([]repository.SiteTaskConfig, 0, 1)
 	scratchPlans := make([]repository.SiteTaskConfig, 0, 1)
 	drawPlans := make([]repository.SiteTaskConfig, 0, 1)
 	cardPlans := make([]repository.SiteTaskConfig, 0, 1)
@@ -641,8 +625,7 @@ func (s *Service) runTaskPlans(ctx context.Context, target siteTarget, plans []r
 	for _, plan := range plans {
 		switch {
 		case isSigninPlan(plan.TaskID):
-			// 双保险：即使有调用方把签到计划塞进来，也直接丢弃（不执行、不记日志）。
-			logx.Infof(logModule, "跳过签到计划 site=%s reason=自动签到已下线", target.Nickname)
+			signinPlans = append(signinPlans, plan)
 		case isScratchPlan(plan.TaskID):
 			scratchPlans = append(scratchPlans, plan)
 		case isLuckyDrawPlan(plan.TaskID):
@@ -652,6 +635,9 @@ func (s *Service) runTaskPlans(ctx context.Context, target siteTarget, plans []r
 		default:
 			rest = append(rest, plan)
 		}
+	}
+	if len(signinPlans) > 0 {
+		s.runSigninPlans(ctx, target, base, signinPlans, trigger)
 	}
 	if len(scratchPlans) > 0 {
 		s.runScratchPlans(ctx, target, base, scratchPlans, trigger)

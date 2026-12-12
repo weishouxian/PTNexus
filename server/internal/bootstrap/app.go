@@ -554,9 +554,14 @@ func registerRoutes(
 		sitesAPI.GET("/tasks/summary", siteTaskHandler.TaskSummary)
 		// 清空执行日志：POST /tasks/logs/clear（body 带筛选条件，全空则清空整表）。
 		sitesAPI.POST("/tasks/logs/clear", siteTaskHandler.ClearLogs)
-		// 每日签到已从「自动领取任务」下线：不再注册 /tasks/signin/* 路由，
-		// 历史签到计划由 service 层过滤，调度器也不会再捞到它们。
-		// 签到实现（signinOnce / SigninDaySummary）仍保留在 sitetask 包里，需要时可重新挂路由。
+		// 每日签到：签到入口由 signin_targets.go 的静态清单决定，不做能力探测。
+		// 直接执行（/tasks/signin/run）或建计划（/tasks/signin/plans），都是异步，
+		// 前端轮询 GET /tasks 看 signin 字段。
+		sitesAPI.POST("/tasks/signin/run", siteTaskHandler.SigninNow)
+		// 一键给「已配置签到页」的站点建每日签到计划（默认 08:00 + 随机延后 10 分钟）。
+		sitesAPI.POST("/tasks/signin/plans", siteTaskHandler.CreateSigninPlans)
+		// 当日签到汇总：成功/失败/待签各多少站，失败站点带原因（query date=YYYY-MM-DD）。
+		sitesAPI.GET("/tasks/signin/summary", siteTaskHandler.SigninSummary)
 	}
 
 	configAPI := engine.Group("/api/config")

@@ -16,7 +16,8 @@ import (
 //   - 表里没有 = 不参与签到（none），前端不展示、也不允许建签到计划。
 //
 // 新增站点：在 signinTargetSpecs 里按站点代码补一条即可。绝大多数 NexusPHP 站点
-// 只填 URL；特殊站点再按需补 Method / Body / Headers / TokenFromCredential。
+// 只填 URL；特殊站点再按需补 Method / Body / Headers / TokenFromCredential，
+// 「先取页面签名参数再提交」的站点（TTG）补 SignURL / SignFields / SignedMarkRegex。
 
 // signinTargetSpec 描述一个站点的签到入口。
 type signinTargetSpec struct {
@@ -32,6 +33,15 @@ type signinTargetSpec struct {
 	// TokenFromCredential 为 true 时，把站点「Cookie」字段当作 Bearer Token，
 	// 请求里发 Authorization 头而不是 Cookie 头（sunnypt 这类 JWT 站点）。
 	TokenFromCredential bool
+	// SignURL 非空表示「签名接口」型签到：先 GET URL 打开签到页，
+	// 从页面里按 SignFields 提取一次性签名参数，再 POST 到 SignURL。
+	// （TTG 的 /signed.php 属于这种：参数由首页 JS 现生成，写死必然失效。）
+	SignURL string
+	// SignFields 是「表单字段名 → 页面提取正则（第 1 个捕获组）」，仅 SignURL 非空时使用。
+	SignFields map[string]string
+	// SignedMarkRegex 匹配页面里表示「今天已签到」的状态块（第 1 个捕获组是块内 HTML），
+	// 命中且块内含已签到文案时直接跳过，不再提交，避免重复打卡。
+	SignedMarkRegex string
 	// Note 是给页面/日志看的补充说明（可空）。
 	Note string
 }
@@ -114,6 +124,27 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 		},
 		Note: "API 签到：站点 Cookie 填登录 JWT",
 	},
+
+	// ── 签名接口型（先取页面里的签名参数，再 POST 接口）──
+	// TTG：签到由首页 JS 发起（$.post /signed.php），signed_timestamp / signed_token
+	// 每次打开首页现生成，所以必须「先取首页 → 再提交」，参数不能写死。
+	// 已签到标记在页脚状态块 <span id="sp_signed">，未签到那里是「签到」链接。
+	"ttg": {
+		URL:     "https://totheglory.im/",
+		SignURL: "https://totheglory.im/signed.php",
+		SignFields: map[string]string{
+			"signed_timestamp": `signed_timestamp\s*:\s*"(\d+)"`,
+			"signed_token":     `signed_token\s*:\s*"([0-9A-Fa-f]+)"`,
+		},
+		SignedMarkRegex: `(?is)<span[^>]*id=["']?sp_signed["']?[^>]*>(.*?)</span>`,
+		Headers: map[string]string{
+			"Accept":           "*/*",
+			"Origin":           "https://totheglory.im",
+			"Referer":          "https://totheglory.im/",
+			"X-Requested-With": "XMLHttpRequest",
+		},
+		Note: "首页 JS 带签名参数：先取首页 signed_token，再 POST /signed.php",
+	},
 }
 
 // signinSpecFor 按站点代码查签到入口（大小写、首尾空格都不敏感）。
@@ -130,8 +161,15 @@ func signinSpecFor(siteCode string) (signinTargetSpec, bool) {
 }
 
 // signinSpecPath 取签到入口的路径部分（写进状态、页面展示用，如 /attendance.php）。
+//
+// 签名接口型站点展示提交地址（/signed.php）而不是首页（/）：状态栏写「签到页 /」没有信息量，
+// 排查时看的是真正被打的接口。
 func signinSpecPath(spec signinTargetSpec) string {
-	parsed, err := url.Parse(strings.TrimSpace(spec.URL))
+	raw := strings.TrimSpace(spec.URL)
+	if action := strings.TrimSpace(spec.SignURL); action != "" {
+		raw = action
+	}
+	parsed, err := url.Parse(raw)
 	if err != nil {
 		return ""
 	}

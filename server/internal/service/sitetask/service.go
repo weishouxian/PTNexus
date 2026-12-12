@@ -136,10 +136,6 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 	if s.configRepo != nil {
 		if configs, err := s.configRepo.List(); err == nil {
 			for _, config := range configs {
-				// 签到计划已下线：表里可能还有历史行，但既不占「已设计划」计数，也不出现在计划列表。
-				if isSigninPlan(config.TaskID) {
-					continue
-				}
 				planCounts[strings.ToLower(strings.TrimSpace(config.SiteCode))]++
 			}
 		}
@@ -162,8 +158,7 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 	for _, target := range targets {
 		key := strings.ToLower(strings.TrimSpace(target.SiteCode))
 		state := states[key]
-		// 签到快照只用于行内展示（签到能力列），不再参与任务行拼装 ——
-		// 「自动领取任务」里不再出现「每日签到」这一行任务。
+		// 签到行按静态清单现拼：配置了签到页的站点，任务列表里就有「每日签到」这一行（排在最前）。
 		signin := signinSnapshotFor(caps[key], state)
 		row := SiteTaskRow{
 			SiteCode:    target.SiteCode,
@@ -176,9 +171,9 @@ func (s *Service) List() ([]SiteTaskRow, error) {
 			// 会一律回落到 /task.php，彩虹岛这类非标准路径的站点点开就是 404。
 			TaskPath:       firstNonEmptyText(state.TaskPath, defaultTaskPathFor(target.SiteCode)),
 			TasksFetchedAt: state.TasksFetchedAt,
-			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖。
-			// 签到已不在自动领取任务里展示，所以这里只拼注册型内置动作。
-			Tasks:     mergeBuiltinTasks(state.SiteCode, decodeTasks(state.TasksJSON)),
+			// 内置动作（如 HDvideo 刮刮乐）不来自页面，读取时现拼，避免被快照覆盖；
+			// 每日签到同理，能力与当日状态都来自签到清单 + 签到能力表。
+			Tasks:     mergeSiteTasks(signin, state, decodeTasks(state.TasksJSON)),
 			Signin:    signin,
 			PlanCount: planCounts[key],
 			Running:   s.isRunning(target.SiteCode),

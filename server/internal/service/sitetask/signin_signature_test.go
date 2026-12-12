@@ -1,0 +1,228 @@
+package sitetask
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"testing"
+)
+
+// 本文件覆盖「签名接口」型签到（TTG /signed.php）：
+// 参数从签到页现取、已签到跳过、提交后回读确认，三条口径缺一不可。
+//
+// 为什么重点测这里：signed_token 每次打开页面都会变，写死/取错都会让签到天天失败；
+// 而失败时页面只会显示一句笼统的「签到未生效」，排查成本很高。
+
+// ttgHomePage 拼一个 TTG 风格的首页片段：页脚状态块 + 首页 JS 里的签名参数。
+func ttgHomePage(signed bool) string {
+	state := `<a href="javascript:;" data-signed="1">签到</a>`
+	if signed {
+		state = `<b style="color:green;">已签到</b>`
+	}
+	return fmt.Sprintf(`<html><head><script>
+$(document).ready(function(){
+  $(document).on("click", "a[data-signed]", function(e){
+    e.preventDefault();
+    $.post("/signed.php", {signed_timestamp: "1797094444", signed_token: "0b240d1b0a7baa8eed8e867bf9bfa68b"}, function(data) {
+      $('#sp_signed').html("<b>已签到</b>");
+    });
+  });
+});
+</script></head><body>
+[<span id="sp_signed">%s</span>]&nbsp;[<a href="/donate.php">捐助</a>]
+</body></html>`, state)
+}
+
+// TestSigninSpecForTTGUsesSignature 验证 TTG 声明式配置：签名接口、参数正则、状态块都在。
+func TestSigninSpecForTTGUsesSignature(t *testing.T) {
+	spec, ok := signinSpecFor("TTG")
+	if !ok {
+		t.Fatal("TTG 没配置签到入口")
+	}
+	if spec.SignURL != "https://totheglory.im/signed.php" {
+		t.Fatalf("TTG 签到接口地址不对: %q", spec.SignURL)
+	}
+	if spec.Method != "" {
+		t.Fatalf("TTG 走签名分支，不该写死 Method: %q", spec.Method)
+	}
+	if len(spec.SignFields) != 2 || spec.SignedMarkRegex == "" {
+		t.Fatalf("TTG 签名配置不全: %+v", spec)
+	}
+	if got := signinSpecPath(spec); got != "/signed.php" {
+		t.Fatalf("展示路径应取签到接口，实际 %q", got)
+	}
+}
+
+// TestExtractSigninSignatureFields 验证参数提取：正常页面能取到，缺字段要报出字段名。
+func TestExtractSigninSignatureFields(t *testing.T) {
+	spec := mustSpecForTest(t, "ttg")
+	values, err := extractSigninSignatureFields(ttgHomePage(false), spec.SignFields)
+	if err != nil {
+		t.Fatalf("提取签名参数失败: %v", err)
+	}
+	if values.Get("signed_timestamp") != "1797094444" {
+		t.Fatalf("signed_timestamp = %q", values.Get("signed_timestamp"))
+	}
+	if values.Get("signed_token") != "0b240d1b0a7baa8eed8e867bf9bfa68b" {
+		t.Fatalf("signed_token = %q", values.Get("signed_token"))
+	}
+
+	// 页面改版（JS 里没有签名参数）：必须明确指出缺哪个，不能发一个空请求过去。
+	_, err = extractSigninSignatureFields(`<html><body>已签到</body></html>`, spec.SignFields)
+	if err == nil {
+		t.Fatal("缺签名参数时应报错")
+	}
+	if !strings.Contains(err.Error(), "signed_token") || !strings.Contains(err.Error(), "signed_timestamp") {
+		t.Fatalf("错误信息应列出缺失字段，实际 %q", err.Error())
+	}
+}
+
+// TestSigninSignaturePageSigned 验证状态块判定：只认状态块里的「已签到」，不看整页文案。
+func TestSigninSignaturePageSigned(t *testing.T) {
+	spec := mustSpecForTest(t, "ttg")
+	if signinSignaturePageSigned(ttgHomePage(false), spec.SignedMarkRegex) {
+		t.Fatal("未签到的页面不该判成已签到")
+	}
+	if !signinSignaturePageSigned(ttgHomePage(true), spec.SignedMarkRegex) {
+		t.Fatal("已签到的页面必须判成已签到")
+	}
+	// 正则写错时宁可当未签到（多试一次提交），也不能把未签判成已签导致整天不签到。
+	if signinSignaturePageSigned(ttgHomePage(true), "(") {
+		t.Fatal("无效正则应返回 false")
+	}
+}
+
+// TestSigninByPageSignatureFlow 跑完整链路：取页面 → 提交 → 回读确认 → 落库。
+func TestSigninByPageSignatureFlow(t *testing.T) {
+	signed := false
+	var gotForm url.Values
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/" {
+			http.NotFound(w, r)
+			return
+		}
+		fmt.Fprint(w, ttgHomePage(signed))
+	})
+	mux.HandleFunc("/signed.php", func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		gotForm = r.PostForm
+		signed = true
+		fmt.Fprint(w, "签到成功，获得 1 点魔力值")
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	service, capRepo := newSigninCapTestService(t)
+	target := siteTarget{SiteCode: "ttg", Nickname: "TTG", BaseURL: server.URL, Cookie: "uid=1; pass=x"}
+	spec := signinTargetSpec{
+		URL:             server.URL + "/",
+		SignURL:         server.URL + "/signed.php",
+		SignFields:      mustSpecForTest(t, "ttg").SignFields,
+		SignedMarkRegex: mustSpecForTest(t, "ttg").SignedMarkRegex,
+		Headers:         map[string]string{"X-Requested-With": "XMLHttpRequest"},
+	}
+
+	status, message := service.signinByPageSignature(context.Background(), target, spec)
+	if status != "success" {
+		t.Fatalf("首轮签到应成功，实际 status=%s msg=%s", status, message)
+	}
+	if gotForm.Get("signed_timestamp") != "1797094444" || gotForm.Get("signed_token") == "" {
+		t.Fatalf("提交的表单缺少签名参数: %v", gotForm)
+	}
+	cap1, err := capRepo.GetBySiteCode("ttg")
+	if err != nil {
+		t.Fatalf("读取签到能力失败: %v", err)
+	}
+	if cap1.SignCount != 1 || cap1.LastResult != "success" || cap1.Path != "/signed.php" {
+		t.Fatalf("签到成功落库不对: %+v", cap1)
+	}
+	if cap1.LastSignAt == "" {
+		t.Fatalf("签到成功应记上次签到时间: %+v", cap1)
+	}
+
+	// 第二轮：页面已显示「已签到」，必须跳过且不再提交（不能重复打卡、不能重复计数）。
+	gotForm = nil
+	status, message = service.signinByPageSignature(context.Background(), target, spec)
+	if status != "skip" || message != "今日已签到" {
+		t.Fatalf("已签到应跳过，实际 status=%s msg=%s", status, message)
+	}
+	if gotForm != nil {
+		t.Fatalf("已签到时不该再调签到接口，实际提交了 %v", gotForm)
+	}
+	cap2, err := capRepo.GetBySiteCode("ttg")
+	if err != nil {
+		t.Fatalf("读取签到能力失败: %v", err)
+	}
+	if cap2.SignCount != 1 || cap2.LastResult != "skip" {
+		t.Fatalf("跳过不该累计签到次数: %+v", cap2)
+	}
+}
+
+// TestSigninByPageSignatureAlreadySignedReply 验证接口回「今天已签到过」时按跳过处理。
+func TestSigninByPageSignatureAlreadySignedReply(t *testing.T) {
+	mux := http.NewServeMux()
+	// 页面状态块始终显示未签到（站点有时状态没刷新），但接口明确回「已签到过」。
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/signed.php" {
+			fmt.Fprint(w, "亲，您今天已签到过，不要太贪哦。欢迎明天再来！")
+			return
+		}
+		fmt.Fprint(w, ttgHomePage(false))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	service, capRepo := newSigninCapTestService(t)
+	target := siteTarget{SiteCode: "ttg", Nickname: "TTG", Cookie: "uid=1"}
+	spec := signinTargetSpec{
+		URL:             server.URL + "/",
+		SignURL:         server.URL + "/signed.php",
+		SignFields:      mustSpecForTest(t, "ttg").SignFields,
+		SignedMarkRegex: mustSpecForTest(t, "ttg").SignedMarkRegex,
+	}
+	status, message := service.signinByPageSignature(context.Background(), target, spec)
+	if status != "skip" {
+		t.Fatalf("接口回已签到应跳过，实际 status=%s msg=%s", status, message)
+	}
+	cap, err := capRepo.GetBySiteCode("ttg")
+	if err != nil {
+		t.Fatalf("读取签到能力失败: %v", err)
+	}
+	if cap.SignCount != 0 || cap.LastSignAt != "" {
+		t.Fatalf("已签到过不该记成本次签成: %+v", cap)
+	}
+}
+
+// TestSigninByPageSignatureNotEffective 验证提交后状态没变时记失败，而不是凭文案记成功。
+func TestSigninByPageSignatureNotEffective(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/signed.php" {
+			fmt.Fprint(w, "操作成功")
+			return
+		}
+		fmt.Fprint(w, ttgHomePage(false))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	service, _ := newSigninCapTestService(t)
+	target := siteTarget{SiteCode: "ttg", Nickname: "TTG", Cookie: "uid=1"}
+	spec := signinTargetSpec{
+		URL:             server.URL + "/",
+		SignURL:         server.URL + "/signed.php",
+		SignFields:      mustSpecForTest(t, "ttg").SignFields,
+		SignedMarkRegex: mustSpecForTest(t, "ttg").SignedMarkRegex,
+	}
+	status, message := service.signinByPageSignature(context.Background(), target, spec)
+	if status != "fail" {
+		t.Fatalf("页面状态没变应记失败，实际 status=%s msg=%s", status, message)
+	}
+	if !strings.Contains(message, "签到未生效") {
+		t.Fatalf("失败文案应点明没生效，实际 %q", message)
+	}
+}

@@ -114,6 +114,7 @@
         <el-option label="发布中" value="running" />
         <el-option label="已发布" value="success" />
         <el-option label="已存在" value="exists" />
+        <el-option label="待加种" value="awaiting_add" />
         <el-option label="发布失败" value="failed" />
         <el-option label="已取消" value="cancelled" />
       </el-select>
@@ -541,6 +542,8 @@ type StatusCounts = {
   failed: number
   cancelled: number
   exists: number
+  // awaitingAdd 是「站点已发布、但加入下载器失败」的条数（与 success 互斥）。
+  awaitingAdd: number
 }
 
 // 「待发布」在库里有两种来源：加入下载器发布队列的 queued、立即发布登记的 dispatched（同样在等待执行）。
@@ -549,6 +552,7 @@ const STATUS_FILTER_VALUES: Record<string, string[]> = {
   running: ['running'],
   success: ['success'],
   exists: ['exists'],
+  awaiting_add: ['awaiting_add'],
   failed: ['failed'],
   cancelled: ['cancelled'],
 }
@@ -591,6 +595,7 @@ const statusCounts = ref<StatusCounts>({
   failed: 0,
   cancelled: 0,
   exists: 0,
+  awaitingAdd: 0,
 })
 
 const autoRefresh = ref(true)
@@ -609,6 +614,7 @@ const overviewItems = [
   { key: 'running', label: '发布中' },
   { key: 'success', label: '已发布' },
   { key: 'exists', label: '已存在' },
+  { key: 'awaiting_add', label: '待加种' },
   { key: 'failed', label: '发布失败' },
   { key: 'cancelled', label: '已取消' },
 ]
@@ -627,6 +633,7 @@ const resolveStatusCount = (key: string) => {
   if (key === 'running') return counts.running
   if (key === 'success') return counts.success
   if (key === 'exists') return counts.exists
+  if (key === 'awaiting_add') return counts.awaitingAdd
   if (key === 'failed') return counts.failed
   if (key === 'cancelled') return counts.cancelled
   return counts.total
@@ -664,6 +671,7 @@ const formatTaskStatus = (status: string) => {
   if (status === 'running') return '发布中'
   if (status === 'success') return '已发布'
   if (status === 'exists') return '已存在'
+  if (status === 'awaiting_add') return '待加种'
   if (status === 'failed') return '发布失败'
   if (status === 'cancelled') return '已取消'
   return status || '未知'
@@ -678,6 +686,8 @@ const isRowActionable = (row: QueueTaskRow) => {
 const taskStatusTagType = (status: string) => {
   if (status === 'success') return 'success'
   if (status === 'exists') return 'warning'
+  // 待加种：站点已发布成功，只是没进下载器 —— 用 warning 提示需补加种，区别于发布失败的 danger。
+  if (status === 'awaiting_add') return 'warning'
   if (status === 'failed') return 'danger'
   if (status === 'running') return 'warning'
   return 'info'
@@ -877,6 +887,7 @@ const fetchTasks = async (options: { silent?: boolean } = {}) => {
       failed: Number(counts.failed || 0),
       cancelled: Number(counts.cancelled || 0),
       exists: Number(counts.exists || 0),
+      awaitingAdd: Number(counts.awaiting_add || 0),
     }
 
     nowTick.value = Date.now()

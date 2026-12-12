@@ -148,10 +148,12 @@ type AutoSeedTorrentRecord struct {
 }
 
 // AutoSeedRetentionCandidate 表示需要检查保种到期清理的自动发种记录。
+// 只带「本条记录自己的」保种配置：保种计时起点由 service 层按 publish_logs / publish_results /
+// published_at 计算，不再取 seed_parameters.last_publish_at（该字段按种子名整表回写，
+// 同剧不同集共用一个名字时会把其它集的计时一起刷新，导致永远不到期）。
 type AutoSeedRetentionCandidate struct {
 	AutoSeedItem
-	SeedRetentionMinutes int    `gorm:"column:seed_retention_minutes"`
-	LastPublishAt        string `gorm:"column:last_publish_at"`
+	SeedRetentionMinutes int `gorm:"column:seed_retention_minutes"`
 }
 
 // AutoSeedListQuery 定义自动发种列表的分页、筛选与搜索条件。
@@ -1142,32 +1144,20 @@ func (r *AutoSeedRepository) ListRetentionCandidates(limit int) ([]AutoSeedReten
 	if limit <= 0 || limit > 1000 {
 		limit = 500
 	}
-	// MySQL/PostgreSQL 中 last_publish_at 为日期类型，与空串比较/作为默认值会触发 1525 错误，仅 SQLite(TEXT) 保留空串写法。
-	lastPublishAtSelect := "sp.last_publish_at AS last_publish_at"
-	lastPublishAtNonEmpty := ""
-	if r.store.DBType == "sqlite" {
-		lastPublishAtSelect = "COALESCE(sp.last_publish_at, '') AS last_publish_at"
-		lastPublishAtNonEmpty = "\n\t\t\t  AND last_publish_at <> ''"
-	}
 	rows := make([]AutoSeedRetentionCandidate, 0)
 	// 保种时间优先用发布时快照到 auto_seed_items.retention_minutes，其次回退到规则当前值。
 	// 用 LEFT JOIN：规则被删除后，已发布记录仍要能按快照继续清理，否则文件会永久留在下载器里。
 	retentionExpr := "COALESCE(NULLIF(i.retention_minutes, 0), r.seed_retention_minutes, 0)"
+	// 保种计时起点不在这里拼：seed_parameters.last_publish_at 是「按种子名」整表回写的，
+	// 同剧不同集共用一个名字时，任一集发布都会把其它集的 last_publish_at 一起刷新，
+	// 保种清理据此算到期就会永远差一天。计时改由 service 层按本条记录自己的发布历史计算。
 	err := r.store.DB.Table("auto_seed_items AS i").
-		Select("i.*, "+retentionExpr+" AS seed_retention_minutes, "+lastPublishAtSelect).
+		Select("i.*, "+retentionExpr+" AS seed_retention_minutes").
 		Joins("LEFT JOIN auto_seed_rules AS r ON r.id = i.rule_id").
-		Joins(`LEFT JOIN (
-			SELECT hash, MAX(last_publish_at) AS last_publish_at
-			FROM seed_parameters
-			WHERE hash IS NOT NULL
-			  AND hash <> ''
-			  AND last_publish_at IS NOT NULL`+lastPublishAtNonEmpty+`
-			GROUP BY hash
-		) AS sp ON LOWER(TRIM(sp.hash)) = LOWER(TRIM(i.downloader_hash))`).
 		Where("i.status = ?", AutoSeedItemStatusPublished).
 		Where(retentionExpr + " > 0").
 		Where("i.downloader_id <> ''").
-		Order("COALESCE(sp.last_publish_at, i.published_at) ASC, i.id ASC").
+		Order("COALESCE(i.published_at, i.updated_at) ASC, i.id ASC").
 		Limit(limit).
 		Scan(&rows).Error
 	if err != nil {

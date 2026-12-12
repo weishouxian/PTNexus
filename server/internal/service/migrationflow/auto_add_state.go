@@ -84,6 +84,30 @@ func resolveAutoAddCompensationState(result map[string]any) (string, string, *st
 	return repository.AutoAddStatusFailed, message, &next
 }
 
+// publishResultAwaitingAdd 判断「站点发布成功、但自动加入下载器失败」，即进度页要显示的「待加种」。
+// 参数/返回：result 为发布链路返回体；返回是否需要待加种、失败原因。
+// 失败场景：无（字段缺失按未加种处理）。
+// 副作用：无。
+//
+// 口径与加种补偿完全一致（auto_add_executed=true 且 auto_add_result.success=false），
+// 额外要求有两条：
+//   - 发布本身成功 —— 发布失败的任务留在「发布失败」，不该混进待加种；
+//   - 不是「目标站点已存在」（is_existing_torrent=true）—— 别站早就发过、自己没上传，
+//     这条记录的状态是「已存在」；待加种只描述「自己发出来的种子没进下载器」。
+func publishResultAwaitingAdd(result map[string]any) (bool, string) {
+	if !processingshared.ToBool(result["success"]) {
+		return false, ""
+	}
+	if processingshared.ToBool(result["is_existing_torrent"]) {
+		return false, ""
+	}
+	status, message, _ := resolveAutoAddCompensationState(result)
+	if status != repository.AutoAddStatusFailed {
+		return false, ""
+	}
+	return true, message
+}
+
 // resolveAutoAddStateFromReAdd 依据「重新添加到下载器」的返回体计算状态。
 // 参数/返回：addResult 为 AddToDownloader 的返回；返回状态、失败原因、下次补偿时间。
 // 失败场景：无。

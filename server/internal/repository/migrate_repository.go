@@ -386,8 +386,11 @@ func (r *MigrateRepository) UpdateSeedParameterByKey(hash, torrentID, siteName s
 	return r.store.DB.Table("seed_parameters").Where("hash = ? AND torrent_id = ? AND site_name = ?", hash, torrentID, siteName).Updates(updates).Error
 }
 
-// UpdateSeedParameterLastPublishAt 回写 seed_parameters 的最后发布时间，优先按资源名称更新同名记录。
-// 参数/返回：name 表示同一资源名称；hash/torrentID/siteName 作为兜底定位；publishAt 为发布时间；返回命中行数。
+// UpdateSeedParameterLastPublishAt 回写 seed_parameters 的最后发布时间。
+// 匹配顺序：hash 精确 → torrent_id + 站点名 → 种子名（仅在 hash 与 torrent_id 都没有时兜底）。
+// 为什么不按名字优先：同一部剧的不同集在源站经常共用一个种子名（名字里不带集号），
+// 按名字整表更新会把同剧其它集的 last_publish_at 一起刷新 —— 保种清理据此计时就会永远不到期。
+// 参数/返回：name 表示同一资源名称；hash/torrentID/siteName 作为定位键；publishAt 为发布时间；返回命中行数。
 // 失败场景：仓储未初始化或数据库更新失败时返回错误。
 // 副作用：写入 seed_parameters.last_publish_at。
 func (r *MigrateRepository) UpdateSeedParameterLastPublishAt(name, hash, torrentID, siteName string, publishAt string) (int64, error) {
@@ -404,9 +407,10 @@ func (r *MigrateRepository) UpdateSeedParameterLastPublishAt(name, hash, torrent
 	}
 
 	updates := map[string]any{"last_publish_at": publishAt}
-	if name != "" {
+	// 同一源种子发到多个站时 hash 相同，按 hash 更新天然覆盖多站多行，功能不丢。
+	if hash != "" {
 		result := r.store.DB.Table("seed_parameters").
-			Where("LOWER(TRIM(name)) = LOWER(TRIM(?))", name).
+			Where("LOWER(TRIM(hash)) = LOWER(TRIM(?))", hash).
 			Updates(updates)
 		if result.Error != nil {
 			return 0, result.Error
@@ -435,11 +439,14 @@ func (r *MigrateRepository) UpdateSeedParameterLastPublishAt(name, hash, torrent
 		}
 	}
 
-	if hash == "" {
+	// 名字兜底只在「hash 和 torrent_id 都没有」时启用：只要有一个精确键，
+	// 说明调用方已经定位到具体种子，还按名字命中就多半是别的集，硬更新等于把别人的时间戳改脏
+	// （同剧不同集共用种子名的历史 bug 就是这么来的）。
+	if name == "" || hash != "" || torrentID != "" {
 		return 0, nil
 	}
 	result := r.store.DB.Table("seed_parameters").
-		Where("LOWER(TRIM(hash)) = LOWER(TRIM(?))", hash).
+		Where("LOWER(TRIM(name)) = LOWER(TRIM(?))", name).
 		Updates(updates)
 	if result.Error != nil {
 		return 0, result.Error

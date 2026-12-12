@@ -53,6 +53,7 @@ func TestPublishColaptFlow(t *testing.T) {
 		metadata          map[string]any
 		submit            map[string]any
 		metadataRev       any
+		submitIdemKey     string
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -72,6 +73,7 @@ func TestPublishColaptFlow(t *testing.T) {
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/automation/torrents/123":
 			_, _ = w.Write([]byte(`{"id":123,"revision":2,"status":"pending","publication_stage":"draft","warnings":[]}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents/123/submit":
+			submitIdemKey = r.Header.Get("Idempotency-Key")
 			body, _ := io.ReadAll(r.Body)
 			submit = map[string]any{}
 			_ = json.Unmarshal(body, &submit)
@@ -101,6 +103,10 @@ func TestPublishColaptFlow(t *testing.T) {
 	}
 	if metadataRev != float64(1) {
 		t.Errorf("元数据写入应带 expected_revision=1，实际=%v", metadataRev)
+	}
+	// 站点对提交强制校验 Idempotency-Key：API Key 通道漏了会回 400 common.idempotency_key_missing。
+	if len(submitIdemKey) < 16 {
+		t.Errorf("提交请求缺少 Idempotency-Key（站点要求 16~128 个可见字符），实际=%q", submitIdemKey)
 	}
 
 	wantMetadata := map[string]any{

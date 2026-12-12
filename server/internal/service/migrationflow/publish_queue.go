@@ -1521,15 +1521,28 @@ func (s *MigrateService) executePublishQueueTask(cfg publishQueueConfig, taskRec
 		if err := s.queueRepo.UpdateTaskAfterSuccess(taskID, resultText); err != nil {
 			logx.Warnf(publishQueueLogModule, "标记任务成功失败 id=%d err=%v", taskID, err)
 		}
+		// 目标站点已存在该种子属确定性跳过：队列任务状态单独归为「已存在」（exists），
+		// 与「已发布」区分开；并通知调度器立即继续，把入队时计入的「已发布」改判为「跳过」（countAsSkipped=true）。
+		// 「已存在」优先于「待加种」：别站早已发过、自己没有上传，不涉及「自己发的种子没进下载器」。
 		if processingshared.ToBool(result["is_existing_torrent"]) {
-			// 目标站点已存在该种子属确定性跳过：队列任务状态单独归为「已存在」（exists），
-			// 与「已发布」区分开；并通知调度器立即继续，把入队时计入的「已发布」改判为「跳过」（countAsSkipped=true）。
 			if err := s.queueRepo.UpdateTaskAfterExists(taskID, resultText); err != nil {
 				logx.Warnf(publishQueueLogModule, "标记任务已存在失败 id=%d err=%v", taskID, err)
 			}
 			// 已存在不产生上传流量，不该占用一个发布节奏间隔：把同一批次的下一站点提前到现在发。
 			s.promoteNextQueuedSiteInGroup(taskRecord)
 			s.notifyScheduledSeedContinue(taskRecord, "目标站点已存在", true)
+			logx.Infof(publishQueueLogModule, "队列任务完成 id=%d success=true status=%d exists=true", taskID, status)
+			return
+		}
+
+		// 站点已发布成功、但自动加入下载器失败：状态改判「待加种」，由加种补偿线程继续重试，
+		// 不能停在「已发布」—— 那会让人以为种子已经进下载器了。
+		awaitingAdd, addErr := publishResultAwaitingAdd(result)
+		if awaitingAdd {
+			if err := s.queueRepo.UpdateTaskAfterAwaitingAdd(taskID, resultText, addErr); err != nil {
+				logx.Warnf(publishQueueLogModule, "标记任务待加种失败 id=%d err=%v", taskID, err)
+			}
+			logx.Warnf(publishQueueLogModule, "队列任务待加种 id=%d site=%s reason=%s", taskID, targetSite, truncateProgressText(addErr, 200))
 		}
 		logx.Infof(publishQueueLogModule, "队列任务完成 id=%d success=true status=%d", taskID, status)
 		return

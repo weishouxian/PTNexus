@@ -5,7 +5,8 @@
  * 口径（与站点/后端一致的地方不重复实现，只做展示层比对）：
  *   1. 标题有季集、但类型是电影 —— 类型大概率选错；
  *   2. 原始/待解析标题含中文 —— 解析出的英文标题可能被带偏；
- *   3. 类型是剧集但没有 Complete（完结）标记 —— 需要人工确认是否连载中；
+ *   3. 类型是剧集但没有 Complete（完结）标记 —— 需要人工确认是否连载中
+ *      （带「分集」标签的不提醒：分集本身就是连载中的单集，不该要求完结标记）；
  *   4. 标题组件（上方）与标准参数（下方）的 视频编码/音频编码/分辨率/媒介 不一致；
  *   5. 来源 (source)、年份为空；
  *   6. 豆瓣链接为空；
@@ -282,6 +283,16 @@ function hasCompletionTag(tags: string[] | undefined): boolean {
   })
 }
 
+/** 标签里是否带「分集」标记（标准键 tag.分集 或人工填的中文分集）。 */
+function hasEpisodeTag(tags: string[] | undefined): boolean {
+  return (tags || []).some((tag) => {
+    const text = (tag || '').trim().toLowerCase()
+    if (!text) return false
+    if (text.includes('非分集') || text.includes('不分集')) return false
+    return text.includes('分集') || text.includes('episode')
+  })
+}
+
 /** 视频截图最少张数（少于该值提醒）。 */
 export const MIN_SCREENSHOT_COUNT = 3
 
@@ -345,10 +356,12 @@ export function buildCrossSeedWarnings(input: CrossSeedWarnInput): CrossSeedWarn
   }
 
   // 3. 电视剧缺完结标记（标签 tag.完结 或标题里的 Complete 都算）
+  // 带「分集」标签时跳过：分集种子本身即连载中的单集，要求完结标记没有意义。
   if (
     typeValue === 'category.tv_series' &&
     !isCompletedStatus(completion) &&
-    !hasCompletionTag(standardized.tags)
+    !hasCompletionTag(standardized.tags) &&
+    !hasEpisodeTag(standardized.tags)
   ) {
     warnings.push({
       key: 'tv-series-not-completed',

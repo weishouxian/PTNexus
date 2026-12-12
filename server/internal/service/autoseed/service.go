@@ -1563,22 +1563,33 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 		items = append(items, candidate.AutoSeedItem)
 	}
 	latestByTorrent := map[string]time.Time{}
+	// 保种计时只认本条记录自己的发布历史：取同一 torrent_id 最后一次「发布成功」的完成时刻。
+	// - 不用 publish_logs.updated_at：加种补偿、补标签都会刷新它，会把计时往后推；
+	// - 不用 seed_parameters.last_publish_at：发布成功时按种子名整表回写，
+	//   同剧不同集共用一个种子名时，任一集发布都会把其它集的计时一起重置（历史 bug）。
 	logs, err := s.repo.FindPublishLogsForItems(items)
 	if err != nil {
 		logx.Warnf(moduleAutoSeed, "查询保种发布时间失败 err=%v", err)
 	} else {
 		for _, entry := range logs {
 			torrentID := strings.TrimSpace(entry.TorrentID)
-			if torrentID == "" {
+			if torrentID == "" || !repository.IsPublishedPublishLogStatus(entry.Status) {
 				continue
 			}
-			if value, ok := parseAutoSeedStoredTime(firstNonEmpty(entry.UpdatedAt, entry.CreatedAt)); ok {
+			// 优先用 finished_at（真正出结果的时刻）；老记录没有该列时退回 updated_at / created_at。
+			stamp := firstNonEmpty(entry.UpdatedAt, entry.CreatedAt)
+			if entry.FinishedAt != nil && strings.TrimSpace(*entry.FinishedAt) != "" {
+				stamp = strings.TrimSpace(*entry.FinishedAt)
+			}
+			if value, ok := parseAutoSeedStoredTime(stamp); ok {
 				if current, exists := latestByTorrent[torrentID]; !exists || value.After(current) {
 					latestByTorrent[torrentID] = value
 				}
 			}
 		}
 	}
+	// 一轮 tick 里可能有多条记录同时到期，快照按下载器缓存一次，别一条一条重拉。
+	snapshots := newRetentionSnapshotCache()
 
 	now := time.Now()
 	retired := 0
@@ -1595,7 +1606,7 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 				fmt.Sprintf("保种清理跳过：%s 未配置保种时间，不会自动删种", label))
 			continue
 		}
-		lastPublishedAt, ok := latestAutoSeedPublishTime(candidate, latestByTorrent)
+		lastPublishedAt, ok := latestAutoSeedPublishTime(*item, latestByTorrent)
 		if !ok {
 			// 找不到发布时间时回退到 updated_at，避免永久跳过导致种子永不清理
 			if value, parsed := parseAutoSeedStoredTime(candidate.UpdatedAt); parsed {
@@ -1619,7 +1630,7 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 		// 保种清理：先删下载器任务和文件，成功后再把记录标记为 retained（不删记录）；
 		// 保留记录是为了让 RSS 的 rule_id + guid 去重继续生效，否则站点 RSS 窗口内还能拉到同一条目时会被重新下载。
 		// 下载器删除失败时不改状态，下一轮重试，避免"记录标记了但文件还在"。
-		marked, note, err := s.retireExpiredSeed(candidate.AutoSeedItem)
+		marked, note, copies, err := s.retireExpiredSeed(candidate.AutoSeedItem, snapshots)
 		if err != nil {
 			var blocked *seriesPackBlockedError
 			if errors.As(err, &blocked) {
@@ -1639,7 +1650,7 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 			retired += int(marked)
 			logx.Infof(moduleAutoSeed, "保种到期已删除种子和文件并保留记录 item_id=%d rule_id=%d retention_minutes=%d last_publish_at=%s", candidate.ID, candidate.RuleID, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
 			s.logRetentionEvent(item, "retired", repository.AutoSeedLogStatusSuccess,
-				retentionRetiredMessage(label, note, retention, lastPublishedAt))
+				retentionRetiredMessage(label, note, retention, lastPublishedAt, copies))
 		}
 	}
 	if retired > 0 || skipped > 0 {
@@ -1647,22 +1658,111 @@ func (s *Service) cleanupExpiredRetainedSeeds() {
 	}
 }
 
+// retentionSnapshotCache 缓存一轮保种清理内的下载器种子快照。
+// 一轮 tick 可能有几十条记录同时到期，逐条 FetchTorrents 会把整个下载器列表重复拉 N 遍。
+// 作用域：只在单次 cleanupExpiredRetainedSeeds 调用内使用，不跨 tick 复用。
+type retentionSnapshotCache struct {
+	lists map[string][]downloaderclient.TorrentSnapshot
+	fails map[string]error
+}
+
+// newRetentionSnapshotCache 创建单轮保种清理用的快照缓存。
+func newRetentionSnapshotCache() *retentionSnapshotCache {
+	return &retentionSnapshotCache{
+		lists: map[string][]downloaderclient.TorrentSnapshot{},
+		fails: map[string]error{},
+	}
+}
+
+// list 返回指定下载器的种子快照，同一轮内只拉取一次；失败结果同样缓存，避免反复重试拖慢清理。
+func (c *retentionSnapshotCache) list(d downloaderclient.Downloader, downloaderID string) ([]downloaderclient.TorrentSnapshot, error) {
+	if c == nil {
+		return nil, errors.New("快照缓存未初始化")
+	}
+	key := strings.TrimSpace(downloaderID)
+	if snapshots, ok := c.lists[key]; ok {
+		return snapshots, nil
+	}
+	if err, ok := c.fails[key]; ok {
+		return nil, err
+	}
+	snapshots, err := d.FetchTorrents()
+	if err != nil {
+		c.fails[key] = err
+		return nil, err
+	}
+	c.lists[key] = snapshots
+	return snapshots, nil
+}
+
+// sameContentHashes 从下载器快照里挑出与目标 hash「同名同大小」的其它任务 hash。
+// 为什么要它：转种/辅种会在下载器里留下一份同名同大小、infohash 不同的任务，它们没有
+// auto_seed_items 记录，保种清理扫不到；只删自己的 hash 会留下「数据已删、任务还在」的空壳。
+// 失败场景：快照读取失败返回 nil，调用方退回只删自身 hash，不阻断清理。
+func (c *retentionSnapshotCache) sameContentHashes(d downloaderclient.Downloader, downloaderID, hash string) []string {
+	if strings.TrimSpace(hash) == "" {
+		return nil
+	}
+	snapshots, err := c.list(d, downloaderID)
+	if err != nil {
+		logx.Warnf(moduleAutoSeed, "保种清理读取下载器快照失败，只删自身任务 downloader_id=%s hash=%s err=%v", downloaderID, hash, err)
+		return nil
+	}
+	return matchSameContentSnapshots(snapshots, hash)
+}
+
+// matchSameContentSnapshots 从快照里挑出与目标 hash「同名同大小」的其它任务 hash。
+// 「同名 + 同大小」口径与种子列表页删除前的副本核对（contentFingerprint）保持一致。
+// 失败场景：目标 hash 不在快照里、名字为空或体积异常时返回 nil。
+func matchSameContentSnapshots(snapshots []downloaderclient.TorrentSnapshot, hash string) []string {
+	target := strings.ToLower(strings.TrimSpace(hash))
+	if target == "" {
+		return nil
+	}
+	name := ""
+	size := int64(0)
+	for _, snapshot := range snapshots {
+		if strings.ToLower(strings.TrimSpace(snapshot.Hash)) == target {
+			name = strings.TrimSpace(snapshot.Name)
+			size = snapshot.Size
+			break
+		}
+	}
+	// 自身任务已不在快照里（可能刚被删掉）或体积异常：不做副本匹配，交给 DeleteTorrents 处理。
+	if name == "" || size <= 0 {
+		return nil
+	}
+	matched := make([]string, 0, 2)
+	for _, snapshot := range snapshots {
+		candidateHash := strings.TrimSpace(snapshot.Hash)
+		if candidateHash == "" || strings.ToLower(candidateHash) == target {
+			continue
+		}
+		if strings.TrimSpace(snapshot.Name) != name || snapshot.Size != size {
+			continue
+		}
+		matched = append(matched, candidateHash)
+	}
+	return matched
+}
+
 // retireExpiredSeed 处理保种到期的种子：先删下载器任务和文件，成功后再把记录标记为已清理（retained）。
 // 记录不删除，使其继续参与 UpsertItem 的 rule_id + guid 去重；用户需要重新发种时可在列表里手动重新推送。
 // 下载器删除失败时返回 error 且不改状态，由调用方决定下一轮重试。
 // hash 为空时先尝试从下载器按 name 匹配补全，补全失败则直接标记（下载器里可能已无此任务）。
 // 第二个返回值说明清理方式：deleted（确实从下载器删了任务和文件）、no_downloader（记录没有下载器信息，只标记）、
-// hash_unresolved（hash 缺失且按名称也补不全，只标记，文件可能还留在下载器里）。调用方据此写日志，避免文案把「只标记」说成「已删除」。
-func (s *Service) retireExpiredSeed(item repository.AutoSeedItem) (int64, string, error) {
+// hash_unresolved（hash 缺失且按名称也补不全，只标记，文件可能还留在下载器里）；第三个返回值 copies 是
+// 一并删掉的同内容副本数（转种/辅种产生的另一 infohash）。调用方据此写日志，避免文案把「只标记」说成「已删除」。
+func (s *Service) retireExpiredSeed(item repository.AutoSeedItem, snapshots *retentionSnapshotCache) (int64, string, int, error) {
 	if s == nil || s.repo == nil {
-		return 0, "", errors.New("service is nil")
+		return 0, "", 0, errors.New("service is nil")
 	}
 	downloaderID := strings.TrimSpace(item.DownloaderID)
 	downloaderHash := strings.TrimSpace(item.DownloaderHash)
 	if downloaderID == "" {
 		// 无下载器信息，直接标记为已清理
 		marked, err := s.repo.MarkItemRetained(item.ID)
-		return marked, "no_downloader", err
+		return marked, "no_downloader", 0, err
 	}
 	// hash 为空时先尝试从下载器按 name 匹配补全
 	if downloaderHash == "" {
@@ -1676,26 +1776,32 @@ func (s *Service) retireExpiredSeed(item repository.AutoSeedItem) (int64, string
 			// 仍无法获取 hash，直接标记（下载器里可能已无此任务）
 			logx.Warnf(moduleAutoSeed, "保种清理 hash 为空且无法补全，直接标记为已清理 item_id=%d downloader_id=%s", item.ID, downloaderID)
 			marked, err := s.repo.MarkItemRetained(item.ID)
-			return marked, "hash_unresolved", err
+			return marked, "hash_unresolved", 0, err
 		}
 	}
 	root := s.rootConfig()
 	d, err := downloaderclient.FromConfig(root, downloaderID)
 	if err != nil {
-		return 0, "", fmt.Errorf("下载器配置读取失败: %w", err)
+		return 0, "", 0, fmt.Errorf("下载器配置读取失败: %w", err)
 	}
+	// 同内容副本（转种/辅种的另一 infohash）一起删：文件是同一份，只删自己的 hash 会留空壳任务。
+	copies := snapshots.sameContentHashes(d, downloaderID, downloaderHash)
+	targets := append([]string{downloaderHash}, copies...)
 	// 删种前的合集保护：分集种子的文件可能已完整包含在某个合集里，
 	// 保种到期直接删会把这份资源从下载器里抹掉，因此拦下并写「保种跳过」日志。
 	if s.seriesPackGuardFn != nil {
-		if blocked, reason := s.seriesPackGuardFn([]string{downloaderHash}); blocked {
-			return 0, "", &seriesPackBlockedError{reason: reason}
+		if blocked, reason := s.seriesPackGuardFn(targets); blocked {
+			return 0, "", 0, &seriesPackBlockedError{reason: reason}
 		}
 	}
-	if err := d.DeleteTorrents([]string{downloaderHash}, true); err != nil {
-		return 0, "", fmt.Errorf("删除下载器任务失败: %w", err)
+	if err := d.DeleteTorrents(targets, true); err != nil {
+		return 0, "", 0, fmt.Errorf("删除下载器任务失败: %w", err)
 	}
 	marked, err := s.repo.MarkItemRetained(item.ID)
-	return marked, "deleted", err
+	if len(copies) > 0 {
+		logx.Infof(moduleAutoSeed, "保种清理同时删除同内容副本 item_id=%d hash=%s copies=%d", item.ID, downloaderHash, len(copies))
+	}
+	return marked, "deleted", len(copies), err
 }
 
 // 保种清理日志的去重间隔（同一记录、同一原因）。
@@ -1710,12 +1816,17 @@ const (
 )
 
 // retentionRetiredMessage 拼「保种到期已清理」的日志文案，区分「真删了」和「只标记」。
-// 参数/返回：label 为资源称呼；note 为 retireExpiredSeed 返回的清理方式；retention 为保种分钟数；lastPublishedAt 为最后发布时间。
+// 参数/返回：label 为资源称呼；note 为 retireExpiredSeed 返回的清理方式；retention 为保种分钟数；
+// lastPublishedAt 为最后发布时间；copies 为一起删掉的同内容副本数（转种/辅种产生的另一 infohash）。
 // 失败场景：note 未知时按「已标记清理」描述，避免夸大成功。
 // 副作用：无（纯函数）。
-func retentionRetiredMessage(label, note string, retention int, lastPublishedAt time.Time) string {
+func retentionRetiredMessage(label, note string, retention int, lastPublishedAt time.Time, copies int) string {
 	switch note {
 	case "deleted":
+		if copies > 0 {
+			return fmt.Sprintf("保种到期已删种：%s 保种 %d 分钟，最后发布 %s，已从下载器删除任务与文件（含 %d 个同内容副本），记录标记为「保种到期」",
+				label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout), copies)
+		}
 		return fmt.Sprintf("保种到期已删种：%s 保种 %d 分钟，最后发布 %s，已从下载器删除任务与文件，记录标记为「保种到期」",
 			label, retention, lastPublishedAt.Format(repository.PublishQueueTimeLayout))
 	case "no_downloader":
@@ -2792,11 +2903,12 @@ func autoSeedElapsedText(value string) string {
 	return "刚刚"
 }
 
-func latestAutoSeedPublishTime(candidate repository.AutoSeedRetentionCandidate, latestByTorrent map[string]time.Time) (time.Time, bool) {
-	item := candidate.AutoSeedItem
-	if value, exists := parseAutoSeedStoredTime(candidate.LastPublishAt); exists {
-		return value, true
-	}
+// latestAutoSeedPublishTime 取本条记录自己的最后发布时间，用于计算保种到期。
+// 只看与这条记录直接相关的时刻：publish_logs 里同一 torrent_id 的成功完成时刻（由调用方汇总）、
+// publish_results 里的结果时间、published_at。
+// 为什么不再读 seed_parameters.last_publish_at：该字段发布成功时按「种子名」整表回写，
+// 同剧不同集共用一个种子名时，任一集发布都会把其它集的计时一起重置，保种永远不到期。
+func latestAutoSeedPublishTime(item repository.AutoSeedItem, latestByTorrent map[string]time.Time) (time.Time, bool) {
 	torrentID := strings.TrimSpace(item.TorrentID)
 	latest, ok := latestByTorrent[torrentID]
 	if value, exists := latestAutoSeedPublishResultTime(item.PublishResultsJSON); exists && (!ok || value.After(latest)) {

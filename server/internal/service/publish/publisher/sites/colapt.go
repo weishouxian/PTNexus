@@ -158,6 +158,10 @@ type colaptRequest struct {
 	Body        []byte
 	ContentType string
 	Accept      string
+	// Idempotency 表示该请求必须带 Idempotency-Key 头。
+	// 站点对部分写操作（提交种子、撤销发布）强制要求；API Key 通道不会自动生成，
+	// 必须由调用方显式声明，否则回 400 common.idempotency_key_missing。
+	Idempotency bool
 }
 
 // PublishColapt 执行可乐PT 站点发布流程（上传种子 → 写元数据 → 提交）。
@@ -363,7 +367,8 @@ func colaptSubmit(
 		logs = append(logs, "步骤3 提交：没有可用的作品标识，随提交新建作品档案")
 	}
 
-	result, err := colaptDoJSON(client, http.MethodPost, url, cfg, auth, body)
+	// 提交是站点强制要求 Idempotency-Key 的写操作：API Key 通道也必须带（缺了回 400 idempotency_key_missing）。
+	result, err := colaptDoIdempotentJSON(client, http.MethodPost, url, cfg, auth, body)
 	if err != nil {
 		return nil, logs, err
 	}
@@ -374,7 +379,8 @@ func colaptSubmit(
 			"expected_revision": revision,
 			"new_media":         colaptNewMedia(input, std, cfg),
 		}
-		result, err = colaptDoJSON(client, http.MethodPost, url, cfg, auth, body)
+		// 请求体已变，必须换一个新的幂等键（同一键配不同体会被判 idempotency_conflict）。
+		result, err = colaptDoIdempotentJSON(client, http.MethodPost, url, cfg, auth, body)
 		if err != nil {
 			return nil, logs, err
 		}
@@ -963,7 +969,10 @@ func (a *colaptAuth) fingerprintValue() string {
 }
 
 // applyHeaders 写入公共请求头；会话模式额外带 Cookie，写操作带 CSRF 与幂等键。
-func (a *colaptAuth) applyHeaders(req *http.Request, cfg colaptConfig, write bool) {
+// 参数/返回：write 表示是否为写操作；idempotent 表示该请求必须带 Idempotency-Key。
+// 说明：会话通道所有写操作都自动带幂等键（站点要求）；API Key 通道只在调用方声明 idempotent 时才带 ——
+// 站点对提交/撤销强制校验该头，缺了会回 400 common.idempotency_key_missing。
+func (a *colaptAuth) applyHeaders(req *http.Request, cfg colaptConfig, write bool, idempotent bool) {
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", "PTNexus/1.0 (+https://github.com/weishouxian/PTNexus)")
 	if a == nil {
@@ -985,6 +994,9 @@ func (a *colaptAuth) applyHeaders(req *http.Request, cfg colaptConfig, write boo
 		header = "X-API-Key"
 	}
 	req.Header.Set(header, a.APIKey)
+	if idempotent {
+		req.Header.Set("Idempotency-Key", colaptIdempotencyKey())
+	}
 }
 
 // ensureCSRF 读取并缓存会话 CSRF 令牌（GET /api/v1/me 的 session.csrf_token）。
@@ -1056,7 +1068,7 @@ func colaptSendOnce(client *http.Client, cfg colaptConfig, auth *colaptAuth, spe
 	if err != nil {
 		return colaptHTTPResult{}, fmt.Errorf("构造可乐站请求失败: %w", err)
 	}
-	auth.applyHeaders(req, cfg, spec.Method != http.MethodGet)
+	auth.applyHeaders(req, cfg, spec.Method != http.MethodGet, spec.Idempotency)
 	if spec.ContentType != "" {
 		req.Header.Set("Content-Type", spec.ContentType)
 	}
@@ -1083,6 +1095,17 @@ func colaptOriginFromURL(rawURL string) string {
 
 // colaptDoJSON 发起一次 JSON 请求并返回原始状态码与响应体（4xx/5xx 不当作传输错误）。
 func colaptDoJSON(client *http.Client, method string, url string, cfg colaptConfig, auth *colaptAuth, payload any) (colaptHTTPResult, error) {
+	return colaptDoJSONWithIdempotency(client, method, url, cfg, auth, payload, false)
+}
+
+// colaptDoIdempotentJSON 用于站点强制要求 Idempotency-Key 的写操作（提交种子、撤销发布）。
+// 说明：两条通道都要带 —— 会话通道由 applyHeaders 自动加，API Key 通道靠这里的标记加。
+func colaptDoIdempotentJSON(client *http.Client, method string, url string, cfg colaptConfig, auth *colaptAuth, payload any) (colaptHTTPResult, error) {
+	return colaptDoJSONWithIdempotency(client, method, url, cfg, auth, payload, true)
+}
+
+// colaptDoJSONWithIdempotency 是上面两个函数的共同实现。
+func colaptDoJSONWithIdempotency(client *http.Client, method string, url string, cfg colaptConfig, auth *colaptAuth, payload any, idempotent bool) (colaptHTTPResult, error) {
 	var encoded []byte
 	if payload != nil {
 		marshaled, err := json.Marshal(payload)
@@ -1092,7 +1115,7 @@ func colaptDoJSON(client *http.Client, method string, url string, cfg colaptConf
 		encoded = marshaled
 	}
 	// 会话模式的写操作由 colaptSend 统一补 CSRF 令牌。
-	request := colaptRequest{Method: method, URL: url, Body: encoded, Accept: "application/json"}
+	request := colaptRequest{Method: method, URL: url, Body: encoded, Accept: "application/json", Idempotency: idempotent}
 	if len(encoded) > 0 {
 		request.ContentType = "application/json"
 	}

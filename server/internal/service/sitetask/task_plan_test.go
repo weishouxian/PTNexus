@@ -467,10 +467,10 @@ func TestDeleteTaskPlan(t *testing.T) {
 	}
 }
 
-// TestSigninPlansAreRetired 校验自动签到下线后的三条口径：
-// 历史签到计划不再被调度（DueTaskPlans）、不出现在计划列表（ListTaskPlans）、
-// 也不允许再新建或手动执行。
-func TestSigninPlansAreRetired(t *testing.T) {
+// TestSigninPlansAreScheduled 校验签到恢复后的口径：
+// 签到计划重新参与调度（DueTaskPlans）、出现在计划列表（ListTaskPlans），
+// 保存时只按站点是否有签到入口把关。
+func TestSigninPlansAreScheduled(t *testing.T) {
 	service, repo := newPlanTestService(t)
 	due := formatTaskTime(time.Now().Add(-time.Minute))
 	for _, plan := range []repository.SiteTaskConfig{
@@ -486,28 +486,36 @@ func TestSigninPlansAreRetired(t *testing.T) {
 	if err != nil {
 		t.Fatalf("读取到点计划失败: %v", err)
 	}
+	if len(plans) != 2 {
+		t.Fatalf("签到计划应参与调度，实际到点=%d 条: %+v", len(plans), plans)
+	}
+	signinSeen := false
 	for _, plan := range plans {
 		if isSigninPlan(plan.TaskID) {
-			t.Fatalf("签到计划不该被调度: %+v", plan)
+			signinSeen = true
 		}
 	}
-	if len(plans) != 1 {
-		t.Fatalf("应只剩 1 条普通任务计划，实际=%d", len(plans))
+	if !signinSeen {
+		t.Fatal("签到计划没有出现在到点列表里")
 	}
 
 	rows, err := service.ListTaskPlans()
 	if err != nil {
 		t.Fatalf("读取计划列表失败: %v", err)
 	}
-	if len(rows) != 1 || rows[0].TaskID != "5" {
-		t.Fatalf("计划列表应只剩普通任务，实际=%+v", rows)
+	if len(rows) != 2 {
+		t.Fatalf("签到计划应出现在计划列表，实际=%d 条", len(rows))
 	}
 
-	if err := service.RunTaskNow("zm", builtinSigninTaskID); err == nil {
-		t.Fatal("签到计划不该允许手动执行")
+	// 保存校验只看清单：没配签到入口的站不允许建签到计划，配了（TTG）就放行。
+	if err := service.validateSigninPlan(siteTarget{SiteCode: "zm"}, builtinSigninTaskID); err == nil {
+		t.Fatal("未配置签到页的站点不该允许建签到计划")
 	}
-	if _, err := service.SaveTaskPlan(TaskPlanInput{SiteCode: "zm", TaskID: builtinSigninTaskID, TaskName: "每日签到", Enabled: true}); err == nil {
-		t.Fatal("不该允许新建签到计划")
+	if err := service.validateSigninPlan(siteTarget{SiteCode: "ttg"}, builtinSigninTaskID); err != nil {
+		t.Fatalf("TTG 已配置签到入口，应允许建计划: %v", err)
+	}
+	if err := service.validateSigninPlan(siteTarget{SiteCode: "zm"}, "5"); err != nil {
+		t.Fatalf("普通任务不该受签到校验影响: %v", err)
 	}
 }
 

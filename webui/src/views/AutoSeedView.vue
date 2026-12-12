@@ -350,9 +350,7 @@
             </template>
           </el-table-column>
           <el-table-column label="保种时间" width="110">
-            <template #default="{ row }">
-              {{ row.seed_retention_minutes > 0 ? `${row.seed_retention_minutes} 分钟` : '不清理' }}
-            </template>
+            <template #default="{ row }">{{ formatRetentionMinutes(row.seed_retention_minutes) }}</template>
           </el-table-column>
           <el-table-column label="素材刷新" width="100">
             <template #default="{ row }">
@@ -409,7 +407,7 @@
                 发布 {{ publishPacingText(row) }}
               </el-tag>
               <el-tag size="small" type="info" effect="plain">
-                保种 {{ row.seed_retention_minutes > 0 ? `${row.seed_retention_minutes} 分钟` : '不清理' }}
+                保种 {{ formatRetentionMinutes(row.seed_retention_minutes) }}
               </el-tag>
               <el-tag v-if="row.force_media_refresh" size="small" type="warning" effect="plain">
                 强制刷新素材
@@ -716,8 +714,27 @@
           </div>
         </el-form-item>
         <el-form-item label="保种时间">
-          <el-input-number v-model="editingRule.seed_retention_minutes" :min="0" :max="525600" />
-          <span class="unit">分钟，0 表示不自动清理</span>
+          <div class="retention-fields">
+            <el-input-number
+              :model-value="retentionDisplayValue"
+              :min="0"
+              :max="retentionUnit === 'day' ? 365 : 525600"
+              :step="retentionUnit === 'day' ? 1 : 10"
+              style="width: 132px"
+              @update:model-value="onRetentionValueChange"
+            />
+            <el-select v-model="retentionUnit" style="width: 88px">
+              <el-option label="分钟" value="minute" />
+              <el-option label="天" value="day" />
+            </el-select>
+            <span class="unit">
+              {{
+                retentionUnit === 'day'
+                  ? `天，等价 ${editingRule.seed_retention_minutes} 分钟，0 表示不自动清理`
+                  : '0 表示不自动清理'
+              }}
+            </span>
+          </div>
         </el-form-item>
         <el-form-item label="是否开启">
           <AutoSeedToggle v-model="editingRule.enabled" />
@@ -1471,6 +1488,24 @@ const onRuleDownloaderChange = (downloaderID: string | number) => {
   editingRule.value.publish_concurrency = Number(target.publish_concurrency || 1)
 }
 
+// 保种时间的输入单位：库里只有 seed_retention_minutes（分钟），单位只影响表单显示。
+// 「天」按 1440 分钟换算，切换单位不改变实际保种时长。
+const retentionUnit = ref<'minute' | 'day'>('minute')
+
+// retentionDisplayValue 把分钟数换算成当前单位下的显示值（天保留 2 位，避免 60 分钟显示成 0）。
+const retentionDisplayValue = computed(() => {
+  const minutes = Number(editingRule.value.seed_retention_minutes || 0)
+  if (retentionUnit.value === 'day') return Number((minutes / 1440).toFixed(2))
+  return minutes
+})
+
+// onRetentionValueChange 把输入值换算回分钟写进规则（保存接口只认分钟）。
+const onRetentionValueChange = (value: number | null | undefined) => {
+  const raw = Number(value || 0)
+  const minutes = retentionUnit.value === 'day' ? Math.round(raw * 1440) : Math.round(raw)
+  editingRule.value.seed_retention_minutes = Math.max(0, minutes)
+}
+
 // downloaderPacingHint 在「发布节奏」下展示当前下载器的节奏，解释带出值的来源。
 const downloaderPacingHint = computed(() => {
   const downloaderID = (editingRule.value.downloader_id || '').trim()
@@ -1506,6 +1541,10 @@ const openRuleDialog = (rule?: Rule) => {
   }
   ruleTagsText.value = parseJSON(editingRule.value.tags_json).join(',')
   ruleTargetSites.value = parseJSON(editingRule.value.target_sites_json)
+  // 保种时间按「能整天/半天的值」回显成天，其余按分钟 —— 避免编辑 7 天规则时看到 10080 分钟。
+  const retentionMinutes = Number(editingRule.value.seed_retention_minutes || 0)
+  retentionUnit.value =
+    retentionMinutes >= 1440 && retentionMinutes % 60 === 0 ? 'day' : 'minute'
   ruleDialogVisible.value = true
 }
 
@@ -1775,6 +1814,16 @@ const clearLogFocus = () => {
 
 const downloaderName = (id: string) =>
   downloaders.value.find((item) => item.id === id)?.name || id || '-'
+// 保种时间展示：库里只存分钟，整天（或整小时级的天）用「天」读，其余仍按分钟。
+// 0 表示不自动清理，用 zeroText 表达。
+const formatRetentionMinutes = (minutes: number, zeroText = '不清理') => {
+  const value = Number(minutes || 0)
+  if (!(value > 0)) return zeroText
+  if (value % 1440 === 0) return `${value / 1440} 天`
+  // 1.5 天 = 2160 分钟这类整小时值也用天展示，避免出现 2160 分钟这种读不动的数字。
+  if (value >= 1440 && value % 60 === 0) return `${Number((value / 1440).toFixed(2))} 天`
+  return `${value} 分钟`
+}
 // 规则下拉展示：名称 + ID，重名时也能区分。
 const ruleLabel = (row: Rule) => `${row.name || '未命名规则'}（#${row.id}）`
 // 发布节奏展示：间隔与并发都为 0（或历史默认的 0/1）表示沿用下载器设置。
@@ -2039,6 +2088,16 @@ onMounted(async () => {
 .inline-fields {
   display: flex;
   gap: 10px;
+}
+/* 保种时间：数值 + 单位下拉 + 说明，纵向居中对齐，避免 input 被 stretch */
+.retention-fields {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.retention-fields .unit {
+  margin-left: 0;
 }
 .unit {
   margin-left: 8px;

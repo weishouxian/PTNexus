@@ -523,8 +523,7 @@
       <!-- ───────────── 签到 ───────────── -->
       <!-- 签到是站点级动作，与「任务」不是一回事：批量签到、每日自动签到都在这里。
            签到入口由后端 signin_targets.go 的静态清单决定，页面不再提供「探测」。
-           自动签到已从「自动领取任务」下线，本页签保持隐藏（v-if=SIGNIN_TAB_ENABLED），
-           后端 /tasks/signin/* 路由也已撤掉；恢复时见下方 SIGNIN_TAB_ENABLED 的注释。 -->
+           后端 /tasks/signin/* 路由与 SIGNIN_TAB_ENABLED 同开同关，改动时两处要一起看。 -->
       <el-tab-pane v-if="SIGNIN_TAB_ENABLED" name="signin">
         <template #label>
           签到
@@ -1495,10 +1494,9 @@ const syncViewport = () => {
 }
 
 // 页签：站点任务 / 已设置任务 / 签到 / 执行日志。
-// 签到页签整体隐藏，且后端已下线自动签到：/api/sites/tasks/signin/* 不再注册，
-// 站点任务里也不会再出现「每日签到」那一行。要恢复签到不能只把这里置 true，
-// 还得挂回后端路由、还原站点任务行的签到拼装与计划过滤。
-const SIGNIN_TAB_ENABLED = false
+// 签到页签由 SIGNIN_TAB_ENABLED 控制：后端 /api/sites/tasks/signin/* 已恢复注册，
+// 站点任务行里也会现拼「每日签到」（能力来自 signin_targets.go 的静态清单）。
+const SIGNIN_TAB_ENABLED = true
 const activeTab = ref<'sites' | 'plans' | 'signin' | 'logs'>('sites')
 
 const sites = ref<SiteTaskRow[]>([])

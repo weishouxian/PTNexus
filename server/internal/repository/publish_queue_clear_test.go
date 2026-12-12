@@ -18,6 +18,7 @@ func TestClearFinishedTasksKeepsPending(t *testing.T) {
 		PublishQueueStatusFailed,
 		PublishQueueStatusCancelled,
 		PublishQueueStatusExists,
+		PublishQueueStatusAwaitingAdd,
 	}
 	for i, status := range statuses {
 		task := PublishQueueTask{
@@ -44,10 +45,16 @@ func TestClearFinishedTasksKeepsPending(t *testing.T) {
 	if err := repo.store.DB.Table("publish_queue_tasks").Order("id").Find(&remain).Error; err != nil {
 		t.Fatalf("query remain failed: %v", err)
 	}
-	if len(remain) != 3 {
-		t.Fatalf("expected 3 remaining rows, got %d", len(remain))
+	// 待加种（awaiting_add）不在终态白名单里：它还要等补偿/人工补加种，清空不能删。
+	if len(remain) != 4 {
+		t.Fatalf("expected 4 remaining rows, got %d", len(remain))
 	}
-	want := []string{PublishQueueStatusQueued, PublishQueueStatusDispatched, PublishQueueStatusRunning}
+	want := []string{
+		PublishQueueStatusQueued,
+		PublishQueueStatusDispatched,
+		PublishQueueStatusRunning,
+		PublishQueueStatusAwaitingAdd,
+	}
 	for i, status := range want {
 		if remain[i].Status != status {
 			t.Fatalf("remaining[%d] status = %q, want %q", i, remain[i].Status, status)

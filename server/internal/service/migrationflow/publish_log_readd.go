@@ -114,6 +114,10 @@ func (s *MigrateService) ReAddPublishLogToDownloader(payload map[string]any) (ma
 	if message == "" {
 		message = "已重新添加到下载器"
 	}
+	// 加种成功后把队列进度里的「待加种」改回「已发布」：这条任务的发布与加种都齐了。
+	if succeeded && entry != nil {
+		s.markQueueTaskAddedAfterRetry(*entry, message)
+	}
 	logx.Infof(
 		publishLogReAddDownloaderModule,
 		"重新添加完成 log_id=%d target_site=%s downloader_id=%s success=%v message=%s",
@@ -134,6 +138,21 @@ func (s *MigrateService) ReAddPublishLogToDownloader(payload map[string]any) (ma
 		"log_id":           resolvedLogID(entry),
 		"log_record_found": entry != nil,
 	}, 200
+}
+
+// markQueueTaskAddedAfterRetry 把「待加种」的队列进度记录改回「已发布」。
+// 参数/返回：entry 为发种日志行（用其 queue_task_id 定位队列任务）；result 为加种结果摘要；无返回。
+// 失败场景：队列仓储未初始化、记录没有 queue_task_id 或更新失败时只打日志，不影响加种结果。
+// 副作用：更新 publish_queue_tasks（awaiting_add → success；非该状态的行不受影响）。
+func (s *MigrateService) markQueueTaskAddedAfterRetry(entry repository.PublishLogEntry, result string) {
+	if s == nil || s.queueRepo == nil || entry.QueueTaskID == nil || *entry.QueueTaskID <= 0 {
+		return
+	}
+	if err := s.queueRepo.UpdateAwaitingAddToSuccess(*entry.QueueTaskID, result); err != nil {
+		logx.Warnf(publishLogReAddDownloaderModule, "回写队列任务已发布失败 queue_task_id=%d err=%v", *entry.QueueTaskID, err)
+		return
+	}
+	logx.Infof(publishLogReAddDownloaderModule, "队列任务已由待加种改为已发布 queue_task_id=%d", *entry.QueueTaskID)
 }
 
 // resolveReAddLogEntry 定位要回写结果的发种日志行。

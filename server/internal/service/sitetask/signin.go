@@ -189,11 +189,51 @@ func normalizeSigninSnapshot(snapshot SigninSnapshot) SigninSnapshot {
 	return snapshot
 }
 
-// 签到行与签到计划已从「自动领取任务」里下线：
-//   - 站点任务列表不再拼「每日签到」这一行（见 service.List 直接走 mergeBuiltinTasks）；
-//   - 计划表里残留的 builtin:signin 计划由 task_plan 侧过滤，既不展示也不调度。
-// 签到本身的实现（signinOnce / SigninNow / 日汇总）保留在这里，仅作为可直接调用的能力存在，
-// 不再有任何「自动」入口。
+// signinTaskRowFromSnapshot 由签到快照生成内置任务行。
+//
+// 参数/返回：snapshot 为归一化后的签到快照；返回任务行与「是否要在列表里展示」。
+// 只有配置了签到页（attendance）的站点才生成这一行；没配置的站点不出现。
+func signinTaskRowFromSnapshot(snapshot SigninSnapshot) (Task, bool) {
+	if snapshot.Support != signinSupportAttendance {
+		return Task{}, false
+	}
+	how := fmt.Sprintf("签到页 %s，到点自动完成签到", firstNonEmptyText(snapshot.Path, "/attendance.php"))
+	if snapshot.Status == signinStatusSigned && snapshot.LastSignAt != "" {
+		how = fmt.Sprintf("%s；上次签到 %s", how, snapshot.LastSignAt)
+	}
+	return Task{
+		ID:         builtinSigninTaskID,
+		Name:       "每日签到",
+		Status:     "builtin",
+		StatusText: snapshot.Label,
+		Reward:     "魔力值 / 积分",
+		Columns:    []string{"名称", "签到能力", "说明"},
+		Fields: map[string]string{
+			"名称":   "每日签到",
+			"签到能力": snapshot.Label,
+			"说明":   how,
+		},
+	}, true
+}
+
+// appendSigninTask 把签到行拼到站点任务列表前面（与 mergeBuiltinTasks 同口径）。
+func appendSigninTask(snapshot SigninSnapshot, tasks []Task) []Task {
+	row, ok := signinTaskRowFromSnapshot(snapshot)
+	if !ok {
+		return tasks
+	}
+	merged := make([]Task, 0, len(tasks)+1)
+	merged = append(merged, row)
+	return append(merged, tasks...)
+}
+
+// mergeSiteTasks 汇总一个站点在「站点任务」里应展示的全部任务行：
+// 内置动作（刮刮乐 / 大转盘，按站点静态注册）+ 每日签到（按签到清单判定）+ 页面任务快照。
+//
+// 参数/返回：snapshot 必须是该站最新的签到快照（能力表优先），state 只用来取站点代码与任务快照。
+func mergeSiteTasks(snapshot SigninSnapshot, state repository.SiteTaskState, tasks []Task) []Task {
+	return appendSigninTask(snapshot, mergeBuiltinTasks(state.SiteCode, tasks))
+}
 
 // isSigninPlan 判断计划是不是「每日签到」。
 func isSigninPlan(taskID string) bool {
@@ -720,6 +760,10 @@ func (s *Service) signinOnce(ctx context.Context, target siteTarget, base string
 			return "fail", err.Error()
 		}
 		return s.finishSignin(ctx, target, probe, action)
+	}
+	// 1.5) 签名接口（TTG 这类）：参数由签到页现生成，先取页面再提交。
+	if strings.TrimSpace(spec.SignURL) != "" {
+		return s.signinByPageSignature(ctx, target, spec)
 	}
 	// 2) 页面模式：先打开签到页，已签就直接跳过，否则按页面里的表单/链接提交。
 	pageProbe, err := loadSigninPage(ctx, target, spec)

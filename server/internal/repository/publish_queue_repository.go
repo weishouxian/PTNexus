@@ -26,6 +26,10 @@ const (
 	// PublishQueueStatusExists 表示「已存在」：发布成功但目标站点早已存在该种子，
 	// 属确定性终态（站点未新增种子）。与 success 并列但单独归类，便于进度页区分统计。
 	PublishQueueStatusExists = "exists"
+	// PublishQueueStatusAwaitingAdd 表示「待加种」：站点侧发布已成功，但自动加入下载器失败。
+	// 待加种不是发布失败（不需要重申），由加种补偿线程 / 手动「重新添加到下载器」继续处理；
+	// 补偿成功后回到 success。队列调度器只领取 queued，不会重复领取该状态。
+	PublishQueueStatusAwaitingAdd = "awaiting_add"
 )
 
 var (
@@ -944,6 +948,8 @@ type PublishQueueTaskStatusCounts struct {
 	Failed     int64 `json:"failed"`
 	Cancelled  int64 `json:"cancelled"`
 	Exists     int64 `json:"exists"`
+	// AwaitingAdd 是「站点已发布、但加种失败」的条数（与 success 互斥，单独统计）。
+	AwaitingAdd int64 `json:"awaiting_add"`
 }
 
 // publishQueuePendingOrderClause 待发布任务的统一排序口径（进度页列表与队列线程领取共用同一条）。
@@ -1028,6 +1034,8 @@ func (r *PublishQueueRepository) CountTaskStatuses(query PublishQueueTaskQuery) 
 			counts.Cancelled = item.Total
 		case PublishQueueStatusExists:
 			counts.Exists = item.Total
+		case PublishQueueStatusAwaitingAdd:
+			counts.AwaitingAdd = item.Total
 		}
 	}
 	return counts, nil
@@ -1230,6 +1238,58 @@ func (r *PublishQueueRepository) MarkDispatchedRunning(id int64, startedAt time.
 		}).Error
 }
 
+// UpdateTaskAfterAwaitingAdd 写入「待加种」：站点发布成功、但自动加入下载器失败。
+// 参数/返回：id 为任务主键；result 为结果摘要 JSON；errText 为加种失败原因（写入 last_error 供列表展示）；返回 error。
+// 失败场景：DB 未初始化或更新失败返回 error。
+// 副作用：更新 publish_queue_tasks（status=awaiting_add，写入完成时间与失败原因）。
+//
+// 语义：站点上种子已经发出来了，不能算发布失败（重发只会在站点留下重复）；
+// 这里单独归类，交给加种补偿线程 / 手动「重新添加到下载器」继续处理。
+func (r *PublishQueueRepository) UpdateTaskAfterAwaitingAdd(id int64, result string, errText string) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("publish queue repo is nil")
+	}
+	if id <= 0 {
+		return nil
+	}
+
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	return r.store.DB.Table("publish_queue_tasks").
+		Where("id = ?", id).
+		Updates(map[string]any{
+			"status":      PublishQueueStatusAwaitingAdd,
+			"next_run_at": nil,
+			"finished_at": nowText,
+			"last_error":  strings.TrimSpace(errText),
+			"last_result": strings.TrimSpace(result),
+			"updated_at":  nowText,
+		}).Error
+}
+
+// UpdateAwaitingAddToSuccess 把「待加种」改判为「已发布」（加种补偿/手动重试成功后调用）。
+// 参数/返回：id 为任务主键；result 为结果摘要；返回 error。
+// 失败场景：DB 未初始化或更新失败返回 error。
+// 副作用：更新 publish_queue_tasks（awaiting_add → success，清空 last_error）。只改仍处于 awaiting_add 的行。
+func (r *PublishQueueRepository) UpdateAwaitingAddToSuccess(id int64, result string) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("publish queue repo is nil")
+	}
+	if id <= 0 {
+		return nil
+	}
+
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	return r.store.DB.Table("publish_queue_tasks").
+		Where("id = ? AND status = ?", id, PublishQueueStatusAwaitingAdd).
+		Updates(map[string]any{
+			"status":      PublishQueueStatusSuccess,
+			"finished_at": nowText,
+			"last_error":  "",
+			"last_result": strings.TrimSpace(result),
+			"updated_at":  nowText,
+		}).Error
+}
+
 // MarkDispatchedFinished 写入已派发记录的最终结果。
 // 参数/返回：id 为任务主键；success 决定 success/failed；result/errText 为结果与错误摘要；返回 error。
 // 失败场景：DB 未初始化或更新失败返回 error。
@@ -1281,6 +1341,31 @@ func (r *PublishQueueRepository) MarkDispatchedExists(id int64, result string) e
 			"finished_at": nowText,
 			"last_result": strings.TrimSpace(result),
 			"last_error":  "",
+			"updated_at":  nowText,
+		}).Error
+}
+
+// MarkDispatchedAwaitingAdd 把已派发记录标记为「待加种」（站点发布成功但自动加种失败）。
+// 参数/返回：id 为任务主键；result 为结果摘要；errText 为加种失败原因；返回 error。
+// 失败场景：DB 未初始化或更新失败返回 error。
+// 副作用：更新 publish_queue_tasks（dispatched/running → awaiting_add）。
+func (r *PublishQueueRepository) MarkDispatchedAwaitingAdd(id int64, result string, errText string) error {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return errors.New("publish queue repo is nil")
+	}
+	if id <= 0 {
+		return nil
+	}
+
+	nowText := time.Now().Format(PublishQueueTimeLayout)
+	return r.store.DB.Table("publish_queue_tasks").
+		Where("id = ?", id).
+		Updates(map[string]any{
+			"status":      PublishQueueStatusAwaitingAdd,
+			"next_run_at": nil,
+			"finished_at": nowText,
+			"last_result": strings.TrimSpace(result),
+			"last_error":  strings.TrimSpace(errText),
 			"updated_at":  nowText,
 		}).Error
 }
