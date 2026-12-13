@@ -32,7 +32,6 @@ export type PublishFlowDeps = {
   torrent: ComputedRef<WorkingTorrent | null>
 
   activeStep: Ref<number>
-  isScrolledToBottom: Ref<boolean>
 
   isLoading: Ref<boolean>
   isEnqueueing: Ref<boolean>
@@ -68,8 +67,6 @@ export type PublishFlowDeps = {
   logProgressTaskId: Ref<string>
   showLogProgress: Ref<boolean>
 
-  goToSelectSiteStep: () => Promise<void>
-
   invalidStandardParams: ComputedRef<Array<StandardParamKey | 'tags'>>
 }
 
@@ -83,7 +80,6 @@ export type PublishFlowApi = {
   /** 步骤 2（选择发布站点）一键回到步骤 0 的「核对种子详情」编辑页。 */
   handleBackToEditStep: () => void
   handleCancelClick: () => void
-  handleScrollOrNextStep: () => void
   handleCompleteClick: () => void
   getMappedValue: (category: StandardParamKey) => string
   getMappedTags: () => string[]
@@ -131,7 +127,6 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
     sourceSite,
     torrent,
     activeStep,
-    isScrolledToBottom,
     isLoading,
     isEnqueueing,
     taskId,
@@ -154,7 +149,6 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
     showLogCard,
     logProgressTaskId,
     showLogProgress,
-    goToSelectSiteStep,
     invalidStandardParams,
   } = deps
 
@@ -1023,12 +1017,9 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
   }
 
   // 步骤 2 一键回到步骤 0 的「核对种子详情」编辑页（改标题/参数/简介后重新走一遍）。
-  // 顺带把内容区滚回顶部并清掉「已浏览完预览」的标记 —— 否则回到步骤 1 时
-  // 因为 scrollTop 还停在底部，checkIfScrolledToBottom 会立刻判定为已浏览完，
-  // 用户改了参数就被直接放行到步骤 2。
+  // 顺带把内容区滚回顶部，避免回到步骤 1 时还停在上一轮的预览底部。
   const handleBackToEditStep = () => {
     activeStep.value = 0
-    isScrolledToBottom.value = false
     const panelContent = document.querySelector('.panel-content')
     if (panelContent) {
       panelContent.scrollTop = 0
@@ -1042,42 +1033,6 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
       emit('close-with-refresh')
     } else {
       emit('cancel')
-    }
-  }
-
-  const previewAutoScrollSpeedPxPerSecond = 1200
-
-  // 滚动预览区域到底部（线性匀速滚动，便于连续浏览）
-  const scrollPreviewToBottom = () => {
-    const panelContent = document.querySelector('.panel-content')
-    if (!panelContent) return
-    const { scrollTop, scrollHeight, clientHeight } = panelContent
-    const remaining = scrollHeight - scrollTop - clientHeight
-    if (remaining <= 5) return
-
-    // 固定滚动速度：当前速度提升为 2 倍（600 -> 1200 px/s）
-    const duration = (remaining / previewAutoScrollSpeedPxPerSecond) * 1000
-    const startTime = performance.now()
-    const startScroll = panelContent.scrollTop
-    const target = scrollHeight - clientHeight
-
-    const animate = (currentTime: number) => {
-      const elapsed = currentTime - startTime
-      const progress = Math.min(elapsed / duration, 1)
-      panelContent.scrollTop = startScroll + (target - startScroll) * progress
-      if (progress < 1) {
-        requestAnimationFrame(animate)
-      }
-    }
-    requestAnimationFrame(animate)
-  }
-
-  // 步骤1：点击"下一步"按钮的处理（未到底先滚动，到底再跳转）
-  const handleScrollOrNextStep = () => {
-    if (isScrolledToBottom.value) {
-      goToSelectSiteStep()
-    } else {
-      scrollPreviewToBottom()
     }
   }
 
@@ -2031,7 +1986,6 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
     handlePreviousStep,
     handleBackToEditStep,
     handleCancelClick,
-    handleScrollOrNextStep,
     handleCompleteClick,
     getMappedValue,
     getMappedTags,

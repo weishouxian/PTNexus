@@ -545,8 +545,6 @@ const handleThumbErrorWithFallback = (
 
 const activeStep = ref(0)
 const activeTab = ref('main')
-const isScrolledToBottom = ref(false)
-const previewBrowseThreshold = 0.7
 
 // Progress tracking variables
 const publishProgress = ref<ProgressCounter>({ current: 0, total: 0 })
@@ -569,39 +567,6 @@ const debounce = <T extends (...args: unknown[]) => void>(func: T, wait: number)
     timeout = setTimeout(() => {
       func(...args)
     }, wait)
-  }
-}
-
-// 检查是否达到可继续下一步的浏览阈值
-const checkIfScrolledToBottom = debounce(() => {
-  const panelContent = document.querySelector('.panel-content')
-  if (panelContent) {
-    const { scrollTop, scrollHeight, clientHeight } = panelContent
-    const scrollableDistance = Math.max(scrollHeight - clientHeight, 0)
-
-    if (scrollableDistance <= 5) {
-      isScrolledToBottom.value = true
-      return
-    }
-
-    const browseProgress = scrollTop / scrollableDistance
-    isScrolledToBottom.value = browseProgress >= previewBrowseThreshold
-  }
-}, 100) // 100ms防抖
-
-// 添加滚动事件监听器
-const addScrollListener = () => {
-  const panelContent = document.querySelector('.panel-content')
-  if (panelContent) {
-    panelContent.addEventListener('scroll', checkIfScrolledToBottom)
-  }
-}
-
-// 移除滚动事件监听器
-const removeScrollListener = () => {
-  const panelContent = document.querySelector('.panel-content')
-  if (panelContent) {
-    panelContent.removeEventListener('scroll', checkIfScrolledToBottom)
   }
 }
 
@@ -740,15 +705,10 @@ onMounted(() => {
     await fetchTorrentInfo(props.prefetchedDbSeedInfo || undefined)
   })()
 
-  // 在下一个tick添加滚动监听器，确保DOM已经渲染
+  // 在下一个tick初始化详情页 tab 拖拽，确保DOM已经渲染
   nextTick(() => {
     if (activeStep.value === 0) {
       setupDetailsTabsDrag()
-    }
-
-    if (activeStep.value === 1) {
-      addScrollListener()
-      checkIfScrolledToBottom() // 初始检查
     }
   })
 
@@ -764,20 +724,10 @@ watch(activeStep, (newStep, oldStep) => {
   if (oldStep === 0) {
     cleanupDetailsTabsDrag()
   }
-  if (oldStep === 1) {
-    removeScrollListener()
-  }
 
   if (newStep === 0) {
     nextTick(() => {
       setupDetailsTabsDrag()
-    })
-  }
-
-  if (newStep === 1) {
-    nextTick(() => {
-      addScrollListener()
-      checkIfScrolledToBottom() // 初始检查
     })
   }
 })
@@ -2835,7 +2785,6 @@ const publishFlow = createPublishFlow({
   torrent,
 
   activeStep,
-  isScrolledToBottom,
 
   isLoading,
   isEnqueueing,
@@ -2869,8 +2818,6 @@ const publishFlow = createPublishFlow({
   logProgressTaskId,
   showLogProgress,
 
-  goToSelectSiteStep,
-
   invalidStandardParams,
 })
 
@@ -2883,7 +2830,6 @@ const {
   handlePreviousStep,
   handleBackToEditStep,
   handleCancelClick,
-  handleScrollOrNextStep,
   handleCompleteClick,
   getMappedValue,
   getMappedTags,
@@ -3018,13 +2964,12 @@ provide(crossSeedPanelContextKey, {
   publishTitlePreview,
   titleChineseChars,
   titleChineseWarning,
-  isScrolledToBottom,
   handleCancelClick,
   goToPublishPreviewStep,
+  goToSelectSiteStep,
   handlePreviousStep,
   handleBackToEditStep,
   handleCompleteClick,
-  handleScrollOrNextStep,
   handleEnqueue,
   handlePublish,
   syncResourceInfo,

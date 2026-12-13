@@ -333,14 +333,14 @@ export interface CrossSeedPanelContext {
   titleChineseChars: ComputedRef<string[]>
   /** 标题含中文时的警告文案（无问题为空串）。 */
   titleChineseWarning: ComputedRef<string>
-  isScrolledToBottom: Ref<boolean>
   handleCancelClick: () => void
   goToPublishPreviewStep: () => void
+  /** 步骤 1（发布参数预览）直接进入步骤 2（选择发布站点），不再要求先滚到底。 */
+  goToSelectSiteStep: () => Promise<void>
   handlePreviousStep: () => void
   /** 步骤 2（选择发布站点）返回步骤 0「核对种子详情」编辑页。 */
   handleBackToEditStep: () => void
   handleCompleteClick: () => void
-  handleScrollOrNextStep: () => void
   handleEnqueue: () => Promise<void>
   handlePublish: () => Promise<void>
   syncResourceInfo: Ref<boolean>

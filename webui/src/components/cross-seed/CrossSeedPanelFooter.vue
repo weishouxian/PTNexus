@@ -33,23 +33,14 @@
         type="primary"
         @click="handleCompleteClick"
         v-if="showCompleteButton"
-        :disabled="isLoading || !isScrolledToBottom"
+        :disabled="isLoading"
       >
         修改完成
       </el-button>
 
-      <el-button type="primary" @click="handleScrollOrNextStep" :disabled="isLoading">
-        {{ isScrolledToBottom ? '下一步：选择发布站点' : '继续浏览 ↓' }}
+      <el-button type="primary" @click="goToSelectSiteStep" :disabled="isLoading">
+        下一步：选择发布站点
       </el-button>
-
-      <transition name="el-fade-in-linear">
-        <div v-if="!isScrolledToBottom" class="validation-hint">
-          <el-icon class="hint-icon">
-            <Warning />
-          </el-icon>
-          <span>请先浏览完所有参数信息再继续</span>
-        </div>
-      </transition>
     </div>
 
     <!-- 步骤 2 的按钮 -->
@@ -78,6 +69,7 @@
 
     <!-- 步骤 3 的按钮 -->
     <div v-if="activeStep === 3" class="button-group">
+      <el-button @click="handlePreviousStep" :disabled="isLoading">上一步</el-button>
       <el-button type="primary" @click="handleCompleteClick">完成</el-button>
     </div>
   </footer>
@@ -95,13 +87,12 @@ const {
   selectedTargetSites,
   isNextButtonDisabled,
   nextButtonTooltipContent,
-  isScrolledToBottom,
   handleCancelClick,
   goToPublishPreviewStep,
+  goToSelectSiteStep,
   handlePreviousStep,
   handleBackToEditStep,
   handleCompleteClick,
-  handleScrollOrNextStep,
   handleEnqueue,
   handlePublish,
   syncResourceInfo,
