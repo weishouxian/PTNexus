@@ -78,6 +78,8 @@ func TestPublishColaptFlow(t *testing.T) {
 			submit = map[string]any{}
 			_ = json.Unmarshal(body, &submit)
 			_, _ = w.Write([]byte(`{"id":123,"status":"pending","revision":3,"submitted_at":"2026-10-22T12:00:00Z","publication_stage":"published","media":{"media_id":"rc9"},"screenshots":[],"site_revision":0,"site_write_state":"idle","warnings":[]}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -136,8 +138,8 @@ func TestPublishColaptFlow(t *testing.T) {
 	if len(screenshots) != 2 {
 		t.Errorf("截图应提取 2 张，实际=%v", metadata["screenshots"])
 	}
-	if _, ok := metadata["release_scope"]; ok {
-		t.Errorf("电影不应提交 release_scope，实际=%v", metadata["release_scope"])
+	if value, ok := metadata["release_scope"]; !ok || value != nil {
+		t.Errorf("电影应显式提交 release_scope=null，实际存在=%v 值=%v", ok, value)
 	}
 
 	if got := submit["media_id"]; got != "https://movie.douban.com/subject/35267224/" {
@@ -324,6 +326,427 @@ func TestColaptExternalReferences(t *testing.T) {
 	}
 }
 
+// TestBuildColaptMetadataUnknownAsNull 验证判不出的枚举字段的处理口径。
+// 背景：可乐站 source/resolution/hdr 只接受固定枚举或 null，没有「未知」这一项，
+// 传 "未知" 会回 400 request.field_invalid（2026-12-13 实测，旧字典的「未知」兜底因此失效）。
+// HDR 例外：站点「提交」阶段强制非空（null → 400 publication.technical_required），必须兜底 SDR。
+func TestBuildColaptMetadataUnknownAsNull(t *testing.T) {
+	cfg := colaptDefaultConfig
+	// 模拟线上旧 yaml 仍把兜底写成「未知」：代码必须自己收敛掉。
+	cfg.Defaults.Medium = colaptUnknownValue
+	cfg.Defaults.Resolution = colaptUnknownValue
+	cfg.Defaults.VideoCodec = colaptUnknownValue
+	cfg.Defaults.HDR = colaptUnknownValue
+	cfg.Defaults.Audio = colaptUnknownValue
+
+	input := publisher.PublishInput{
+		Title:      "Some.Unknown.Release-GROUP",
+		UploadData: map[string]any{},
+	}
+	metadata, logs := buildColaptMetadata(input, cfg, "")
+
+	for _, key := range []string{"source", "resolution", "video_codec"} {
+		value, ok := metadata[key]
+		if !ok {
+			t.Errorf("%s 字段应显式提交 null，实际缺失", key)
+			continue
+		}
+		if value != nil {
+			t.Errorf("%s 判不出时必须是 nil（JSON null），实际 %v", key, value)
+		}
+	}
+	if metadata["hdr"] != colaptDefaultHDRValue {
+		t.Errorf("HDR 判不出时必须兜底 %q（站点提交阶段不接受 null），实际 %v", colaptDefaultHDRValue, metadata["hdr"])
+	}
+	if _, ok := metadata["audio"]; ok {
+		t.Errorf("音轨判不出时不应提交 audio 字段，实际 %v", metadata["audio"])
+	}
+
+	encoded, err := json.Marshal(metadata)
+	if err != nil {
+		t.Fatalf("序列化元数据失败: %v", err)
+	}
+	if strings.Contains(string(encoded), colaptUnknownValue) {
+		t.Errorf("提交体里不应出现「未知」：%s", encoded)
+	}
+	if !strings.Contains(string(encoded), `"hdr":"`+colaptDefaultHDRValue+`"`) {
+		t.Errorf("提交体应把 hdr 提交成 %q：%s", colaptDefaultHDRValue, encoded)
+	}
+	if !strings.Contains(strings.Join(logs, "\n"), "HDR 未能判定") {
+		t.Errorf("HDR 走兜底时应有告警日志，实际 %v", logs)
+	}
+}
+
+// writeColaptTestTorrent 生成一份最小可用的种子文件，返回其路径。
+func writeColaptTestTorrent(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "test.torrent")
+	if err := os.WriteFile(path, []byte("d8:announce4:http4:infod4:name1:aee"), 0o600); err != nil {
+		t.Fatalf("写入测试种子失败: %v", err)
+	}
+	return path
+}
+
+// TestPublishColaptFollowsSiteMediaCategory 验证「分类跟随站点作品档案」。
+// 背景：站点提交阶段强校验 release.category == 作品分类，不一致回 400 publication.scope_category_mismatch
+// （2026-12-13 实测：动画电影「歪心狼对阵ACME」在站点归 movie，本地按「动画」标签推断成 anime 被拒）。
+// 期望：查到作品档案后按站点分类 movie 提交，且不再带 anime 专属的 release_scope。
+func TestPublishColaptFollowsSiteMediaCategory(t *testing.T) {
+	var (
+		metadata   map[string]any
+		mediaQuery string
+		hasMedia   bool
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			hasMedia = true
+			mediaQuery = r.URL.RawQuery
+			_, _ = w.Write([]byte(`{"items":[{"group_id":"media:11389","media":{"media_id":"rc1246","douban_id":"35267224","category":"movie","title":"某动画电影"}}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":321,"info_hash":"abc","revision":1,"status":"pending","publication_stage":"draft"}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/api/v1/automation/torrents/321/metadata":
+			body, _ := io.ReadAll(r.Body)
+			metadata = map[string]any{}
+			_ = json.Unmarshal(body, &metadata)
+			_, _ = w.Write([]byte(`{"id":321,"revision":2}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/automation/torrents/321":
+			_, _ = w.Write([]byte(`{"id":321,"revision":2,"warnings":[]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents/321/submit":
+			_, _ = io.ReadAll(r.Body)
+			_, _ = w.Write([]byte(`{"id":321,"status":"approved","revision":3,"publication_stage":"published"}`))
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	input := colaptTestInput(srv.URL, writeColaptTestTorrent(t))
+	// 带「动画」标签 ⇒ 本地推断 anime；标题是电影语义，站点作品档案则是 movie。
+	input.UploadData["tags"] = []any{"tag.动画", "tag.中字"}
+
+	result, err := PublishColapt(input)
+	if err != nil {
+		t.Fatalf("发布失败: %v\n日志:\n%s", err, result.AttemptDetailLog)
+	}
+	if !hasMedia {
+		t.Errorf("提交前应先查作品档案，实际没发出 /api/v1/media 请求")
+	}
+	if !strings.Contains(mediaQuery, "douban_id=35267224") {
+		t.Errorf("作品查询应按豆瓣 ID 精确过滤，实际 query=%q", mediaQuery)
+	}
+	if value, ok := metadata["release_scope"]; !ok || value != nil {
+		t.Errorf("跟随作品分类 movie 后应显式提交 release_scope=null（清掉旧草稿残留的 anime 范围），实际存在=%v 值=%v", ok, value)
+	}
+	if !strings.Contains(result.AttemptDetailLog, "站点作品档案") {
+		t.Errorf("日志应记录站点作品档案分类:\n%s", result.AttemptDetailLog)
+	}
+	if !strings.Contains(result.AttemptDetailLog, "已按站点作品分类提交") {
+		t.Errorf("日志应说明分类跟随:\n%s", result.AttemptDetailLog)
+	}
+}
+
+// TestPublishColaptIdempotentWhenAlreadyPublished 验证重复发布同一 info_hash 的幂等处理。
+// 背景：种子已在站点发布过时，上传接口会原样回传 publication_stage=published，
+// 此时再写元数据/提交只会撞 409 torrent.state_conflict —— 应直接按已发布返回。
+func TestPublishColaptIdempotentWhenAlreadyPublished(t *testing.T) {
+	var wroteMetadata, submitted bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":49058,"info_hash":"abc","revision":7,"status":"approved","publication_stage":"published"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/metadata"):
+			wroteMetadata = true
+			_, _ = w.Write([]byte(`{"id":49058,"revision":8}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/submit"):
+			submitted = true
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"state_conflict","message":"The torrent's current state doesn't allow this"}}`))
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	result, err := PublishColapt(colaptTestInput(srv.URL, writeColaptTestTorrent(t)))
+	if err != nil {
+		t.Fatalf("已发布种子重复发布应按成功处理，实际报错: %v\n日志:\n%s", err, result.AttemptDetailLog)
+	}
+	if wroteMetadata || submitted {
+		t.Errorf("已发布种子不应再写元数据/提交，实际 wroteMetadata=%v submitted=%v", wroteMetadata, submitted)
+	}
+	if !strings.Contains(result.AttemptDetailLog, "按幂等处理为已发布") {
+		t.Errorf("日志应说明幂等处理:\n%s", result.AttemptDetailLog)
+	}
+	if !strings.HasSuffix(result.PublishURL, "/torrents/49058") {
+		t.Errorf("详情页地址不对: %s", result.PublishURL)
+	}
+}
+
+// TestPublishColaptStateConflictReadBack 验证提交被 state_conflict 拒绝时回读状态：
+// 站点上已经是 published 就按已发布处理（避免上层无限重试同一个错）。
+func TestPublishColaptStateConflictReadBack(t *testing.T) {
+	fetches := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":49058,"info_hash":"abc","revision":7,"status":"pending","publication_stage":"draft"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/metadata"):
+			_, _ = w.Write([]byte(`{"id":49058,"revision":8}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/automation/torrents/49058":
+			fetches++
+			if fetches <= 1 {
+				_, _ = w.Write([]byte(`{"id":49058,"revision":8,"status":"pending","publication_stage":"draft"}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":49058,"revision":8,"status":"approved","publication_stage":"published"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/submit"):
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"state_conflict","message":"The torrent's current state doesn't allow this"}}`))
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	result, err := PublishColapt(colaptTestInput(srv.URL, writeColaptTestTorrent(t)))
+	if err != nil {
+		t.Fatalf("回读已发布后应按成功处理，实际报错: %v\n日志:\n%s", err, result.AttemptDetailLog)
+	}
+	if !strings.Contains(result.AttemptDetailLog, "回读状态已是") {
+		t.Errorf("日志应说明回读结果:\n%s", result.AttemptDetailLog)
+	}
+}
+
+// TestPublishColaptDuplicateMarkedAsExisting 验证上传被 409 duplicate 拒绝时的处理：
+// 站点按 info_hash 去重（同种子已在站上），报文不带 id ⇒ 反查 /api/v1/torrents/hashes 定位后
+// 按「已存在」上报（IsExistingTorrent=true + 详情页），不再重复写元数据/提交，也不判失败。
+func TestPublishColaptDuplicateMarkedAsExisting(t *testing.T) {
+	var (
+		metadataCalls int
+		submitCalls   int
+		lookedHashes  []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"duplicate","message":"The site already has this torrent; see the existing one named in the hint.","reason":"upload.torrent_exists","upstream_code":"torrent_info_hash_conflict"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/torrents/hashes":
+			body, _ := io.ReadAll(r.Body)
+			payload := map[string]any{}
+			_ = json.Unmarshal(body, &payload)
+			if list, ok := payload["info_hashes"].([]any); ok {
+				for _, item := range list {
+					lookedHashes = append(lookedHashes, toStringAny(item, ""))
+				}
+			}
+			hash := ""
+			if len(lookedHashes) > 0 {
+				hash = lookedHashes[0]
+			}
+			_, _ = w.Write([]byte(`{"checked":1,"content":[],"matched":[{"client_hash":"` + hash + `","id":49058,"info_hash":"` + hash + `","published_at":"2026-12-13T14:09:05Z","size_bytes":"34362097664","via":"info_hash"}],"unmatched":0}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/metadata"):
+			metadataCalls++
+			_, _ = w.Write([]byte(`{"id":49058,"revision":2}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/submit"):
+			submitCalls++
+			_, _ = w.Write([]byte(`{"id":49058,"publication_stage":"published"}`))
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	torrentPath := writeColaptTestTorrent(t)
+	result, err := PublishColapt(colaptTestInput(srv.URL, torrentPath))
+	if err != nil {
+		t.Fatalf("站点已有同 info_hash 时不应判失败，实际报错: %v\n日志:\n%s", err, result.AttemptDetailLog)
+	}
+	if !result.IsExistingTorrent {
+		t.Errorf("应标记为已存在种子，实际=%+v", result)
+	}
+	if !strings.HasSuffix(result.PublishURL, "/torrents/49058") {
+		t.Errorf("应给出已存在种子的详情页，实际=%q", result.PublishURL)
+	}
+	if metadataCalls != 0 || submitCalls != 0 {
+		t.Errorf("已存在时不应再写元数据/提交，实际 metadata=%d submit=%d", metadataCalls, submitCalls)
+	}
+	if len(lookedHashes) != 1 || len(lookedHashes[0]) != 40 {
+		t.Errorf("应按本地种子的 info_hash 反查，实际=%v", lookedHashes)
+	}
+	if !strings.Contains(result.AttemptDetailLog, "已存在") {
+		t.Errorf("日志应说明按已存在处理:\n%s", result.AttemptDetailLog)
+	}
+}
+
+// TestPublishColaptDuplicateLookupMiss 验证反查不到时的兜底：
+// 仍按「预检查限制」上报（上层判跳过），而不是让任务无限重试同一个 409。
+func TestPublishColaptDuplicateLookupMiss(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents":
+			w.WriteHeader(http.StatusConflict)
+			_, _ = w.Write([]byte(`{"error":{"code":"duplicate","message":"The site already has this torrent"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/torrents/hashes":
+			_, _ = w.Write([]byte(`{"checked":1,"content":[],"matched":[],"unmatched":1}`))
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	result, err := PublishColapt(colaptTestInput(srv.URL, writeColaptTestTorrent(t)))
+	if err == nil {
+		t.Fatalf("反查不到时不应静默成功，结果=%+v", result)
+	}
+	if _, isPreCheck := publisher.AsPreCheckError(err); !isPreCheck {
+		t.Errorf("重复上传应上报为预检查限制（让队列判跳过），实际错误=%v", err)
+	}
+}
+
+// TestColaptLookupMediaCategory 验证作品分类查询的匹配与容错。
+func TestColaptLookupMediaCategory(t *testing.T) {
+	cfg := colaptDefaultConfig
+	auth := &colaptAuth{APIKey: "test-key"}
+
+	makeServer := func(body string, hits *int) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/api/v1/media" {
+				t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			*hits++
+			_, _ = w.Write([]byte(body))
+		}))
+	}
+
+	t.Run("命中豆瓣档案", func(t *testing.T) {
+		hits := 0
+		srv := makeServer(`{"items":[{"media":{"media_id":"rc1","douban_id":"27190137","category":"movie","title":"歪心狼对阵ACME"}}]}`, &hits)
+		defer srv.Close()
+		input := publisher.PublishInput{
+			DoubanLink: "https://movie.douban.com/subject/27190137/",
+			UploadData: map[string]any{},
+		}
+		category, title, err := colaptLookupMediaCategory(&http.Client{}, srv.URL, cfg, auth, input)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if category != "movie" || title != "歪心狼对阵ACME" {
+			t.Errorf("应命中 movie / 歪心狼对阵ACME，实际 (%q, %q)", category, title)
+		}
+	})
+
+	t.Run("返回的作品不是同一条", func(t *testing.T) {
+		hits := 0
+		srv := makeServer(`{"items":[{"media":{"douban_id":"999","category":"tv","title":"别的作品"}}]}`, &hits)
+		defer srv.Close()
+		input := publisher.PublishInput{
+			DoubanLink: "https://movie.douban.com/subject/27190137/",
+			UploadData: map[string]any{},
+		}
+		category, _, err := colaptLookupMediaCategory(&http.Client{}, srv.URL, cfg, auth, input)
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if category != "" {
+			t.Errorf("douban_id 不匹配时应返回空，实际 %q", category)
+		}
+	})
+
+	t.Run("没有外链不查询", func(t *testing.T) {
+		hits := 0
+		srv := makeServer(`{"items":[]}`, &hits)
+		defer srv.Close()
+		category, _, err := colaptLookupMediaCategory(&http.Client{}, srv.URL, cfg, auth, publisher.PublishInput{UploadData: map[string]any{}})
+		if err != nil {
+			t.Fatalf("查询失败: %v", err)
+		}
+		if category != "" || hits != 0 {
+			t.Errorf("没有外链时不应发请求，实际 category=%q hits=%d", category, hits)
+		}
+	})
+}
+
+// TestBuildColaptHDRFromMediaInfo 验证 HDR 判定：标签具体项优先，其次 MediaInfo/BDInfo 技术行，
+// 都没有 HDR 线索时按位深给 10bit，连位深都没有才兜底 SDR。
+func TestBuildColaptHDRFromMediaInfo(t *testing.T) {
+	cfg := colaptDefaultConfig
+	cases := []struct {
+		name      string
+		tags      []string
+		mediainfo string
+		wantValue string
+		wantKnown bool
+	}{
+		{
+			name:      "MediaInfo 杜比视界 + HDR10 兼容",
+			mediainfo: "HDR format                               : Dolby Vision, Version 1.0, dvhe.08.06, BL+RPU, HDR10 compatible",
+			wantValue: "Dolby Vision + HDR10", wantKnown: true,
+		},
+		{
+			name:      "MediaInfo 仅 HDR10+",
+			mediainfo: "HDR format                               : SMPTE ST 2094 App 4, Version 1, HDR10+ Profile B compatible",
+			wantValue: "HDR10+", wantKnown: true,
+		},
+		{
+			name:      "BDInfo 视频描述列写 HDR10",
+			mediainfo: "MPEG-4 AVC Video  18000 kbps  2160p / 23.976 fps / 16:9 / Main 10 @ L5.1 @ High / 10 bits / HDR10 / BT.2020",
+			wantValue: "HDR10", wantKnown: true,
+		},
+		{
+			name:      "MediaInfo 10bit 无 HDR",
+			mediainfo: "Bit depth                                : 10 bits\nTransfer characteristics                 : BT.709",
+			wantValue: "10bit", wantKnown: true,
+		},
+		{
+			name:      "BDInfo 1080p 蓝光（无 HDR/无位深）",
+			mediainfo: "MPEG-4 AVC Video  29987 kbps  1080p / 23.976 fps / 16:9 / High Profile 4.1",
+			wantValue: "SDR", wantKnown: false,
+		},
+		{
+			name:      "标签具体项优先于报告",
+			tags:      []string{"HDR10"},
+			mediainfo: "HDR format : Dolby Vision, HDR10+ compatible",
+			wantValue: "HDR10", wantKnown: true,
+		},
+		{
+			name:      "标签只有泛 HDR 时采信报告的具体形态",
+			tags:      []string{"HDR"},
+			mediainfo: "HDR format                               : SMPTE ST 2086, HDR10 compatible",
+			wantValue: "HDR10", wantKnown: true,
+		},
+	}
+	for _, tc := range cases {
+		tags := map[string]struct{}{}
+		for _, tag := range tc.tags {
+			tags["tag."+tag] = struct{}{}
+		}
+		value, known := buildColaptHDR(tags, tc.mediainfo, cfg)
+		if value != tc.wantValue || known != tc.wantKnown {
+			t.Errorf("%s: 期望 (%q, known=%v)，实际 (%q, known=%v)", tc.name, tc.wantValue, tc.wantKnown, value, known)
+		}
+	}
+}
+
 // TestBuildColaptReleaseScope 验证发布范围：剧集按单集/合集区分，动漫补 anime_type，电影不带范围。
 func TestBuildColaptReleaseScope(t *testing.T) {
 	cfg := colaptDefaultConfig
@@ -430,6 +853,8 @@ func TestPublishColaptFallsBackToSessionWhenKeyDenied(t *testing.T) {
 			submitCSRF = r.Header.Get("X-CSRF-Token")
 			_, _ = io.ReadAll(r.Body)
 			_, _ = w.Write([]byte(`{"id":321,"status":"approved","revision":3,"publication_stage":"published"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -498,6 +923,8 @@ func TestPublishColaptSessionOnlySkipsKeyChannel(t *testing.T) {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/torrents/7/submit":
 			_, _ = io.ReadAll(r.Body)
 			_, _ = w.Write([]byte(`{"id":7,"publication_stage":"published","status":"approved"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)
@@ -557,6 +984,8 @@ func TestPublishColaptRefreshesCSRFOnForbidden(t *testing.T) {
 			_, _ = w.Write([]byte(`{"id":9,"revision":2}`))
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/torrents/9/submit":
 			_, _ = w.Write([]byte(`{"id":9,"publication_stage":"published"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
 		default:
 			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
 			w.WriteHeader(http.StatusNotFound)

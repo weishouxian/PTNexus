@@ -44,6 +44,12 @@ upload_path: "/api/v1/automation/torrents"
 torrent_path: "/api/v1/automation/torrents/{id}"
 metadata_path: "/api/v1/automation/torrents/{id}/metadata"
 submit_path: "/api/v1/automation/torrents/{id}/submit"
+# 作品档案查询（提交前用于对齐分类：站点要求 release.category == 作品分类）
+# 支持 douban_id / imdb_id 精确过滤；作品分类由站点编辑维护，以站点为准。
+media_path: "/api/v1/media"
+# 按 info_hash 查站点已有种子（上传回 409 duplicate 时用来定位已存在的那一条，
+# 从而按「已存在」上报而不是判失败）。POST，body {"content_keys":[],"info_hashes":[...]}。
+hashes_path: "/api/v1/torrents/hashes"
 # 发布成功后对外给出的详情页地址（站点 SPA 路由）
 publish_page: "/torrents/{id}"
 
@@ -51,21 +57,24 @@ publish_page: "/torrents/{id}"
 anonymous: false
 
 # ===== 字典 =====
-# 字典真源：站点上传页前端字典（assets/upload-layout-*.js，2026-10-22 抓取）。
-# 下拉框都带一个「未知」占位，未命中一律回落它，绝不编造站点不认的值。
+# 字典真源：站点契约 40.20.2（2026-12-13 实测 /api/v1/automation 校验报错里的枚举原文）。
+# ⚠️ 站点枚举字段（source / resolution / hdr）**没有「未知」这一项**，只能是枚举值或 null：
+#    传 "未知" 必回 400 request.field_invalid（旧版按上传页下拉框抄来的「未知」占位已失效）。
+#    因此本表只列站点真实取值，判不出来的维度留空，由 colapt.go 的 colaptEnumOrNull 转成 JSON null。
 
 # 站点「片源类型」（API 字段 source）—— 不是产地！
 medium:
   "medium.bluray": "Blu-ray Disc"
   "medium.uhd_bluray": "Blu-ray Disc"
   "medium.bluray_disc": "Blu-ray Disc"
-  "medium.uhd_diy": "DIY原盘"
-  "medium.diy": "DIY原盘"
+  # 站点没有 DIY 分类：DIY 原盘本质仍是 Blu-ray Disc
+  "medium.uhd_diy": "Blu-ray Disc"
+  "medium.diy": "Blu-ray Disc"
   "medium.remux": "Remux"
   "medium.uhd_remux": "Remux"
   "medium.bluray_remux": "Remux"
-  "medium.encode": "Blu-ray"
-  "medium.bluray_encode": "Blu-ray"
+  "medium.encode": "Encode"
+  "medium.bluray_encode": "Encode"
   "medium.bdrip": "BDRip"
   "medium.bd25": "BDRip"
   "medium.minibd": "BDRip"
@@ -79,8 +88,9 @@ medium:
   "medium.dvd": "DVD"
   "medium.dvdr": "DVD"
   "medium.dvdrip": "DVDRip"
-  "medium.cd": "未知"
-  "medium.other": "未知"
+  # 站点枚举里没有对应项 ⇒ 留空（null）
+  "medium.cd": ""
+  "medium.other": ""
 
 # 分辨率
 resolution:
@@ -95,7 +105,7 @@ resolution:
   "resolution.r4320p": "2160p"
   "resolution.r1440p": "1080p"
   "resolution.sd": "480p"
-  "resolution.other": "未知"
+  "resolution.other": ""
 
 # 视频编码
 video_codec:
@@ -107,9 +117,12 @@ video_codec:
   "video.vp9": "VP9"
   "video.vc1": "VC-1"
   "video.mpeg2": "MPEG-2"
-  "video.other": "未知"
+  "video.other": ""
 
-# HDR（站点是单选；PTNexus 侧由标签组合推断，见 colapt.go 的 buildColaptHDR）
+# HDR（站点是单选；PTNexus 侧由标签 + MediaInfo/BDInfo 报告推断，见 colapt.go 的 buildColaptHDR）
+# ⚠️ 站点在「提交」阶段要求 hdr 必填：写元数据给 null 能过，提交时会被 400 publication.technical_required
+#    （publication.technical_hdr_unknown）打回。所以判不出时必须兜底 defaults.hdr（SDR），不能留空。
+#    站点枚举里的 "10bit" 表示 10bit SDR，报告里只有位深没有 HDR 字样时用它。
 hdr:
   "dv+hdr10+": "Dolby Vision + HDR10+"
   "dv+hdr10": "Dolby Vision + HDR10"
@@ -119,7 +132,7 @@ hdr:
   "vivid": "HDR Vivid"
   "hlg": "HLG"
   "hdr": "HDR"
-  "unknown": "未知"
+  "10bit": "10bit"
 
 # 音轨：自由文本，这里只提供「标准化音频编码 → 站点习惯写法」的显示名。
 # 真实提交时 colapt.go 会先用 MediaInfo 音轨补声道（如 "DTS-HD MA 5.1"），取不到才用本表兜底。
@@ -144,7 +157,8 @@ audio:
   "audio.wav": "WAV"
   "audio.mp3": "MP3"
   "audio.opus": "Opus"
-  "audio.other": "未知"
+  # 音轨是自由文本，但「未知」没有意义 ⇒ 留空表示不提交 audio
+  "audio.other": ""
 
 # 作品分类（枚举，站点只认这五个）
 category:
@@ -166,11 +180,12 @@ subtitles:
   "en": "en"
   "ja": "ja"
 
-# 兜底：仅当标准化值缺失或未命中时使用。站点各下拉都有「未知」，兜底一律填未知。
+# 判不出来时提交空值（=站点侧 null），不要写「未知」——站点枚举不接受它。
+# 唯一例外是 hdr：站点提交阶段必填，判不出必须给 SDR（见上方 hdr 段注释）。
 defaults:
-  medium: "未知"
-  resolution: "未知"
-  video_codec: "未知"
-  hdr: "未知"
-  audio: "未知"
+  medium: ""
+  resolution: ""
+  video_codec: ""
+  hdr: "SDR"
+  audio: ""
   category: "other"

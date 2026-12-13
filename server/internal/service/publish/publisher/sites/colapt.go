@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -18,6 +19,7 @@ import (
 
 	"github.com/pt-nexus/server/internal/config"
 	acquireextract "github.com/pt-nexus/server/internal/service/acquire/extract"
+	acquirefetch "github.com/pt-nexus/server/internal/service/acquire/fetch"
 	"github.com/pt-nexus/server/internal/service/publish/publisher"
 	"gopkg.in/yaml.v3"
 )
@@ -47,6 +49,8 @@ type colaptConfig struct {
 	TorrentPath  string `yaml:"torrent_path"`
 	MetadataPath string `yaml:"metadata_path"`
 	SubmitPath   string `yaml:"submit_path"`
+	MediaPath    string `yaml:"media_path"`
+	HashesPath   string `yaml:"hashes_path"`
 	PublishPage  string `yaml:"publish_page"`
 	Anonymous    bool   `yaml:"anonymous"`
 
@@ -81,9 +85,13 @@ var colaptDefaultConfig = colaptConfig{
 	TorrentPath:  "/api/v1/automation/torrents/{id}",
 	MetadataPath: "/api/v1/automation/torrents/{id}/metadata",
 	SubmitPath:   "/api/v1/automation/torrents/{id}/submit",
+	MediaPath:    "/api/v1/media",
+	HashesPath:   "/api/v1/torrents/hashes",
 	PublishPage:  "/torrents/{id}",
 	Medium: map[string]string{
-		"bluray": "Blu-ray Disc", "uhd_bluray": "Blu-ray Disc", "uhd_diy": "DIY原盘",
+		// 站点 source 枚举（契约 40.20.2 实测）：Blu-ray Disc / Remux / BDRip / Encode / WEB-DL / WEBRip / HDTV / TVRip / DVD / DVDRip，没有 DIY 类。
+		"bluray": "Blu-ray Disc", "uhd_bluray": "Blu-ray Disc", "diy": "Blu-ray Disc", "uhd_diy": "Blu-ray Disc",
+		"encode": "Encode", "bluray_encode": "Encode",
 		"remux": "Remux", "uhd_remux": "Remux", "bdrip": "BDRip", "webdl": "WEB-DL",
 		"webrip": "WEBRip", "hdtv": "HDTV", "tvrip": "TVRip", "dvd": "DVD", "dvdrip": "DVDRip",
 	},
@@ -98,7 +106,7 @@ var colaptDefaultConfig = colaptConfig{
 	HDR: map[string]string{
 		"dv+hdr10+": "Dolby Vision + HDR10+", "dv+hdr10": "Dolby Vision + HDR10",
 		"dv": "Dolby Vision", "hdr10+": "HDR10+", "hdr10": "HDR10",
-		"vivid": "HDR Vivid", "hlg": "HLG", "hdr": "HDR",
+		"vivid": "HDR Vivid", "hlg": "HLG", "hdr": "HDR", "10bit": "10bit",
 	},
 	Audio: map[string]string{
 		"aac": "AAC", "ac3": "AC-3", "ddp": "E-AC-3", "truehd": "TrueHD",
@@ -111,8 +119,11 @@ var colaptDefaultConfig = colaptConfig{
 	},
 	Subtitles: map[string]string{"zh": "zh", "en": "en", "ja": "ja"},
 	Defaults: colaptDefaults{
-		Medium: "未知", Resolution: "未知", VideoCodec: "未知",
-		HDR: "未知", Audio: "未知", Category: "other",
+		// 空串表示「判不出」⇒ colaptEnumOrNull 转 null；站点不收「未知」占位。
+		// HDR 例外：站点提交阶段要求 hdr 必填（null 会被 400 publication.technical_required 拒），
+		// 因此兜底为 SDR —— 只有标签与 MediaInfo/BDInfo 都给不出 HDR 线索时才会用到，并写告警日志。
+		Medium: "", Resolution: "", VideoCodec: "",
+		HDR: colaptDefaultHDRValue, Audio: "", Category: "other",
 	},
 }
 
@@ -240,6 +251,32 @@ func runColaptFlow(input publisher.PublishInput, cfg colaptConfig, base string, 
 	uploadURL := strings.TrimRight(base, "/") + auth.resolvePath(cfg.UploadPath)
 	created, err := colaptUploadTorrent(client, uploadURL, cfg, auth, torrentBytes)
 	if err != nil {
+		// 站点按 info_hash 去重：同一个种子已在站上（且通常已发布）时上传直接回 409 duplicate，
+		// 报文不带 id。这里反查一次定位到那条种子，按「已存在」上报 —— 交由上层按辅种处理，
+		// 而不是把一次正常的重复上传报成失败（否则任务会永远失败、每次重试都撞同一个 409）。
+		if code, ok := colaptErrorCodeOf(err); ok && code == "duplicate" {
+			logs = append(logs, "步骤1 上传被站点去重拒绝（code=duplicate，同 info_hash 已有种子），反查站点定位已存在的种子")
+			existingID, via, lookupErr := colaptLookupExistingTorrent(client, base, cfg, auth, torrentBytes)
+			switch {
+			case lookupErr != nil:
+				logs = append(logs, "⚠️ 反查站点已存在种子失败："+lookupErr.Error())
+				return publisher.PublishResult{AttemptDetailLog: strings.Join(logs, "\n")},
+					publisher.NewPreCheckErrorWithDetail("可乐站已存在同一 info_hash 的种子，无需重复发布", err.Error())
+			case existingID > 0:
+				publishURL := strings.ReplaceAll(strings.TrimRight(base, "/")+cfg.PublishPage, "{id}", strconv.FormatInt(existingID, 10))
+				logs = append(logs, fmt.Sprintf("站点已存在该种子（id=%d 匹配方式=%s），按「已存在」上报，跳过写元数据与提交", existingID, via))
+				logs = append(logs, "详情页: "+publishURL)
+				return publisher.PublishResult{
+					PublishURL:        publishURL,
+					IsExistingTorrent: true,
+					AttemptDetailLog:  strings.Join(logs, "\n"),
+				}, nil
+			default:
+				logs = append(logs, "⚠️ 站点拒绝上传但反查未命中该 info_hash（可能仅对本站不可见）")
+				return publisher.PublishResult{AttemptDetailLog: strings.Join(logs, "\n")},
+					publisher.NewPreCheckErrorWithDetail("可乐站已存在同一 info_hash 的种子，无需重复发布", err.Error())
+			}
+		}
 		return publisher.PublishResult{AttemptDetailLog: strings.Join(logs, "\n")}, err
 	}
 	torrentID := int64FromAny(created["id"], 0)
@@ -251,8 +288,28 @@ func runColaptFlow(input publisher.PublishInput, cfg colaptConfig, base string, 
 	logs = append(logs, fmt.Sprintf("步骤1 上传种子成功：id=%d revision=%d info_hash=%s",
 		torrentID, revision, toStringAny(created["info_hash"], "")))
 
+	// 同 info_hash 在站点上已经发布过时，上传接口会把已有记录原样回传（publication_stage=published）。
+	// 站点状态机不允许对已发布种子再提交（409 torrent.state_conflict，提示「refresh to see the latest state」），
+	// 因此这里按幂等处理：种子已经在站上，直接按已发布返回，不再写元数据/提交。
+	if strings.EqualFold(strings.TrimSpace(toStringAny(created["publication_stage"], "")), "published") {
+		logs = append(logs, "站点上该 info_hash 已处于 published 状态（此前已提交成功），按幂等处理为已发布，跳过写元数据与提交")
+		publishURL := strings.TrimRight(base, "/") + strings.ReplaceAll(cfg.PublishPage, "{id}", strconv.FormatInt(torrentID, 10))
+		logs = append(logs, "详情页: "+publishURL)
+		return publisher.PublishResult{PublishURL: publishURL, AttemptDetailLog: strings.Join(logs, "\n")}, nil
+	}
+
+	// 步骤 1.5：有关联外链时先取站点作品档案的分类，让 release.category 与作品保持一致
+	// （站点提交阶段强校验，不一致回 400 publication.scope_category_mismatch）。
+	siteCategory := ""
+	if category, mediaTitle, lookupErr := colaptLookupMediaCategory(client, base, cfg, auth, input); lookupErr != nil {
+		logs = append(logs, "⚠️ 查询站点作品档案失败（不影响后续步骤，分类按本地推断）："+lookupErr.Error())
+	} else if category != "" {
+		siteCategory = category
+		logs = append(logs, fmt.Sprintf("站点作品档案「%s」分类=%s", mediaTitle, category))
+	}
+
 	// 步骤 2：写元数据（字段级映射）。
-	metadata, metaLogs := buildColaptMetadata(input, cfg)
+	metadata, metaLogs := buildColaptMetadata(input, cfg, siteCategory)
 	logs = append(logs, metaLogs...)
 	metadata["expected_revision"] = revision
 
@@ -281,7 +338,7 @@ func runColaptFlow(input publisher.PublishInput, cfg colaptConfig, base string, 
 
 	// 步骤 3：提交（关联作品）。
 	submitURL := strings.ReplaceAll(strings.TrimRight(base, "/")+auth.resolvePath(cfg.SubmitPath), "{id}", strconv.FormatInt(torrentID, 10))
-	submission, submitLogs, err := colaptSubmit(client, submitURL, cfg, auth, torrentID, revision, input)
+	submission, submitLogs, err := colaptSubmit(client, base, submitURL, cfg, auth, torrentID, revision, input)
 	logs = append(logs, submitLogs...)
 	if err != nil {
 		return publisher.PublishResult{AttemptDetailLog: strings.Join(logs, "\n")}, err
@@ -343,10 +400,127 @@ func colaptFetchTorrent(client *http.Client, base string, cfg colaptConfig, auth
 	return parsed, nil
 }
 
+// colaptLookupExistingTorrent 按 info_hash 查站点上已存在的种子（上传被 409 duplicate 拒绝时用来定位那一条）。
+// 参数/返回：torrentBytes 为本地种子二进制；返回已存在种子 id、匹配方式（info_hash / source_info_hash）与错误。
+// 说明：站点对同一 info_hash 重复上传只回 {"code":"duplicate","upstream_code":"torrent_info_hash_conflict"}，
+// 报文与响应头都不带已存在条目的 id（message 里说的是「见 hint」但实际没给），因此必须自己反查一次
+// POST /api/v1/torrents/hashes（scope read）才能拿到 id → 详情页，把重复上传按「已存在」上报而不是失败。
+func colaptLookupExistingTorrent(client *http.Client, base string, cfg colaptConfig, auth *colaptAuth, torrentBytes []byte) (int64, string, error) {
+	infoHash, err := acquirefetch.TorrentInfoHash(torrentBytes)
+	if err != nil || strings.TrimSpace(infoHash) == "" {
+		return 0, "", fmt.Errorf("计算本地种子 info_hash 失败: %w", err)
+	}
+	path := strings.TrimSpace(cfg.HashesPath)
+	if path == "" {
+		path = "/api/v1/torrents/hashes"
+	}
+	payload := map[string]any{"content_keys": []string{}, "info_hashes": []string{infoHash}}
+	result, err := colaptDoJSON(client, http.MethodPost, strings.TrimRight(base, "/")+auth.resolvePath(path), cfg, auth, payload)
+	if err != nil {
+		return 0, "", err
+	}
+	if result.Status >= 400 {
+		return 0, "", colaptErrorFromResponse(result, "查询已有种子")
+	}
+	parsed := map[string]any{}
+	if err := json.Unmarshal(result.Body, &parsed); err != nil {
+		return 0, "", fmt.Errorf("可乐站已有种子查询响应不是合法 JSON: %s", summarizeResponseBody(string(result.Body)))
+	}
+	matched, _ := parsed["matched"].([]any)
+	for _, item := range matched {
+		row, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		// 只认同一个 info_hash 命中的行：content_key / source_info_hash 命中是同内容不同 source，不是本次重复上传。
+		if !strings.EqualFold(strings.TrimSpace(toStringAny(row["client_hash"], "")), infoHash) {
+			continue
+		}
+		if id := int64FromAny(row["id"], 0); id > 0 {
+			return id, toStringAny(row["via"], "info_hash"), nil
+		}
+	}
+	return 0, "", nil
+}
+
+// colaptLookupMediaCategory 按外链（豆瓣 / IMDb）查站点已建档作品的分类。
+// 参数/返回：input 提供外链；返回作品分类（movie/tv/anime/variety/other）、作品名（仅用于日志）与错误。
+// 说明：站点在提交阶段强制 release.category 与作品分类一致（不一致 → 400 publication.scope_category_mismatch），
+// 而作品分类由站点编辑维护 —— 同一个作品本地按标签推断成 anime、站点却归 movie 时必然被拒，
+// 因此有关联作品时以站点档案为准。查不到（作品没建档 / 没有可见种子）时返回空串，由调用方沿用本地推断。
+func colaptLookupMediaCategory(client *http.Client, base string, cfg colaptConfig, auth *colaptAuth, input publisher.PublishInput) (string, string, error) {
+	query := url.Values{}
+	doubanID := ""
+	if douban := colaptDoubanReference(firstNonEmpty(input.DoubanLink, toStringAny(input.UploadData["douban_link"], ""))); douban != "" {
+		doubanID = colaptTrailingDigits(douban)
+	}
+	imdbID := ""
+	if doubanID == "" {
+		imdbID = colaptIMDbReference(firstNonEmpty(input.IMDbLink, toStringAny(input.UploadData["imdb_link"], "")))
+	}
+	switch {
+	case doubanID != "":
+		query.Set("douban_id", doubanID)
+	case imdbID != "":
+		query.Set("imdb_id", imdbID)
+	default:
+		return "", "", nil
+	}
+	query.Set("page_size", "5")
+
+	path := firstNonEmpty(strings.TrimSpace(cfg.MediaPath), colaptDefaultConfig.MediaPath)
+	endpoint := strings.TrimRight(base, "/") + path + "?" + query.Encode()
+	result, err := colaptDoJSON(client, http.MethodGet, endpoint, cfg, auth, nil)
+	if err != nil {
+		return "", "", err
+	}
+	if result.Status >= 400 {
+		return "", "", colaptErrorFromResponse(result, "查询作品档案")
+	}
+
+	var payload struct {
+		Items []struct {
+			Media map[string]any `json:"media"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(result.Body, &payload); err != nil {
+		return "", "", fmt.Errorf("可乐站作品查询响应不是合法 JSON: %s", summarizeResponseBody(string(result.Body)))
+	}
+	for _, item := range payload.Items {
+		media := item.Media
+		if media == nil {
+			continue
+		}
+		// 双保险：确认返回的就是要查的那一条（过滤器应精确，但别被模糊结果带偏）。
+		if doubanID != "" && toStringAny(media["douban_id"], "") != doubanID {
+			continue
+		}
+		if imdbID != "" && toStringAny(media["imdb_id"], "") != imdbID {
+			continue
+		}
+		category := strings.TrimSpace(toStringAny(media["category"], ""))
+		if !colaptIsValidCategory(category) {
+			continue
+		}
+		return category, toStringAny(media["title"], ""), nil
+	}
+	return "", "", nil
+}
+
+// colaptIsValidCategory 判断站点作品分类是否在枚举内（movie/tv/anime/variety/other）。
+func colaptIsValidCategory(value string) bool {
+	switch value {
+	case "movie", "tv", "anime", "variety", "other":
+		return true
+	}
+	return false
+}
+
 // colaptSubmit 提交种子：先按外链关联作品（media_id），站点没有该作品时改用 new_media 现场建档。
 // 参数/返回：revision 为提交前的乐观锁版本号；返回提交响应、过程日志与错误。
 func colaptSubmit(
 	client *http.Client,
+	base string,
 	url string,
 	cfg colaptConfig,
 	auth *colaptAuth,
@@ -385,6 +559,21 @@ func colaptSubmit(
 			return nil, logs, err
 		}
 	}
+	// 409 state_conflict：站点状态机不允许这次提交（最常见原因是该种子此前已提交成功、已是 published）。
+	// 提交失败但站点上种子确实已经发布时不能报失败，否则上层会一直重试并反复撞同一个错 —— 回读状态再判定。
+	if result.Status == http.StatusConflict && colaptErrorCode(result) == "state_conflict" {
+		if latest, fetchErr := colaptFetchTorrent(client, base, cfg, auth, torrentID); fetchErr == nil {
+			stage := strings.ToLower(strings.TrimSpace(toStringAny(latest["publication_stage"], "")))
+			status := strings.ToLower(strings.TrimSpace(toStringAny(latest["status"], "")))
+			if stage == "published" || status == "approved" {
+				logs = append(logs, fmt.Sprintf(
+					"步骤3 提交被站点拒（state_conflict），但回读状态已是 status=%s publication_stage=%s —— 该种子此前已提交成功，按已发布处理",
+					status, stage,
+				))
+				return latest, logs, nil
+			}
+		}
+	}
 	if result.Status >= 400 {
 		logs = append(logs, fmt.Sprintf("步骤3 提交失败：%s", summarizeResponseBody(string(result.Body))))
 		return nil, logs, colaptErrorFromResponse(result, "提交种子")
@@ -403,10 +592,40 @@ func colaptSubmit(
 	return parsed, logs, nil
 }
 
+// colaptUnknownValue 是历史字典里的「未知」占位值。
+// 可乐站枚举（source/resolution/hdr）没有这一项，未知只能用 null 表达 —— 见 colaptEnumOrNull。
+const colaptUnknownValue = "未知"
+
+// colaptDefaultHDRValue 是 HDR 判不出时的兜底取值。
+// 说明：可乐站「写元数据」阶段接受 hdr=null，但「提交」阶段会把 null 判成
+// 400 technical_required（publication.technical_hdr_unknown，「动态范围不能是未知」），
+// 因此兜底必须是站点枚举内的真实值；SDR 是 8bit 蓝光/压制最常见的形态，误判代价最小。
+const colaptDefaultHDRValue = "SDR"
+
+// 从 MediaInfo/BDInfo 文本里识别 HDR 形态的技术特征。
+var (
+	reColaptHDR10PlusText = regexp.MustCompile(`hdr10\+|smpte[\s_-]?st[\s_-]?2094`)
+	reColaptHLGText       = regexp.MustCompile(`\bhlg\b|arib[\s_-]?std[\s_-]?b67`)
+	reColaptBitDepth10    = regexp.MustCompile(`bit depth\s*:\s*(?:10|12)\b|\b(?:10|12) ?bits\b`)
+)
+
+// colaptEnumOrNull 把枚举值规整成站点接受的形态：空串与「未知」一律变 nil（JSON null）。
+// 参数/返回：value 为字典映射结果；返回可直接放进元数据 map 的值（string 或 nil）。
+// 说明：站点对 source/resolution/hdr 的校验是「枚举或 null」，传 "未知" 会 400 request.field_invalid。
+func colaptEnumOrNull(value string) any {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || trimmed == colaptUnknownValue {
+		return nil
+	}
+	return trimmed
+}
+
 // buildColaptMetadata 把 PTNexus 的发布数据映射成站点元数据字段。
 // 参数/返回：input 为发布输入；返回元数据 map 与映射过程日志（含未命中告警）。
-// 说明：未命中站点字典的维度一律回落「未知」并记录告警，绝不提交站点不认的值。
-func buildColaptMetadata(input publisher.PublishInput, cfg colaptConfig) (map[string]any, []string) {
+// 说明：站点枚举字段（source/resolution/hdr）**只接受固定取值或 null**，没有「未知」这一项
+// （契约 40.20.2 实测：传 "未知" 回 400 request.field_invalid）。因此未命中的维度一律交 null，
+// 绝不提交站点不认的占位值；video_codec 与 audio 是自由文本，但同样用 null 表达「判不出」。
+func buildColaptMetadata(input publisher.PublishInput, cfg colaptConfig, siteCategory string) (map[string]any, []string) {
 	logs := []string{}
 	std := colaptStandardized(input.UploadData)
 	tags := resolveSiteCombinedTags(input.UploadData)
@@ -415,22 +634,43 @@ func buildColaptMetadata(input publisher.PublishInput, cfg colaptConfig) (map[st
 		value, matched := colaptPick(mapping, raw, prefix, fallback)
 		if !matched && strings.TrimSpace(raw) != "" {
 			logs = append(logs, fmt.Sprintf(
-				"⚠️ %s 映射未命中：标准化值 %q 不在 configs/colapt.yaml 对应字典中，已回落 %q。请核对站点选项后补充映射。",
-				label, strings.TrimSpace(raw), value,
+				"⚠️ %s 映射未命中：标准化值 %q 不在 configs/colapt.yaml 对应字典中，已按空值提交。请核对站点选项后补充映射。",
+				label, strings.TrimSpace(raw),
 			))
 		}
 		return value
 	}
 
 	audioLabels := buildColaptAudio(input, std, cfg)
+	source := pick("片源类型", cfg.Medium, toStringAny(std["medium"], ""), "medium.", cfg.Defaults.Medium)
+	resolution := pick("分辨率", cfg.Resolution, toStringAny(std["resolution"], ""), "resolution.", cfg.Defaults.Resolution)
+	codec := pick("视频编码", cfg.VideoCodec, toStringAny(std["video_codec"], ""), "video.", cfg.Defaults.VideoCodec)
+	hdr, hdrKnown := buildColaptHDR(tags, input.MediaInfo, cfg)
+
 	metadata := map[string]any{
 		"release_name": strings.TrimSpace(input.Title),
 		// 站点把「媒介」叫「片源类型」，API 字段是 source。
-		"source":      pick("片源类型", cfg.Medium, toStringAny(std["medium"], ""), "medium.", cfg.Defaults.Medium),
-		"resolution":  pick("分辨率", cfg.Resolution, toStringAny(std["resolution"], ""), "resolution.", cfg.Defaults.Resolution),
-		"video_codec": pick("视频编码", cfg.VideoCodec, toStringAny(std["video_codec"], ""), "video.", cfg.Defaults.VideoCodec),
-		"hdr":         buildColaptHDR(tags, cfg),
-		"audio":       audioLabels,
+		"source":      colaptEnumOrNull(source),
+		"resolution":  colaptEnumOrNull(resolution),
+		"video_codec": colaptEnumOrNull(codec),
+		"hdr":         colaptEnumOrNull(hdr),
+	}
+	if len(audioLabels) > 0 {
+		metadata["audio"] = audioLabels
+	}
+
+	// 判不出来的维度显式告警：source/resolution/video_codec 站点接受 null，但发布后可能需要人工补填。
+	for label, value := range map[string]string{"片源类型": source, "分辨率": resolution, "视频编码": codec} {
+		if colaptEnumOrNull(value) == nil {
+			logs = append(logs, fmt.Sprintf("⚠️ %s 未能判定，已按 null 提交（站点不收「未知」）。", label))
+		}
+	}
+	// HDR 是站点提交阶段的硬性必填（null 会被 400 publication.technical_required 拒），只能给兜底值。
+	if !hdrKnown {
+		logs = append(logs, fmt.Sprintf(
+			"⚠️ HDR 未能判定（标签与 MediaInfo/BDInfo 都没有 HDR/位深线索），已按 %s 提交；若实际是 HDR/10bit，请补标签后重发。",
+			hdr,
+		))
 	}
 
 	if subtitle := strings.TrimSpace(input.Subtitle); subtitle != "" {
@@ -456,12 +696,31 @@ func buildColaptMetadata(input publisher.PublishInput, cfg colaptConfig) (map[st
 	}
 
 	category := buildColaptCategory(input.UploadData, std, tags, cfg)
+	// 站点要求 release.category 必须等于作品（title）分类，不一致回 400 publication.scope_category_mismatch。
+	// 作品分类由站点编辑维护（例：动画电影「歪心狼对阵ACME」在站点归 movie），因此查到档案时以站点为准。
+	if forced := strings.TrimSpace(siteCategory); forced != "" {
+		if forced != category {
+			logs = append(logs, fmt.Sprintf(
+				"站点作品分类为 %s，本地按标签推断为 %s；本站要求两者一致，已按站点作品分类提交。",
+				forced, category,
+			))
+		}
+		category = forced
+	}
 	scope, seasons := buildColaptReleaseScope(input.UploadData, std, tags, category)
 	if scope != nil {
 		metadata["release_scope"] = scope
+	} else if category == "movie" || category == "other" {
+		// 站点契约：movie / other 的 release_scope 必须为 null，季写在 release_seasons。
+		// 这里显式提交 null（而不是省略键）：站点写元数据是合并语义，复用同 info_hash 的旧草稿时
+		// 省略会留着上一次的分类范围（例如 anime + complete），提交阶段就会撞
+		// 400 publication.scope_category_mismatch。
+		metadata["release_scope"] = nil
 	}
 	if seasons != "" {
 		metadata["release_seasons"] = seasons
+	} else if category == "movie" || category == "other" {
+		metadata["release_seasons"] = nil
 	}
 	if scope == nil && strings.TrimSpace(seasons) == "" && (category == "tv" || category == "anime" || category == "variety") {
 		logs = append(logs, fmt.Sprintf(
@@ -619,8 +878,30 @@ func colaptEpisodeNumber(episode string) (int, bool) {
 	return value, true
 }
 
-// buildColaptHDR 由标签组合推断 HDR 类型（站点是单选，Dolby Vision 与 HDR10 系列可组合）。
-func buildColaptHDR(tags map[string]struct{}, cfg colaptConfig) string {
+// buildColaptHDR 判定 HDR 取值，同时回报「是否真的判出来了」。
+// 参数/返回：tags 为合并标签；mediainfo 为 MediaInfo/BDInfo 原文；cfg 为站点字典。
+// 判定顺序：标签的具体项（DV/HDR10+/HDR10/菁彩/HLG）> MediaInfo/BDInfo 技术行 > 标签的泛「HDR」> 兜底默认。
+// 说明：站点提交阶段 hdr 必填（null 会被 400 publication.technical_required 拒），因此绝不返回空串；
+// 返回值第二项为 false 时表示走的是兜底值，调用方需要写告警日志提示人工核对。
+func buildColaptHDR(tags map[string]struct{}, mediainfo string, cfg colaptConfig) (string, bool) {
+	key := colaptHDRKeyFromTags(tags)
+	// 标签只有泛「HDR」时，优先采信 MediaInfo/BDInfo 给出的具体形态（HDR10 / HDR10+ / DV …）。
+	if mediaKey := colaptHDRKeyFromMediaText(mediainfo); mediaKey != "" && (key == "" || key == "hdr") {
+		key = mediaKey
+	}
+	if key != "" {
+		if value := strings.TrimSpace(cfg.HDR[key]); value != "" && value != colaptUnknownValue {
+			return value, true
+		}
+	}
+	if value := strings.TrimSpace(cfg.Defaults.HDR); value != "" && value != colaptUnknownValue {
+		return value, false
+	}
+	return colaptDefaultHDRValue, false
+}
+
+// colaptHDRKeyFromTags 由标签组合推断 HDR 字典键（站点是单选，Dolby Vision 与 HDR10 系列可组合）。
+func colaptHDRKeyFromTags(tags map[string]struct{}) string {
 	dv := hasAnySiteTagLower(tags, "tag.杜比", "tag.dv", "tag.dovi", "杜比", "dovi", "dolbyvision")
 	hdr10plus := hasAnySiteTagLower(tags, "tag.hdr10+", "hdr10+")
 	hdr10 := hasAnySiteTagLower(tags, "tag.hdr10", "hdr10")
@@ -628,32 +909,67 @@ func buildColaptHDR(tags map[string]struct{}, cfg colaptConfig) string {
 	hlg := hasAnySiteTagLower(tags, "tag.hlg", "hlg")
 	hdr := hasAnySiteTagLower(tags, "tag.hdr", "hdr")
 
-	key := ""
 	switch {
 	case dv && hdr10plus:
-		key = "dv+hdr10+"
+		return "dv+hdr10+"
 	case dv && hdr10:
-		key = "dv+hdr10"
+		return "dv+hdr10"
 	case dv:
-		key = "dv"
+		return "dv"
 	case hdr10plus:
-		key = "hdr10+"
+		return "hdr10+"
 	case hdr10:
-		key = "hdr10"
+		return "hdr10"
 	case vivid:
-		key = "vivid"
+		return "vivid"
 	case hlg:
-		key = "hlg"
+		return "hlg"
 	case hdr:
-		key = "hdr"
+		return "hdr"
 	}
-	if key == "" {
-		return cfg.Defaults.HDR
+	return ""
+}
+
+// colaptHDRKeyFromMediaText 从 MediaInfo/BDInfo 报告里识别 HDR 形态。
+// 参数/返回：mediainfo 为报告原文；返回 HDR 字典键，识别不出返回空串。
+// 说明：MediaInfo 写 `HDR format : Dolby Vision, … , HDR10 compatible`、BDInfo 写在视频描述列
+// （`2160p / … / 10 bits / HDR10 / BT.2020`）；两者都没有 HDR 字样时按位深区分 10bit 与 SDR。
+func colaptHDRKeyFromMediaText(mediainfo string) string {
+	lowered := strings.ToLower(strings.TrimSpace(mediainfo))
+	if lowered == "" {
+		return ""
 	}
-	if value := strings.TrimSpace(cfg.HDR[key]); value != "" {
-		return value
+	dv := strings.Contains(lowered, "dolby vision") ||
+		strings.Contains(lowered, "dvhe.") || strings.Contains(lowered, "dovi")
+	hdr10plus := reColaptHDR10PlusText.MatchString(lowered)
+	vivid := strings.Contains(lowered, "hdr vivid") ||
+		strings.Contains(lowered, "hdrvi") || strings.Contains(lowered, "菁彩")
+	hlg := reColaptHLGText.MatchString(lowered)
+	hdr10 := strings.Contains(lowered, "hdr10") ||
+		strings.Contains(lowered, "smpte st 2086") ||
+		strings.Contains(lowered, "mastering display") ||
+		strings.Contains(lowered, "mastering metadata")
+
+	switch {
+	case dv && hdr10plus:
+		return "dv+hdr10+"
+	case dv && hdr10:
+		return "dv+hdr10"
+	case dv:
+		return "dv"
+	case hdr10plus:
+		return "hdr10+"
+	case vivid:
+		return "vivid"
+	case hlg:
+		return "hlg"
+	case hdr10:
+		return "hdr10"
 	}
-	return cfg.Defaults.HDR
+	if reColaptBitDepth10.MatchString(lowered) {
+		return "10bit"
+	}
+	return ""
 }
 
 // buildColaptSubtitles 由标签推断字幕语言码（zh/en/ja，站点最多 4 个）。
@@ -701,10 +1017,14 @@ func buildColaptAudio(input publisher.PublishInput, std map[string]any, cfg cola
 	}
 
 	key := strings.TrimSpace(toStringAny(std["audio_codec"], ""))
-	if label := colaptAudioDisplay(key, cfg); label != "" {
+	if label := colaptAudioDisplay(key, cfg); label != "" && label != colaptUnknownValue {
 		return []string{label}
 	}
-	return []string{cfg.Defaults.Audio}
+	// 判不出音轨就别塞「未知」凑数：返回空 slice，调用方据此不提交 audio 字段。
+	if fallback := strings.TrimSpace(cfg.Defaults.Audio); fallback != "" && fallback != colaptUnknownValue {
+		return []string{fallback}
+	}
+	return nil
 }
 
 // colaptAudioDisplay 把标准化音频编码键（audio.dts_hd_ma）转成站点习惯写法（DTS-HD MA）。
@@ -1139,8 +1459,30 @@ func colaptErrorFromResponse(result colaptHTTPResult, stage string) error {
 		// 凭据被拒：上层会据此尝试换通道（Key → Cookie 会话）。
 		return &authRejection{detail: detail + "（凭据不被站点接受：API Key 需账号先获得「自动发种」资格，网页 Cookie 需包含 reelcore_session）"}
 	default:
-		return fmt.Errorf("%s", detail)
+		// 带上站点 code：调用方需要按 code 分流（例如 upload.torrent_exists 要按「已存在」处理，
+		// 而不是把一次正常的重复上传报成失败）。
+		return &colaptResponseError{code: code, status: result.Status, detail: detail}
 	}
+}
+
+// colaptResponseError 是站点返回 4xx/5xx 时的通用错误，附带站点错误 code 便于上层分流。
+// 说明：Error() 就是原有的展示文案，日志与历史行为保持不变。
+type colaptResponseError struct {
+	code   string
+	status int
+	detail string
+}
+
+// Error 返回可直接展示给用户的错误文案。
+func (e *colaptResponseError) Error() string { return e.detail }
+
+// colaptErrorCodeOf 取错误链里的站点错误 code（非 colaptResponseError 时返回 false）。
+func colaptErrorCodeOf(err error) (string, bool) {
+	var target *colaptResponseError
+	if errors.As(err, &target) {
+		return target.code, true
+	}
+	return "", false
 }
 
 // colaptErrorCode 取站点错误体的 code 字段。

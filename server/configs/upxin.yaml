@@ -1,20 +1,36 @@
-# Upxin站点的配置文件
-# 基于三层解耦模型重构，包含source_parsers和标准化的mappings
+# 好多油（HDU, pt.upxin.net）发种映射配置
+# 抓取来源: https://pt.upxin.net/upload.php（2026-12-13，登录态实测）
+# 表单: action=takeupload.php method=post enctype=multipart/form-data，文件字段 file
+# 关键差异:
+#   - 六个维度 select 无 [N] 后缀（medium_sel/codec_sel/audiocodec_sel/standard_sel/processing_sel/team_sel）
+#   - 无 source_sel；产地走 processing_sel（地区语义），故配置 form_fields.processing
+#   - 无 tags[] / 无独立 checkbox 标签；无 pt_gen / dburl，url 字段是 IMDb 链接
+#   - 无 technical_info 字段：MediaInfo 由 uploader.shouldInlineMediainfo 白名单内联进 descr
+#   - medium_sel 区分 Remux / Remux TV / UHD Remux / UHD Remux TV / Encode TV / WEB-DL TV
+# 匿名: NexusPHP 标准 uplver（anonymous.go 兜底，无需配置）
 
 site_name: "Upxin"
 
+upload_file_field: "file"
+
 # 表单字段定义 - 定义站点上传表单中各字段的标识符
 form_fields:
+  category: "type"
   medium: "medium_sel"
   video_codec: "codec_sel"
   audio_codec: "audiocodec_sel"
   resolution: "standard_sel"
-  team: "team_sel"
   processing: "processing_sel"
-  category: "type"  # 类别字段映射到type参数
+  team: "team_sel"
+  name: "name"
+  small_descr: "small_descr"
+  description: "descr"
+  imdb_url: "url"                 # 站点 url 字段 = IMDb 链接（无 dburl / pt_gen）
 
 # 标准化键映射 - 定义源文本到标准化键的映射规则
-# source_parsers部分：定义如何从原始数据解析出标准化参数
+# ⚠️ 该段同时服务于「upxin 作为源站抓取详情页」：字段键必须是 source_parsers.source_params.<field>，
+#    field 取值限定 type/medium/video_codec/audio_codec/resolution/team/source（extract 层 supportedBasicInfoFields），
+#    写 processing 不会被读取。地区在 HDU 详情页的行名是「处理」，故 source.source_key = "处理"。
 source_parsers:
   source_params:
     type:
@@ -22,14 +38,14 @@ source_parsers:
     medium:
       source_key: "媒介"
     video_codec:
-      source_key: "视频编码"
+      source_key: "编码"
     audio_codec:
       source_key: "音频编码"
     resolution:
       source_key: "分辨率"
     team:
       source_key: "制作组"
-    processing:
+    source:
       source_key: "处理"
 
   # 标准化键映射规则（从原始文本到标准化键）
@@ -52,13 +68,13 @@ source_parsers:
       "HDTV": "medium.hdtv"
       "DVD": "medium.dvd"
       "Remux": "medium.remux"
-      "UHD Remux": "medium.remux"
-      "UHD Remux TV": "medium.remux"
-      "Remux TV": "medium.remux"
+      "Remux TV": "medium.remux_tv"
+      "UHD Remux": "medium.uhd_remux"
+      "UHD Remux TV": "medium.uhd_remux_tv"
       "Encode": "medium.encode"
-      "Encode TV": "medium.encode"
+      "Encode TV": "medium.encode_tv"
       "WEB-DL/WEBRip": "medium.webdl"
-      "WEB-DL/WEBRip TV": "medium.webdl"
+      "WEB-DL/WEBRip TV": "medium.webdl_tv"
       "MiniBD": "medium.minibd"
       "CD": "medium.cd"
       "Track": "medium.track"
@@ -91,6 +107,7 @@ source_parsers:
       "1080p": "resolution.r1080p"
       "1080i": "resolution.r1080i"
       "4K/2160p": "resolution.r2160p"
+      "4320p": "resolution.r4320p"
       "720p": "resolution.r720p"
       "SD": "resolution.sd"
       "iPad": "resolution.ipad"
@@ -100,33 +117,54 @@ source_parsers:
       "HDU": "team.hdu"
       "Other": "team.other"
 
-    processing:
-      "中国": "processing.china"
-      "CN": "processing.china"
-      "大陆": "processing.china"
-      "中国内地": "processing.china"
-      "香港": "processing.hongkong"
-      "HK": "processing.hongkong"
-      "台湾": "processing.taiwan"
-      "TW": "processing.taiwan"
-      "港台": "processing.hongkong_taiwan"
-      "美国": "processing.western"
-      "US": "processing.western"
-      "欧美": "processing.western"
-      "欧洲": "processing.western"
-      "EU": "processing.western"
-      "日本": "processing.japan"
-      "JPN": "processing.japan"
-      "JP": "processing.japan"
-      "韩国": "processing.korea"
-      "KR": "processing.korea"
-      "印度": "processing.india"
-      "IN": "processing.india"
-      "东南亚": "processing.southeast_asia"
-      "SEA": "processing.southeast_asia"
-      "Other": "processing.other"
+    # 地区：HDU 详情页「处理」行与上传页 processing_sel 用同一套 "CN/中国内地" 文本
+    source:
+      "CN/中国内地": "source.china"
+      "中国": "source.china"
+      "CN": "source.china"
+      "大陆": "source.china"
+      "中国内地": "source.china"
+      "HK/TW/港台": "source.hongkong_taiwan"
+      "港台": "source.hongkong_taiwan"
+      "香港": "source.hongkong"
+      "HK": "source.hongkong"
+      "台湾": "source.taiwan"
+      "TW": "source.taiwan"
+      "US/EU/欧美": "source.western"
+      "美国": "source.western"
+      "US": "source.western"
+      "欧美": "source.western"
+      "欧洲": "source.western"
+      "EU": "source.western"
+      "JP/日本": "source.japan"
+      "日本": "source.japan"
+      "JPN": "source.japan"
+      "JP": "source.japan"
+      "KR/韩国": "source.korea"
+      "韩国": "source.korea"
+      "KR": "source.korea"
+      "India/印度": "source.india"
+      "印度": "source.india"
+      "IN": "source.india"
+      "SEA/东南亚": "source.southeast_asia"
+      "东南亚": "source.southeast_asia"
+      "SEA": "source.southeast_asia"
+      "Other": "source.other"
 
 # 参数映射规则 - 定义如何将标准化键映射到站点特定参数
+# 站点真实取值（2026-12-13 抓取）:
+#   type: 401 电影 / 402 电视剧 / 403 综艺 / 404 纪录片 / 405 动画 / 406 音乐MV
+#         407 体育 / 408 无损音乐 / 410 游戏 / 411 其他
+#   medium_sel: 1 Blu-ray / 11 UHD Blu-ray / 5 HDTV / 6 DVD / 3 Remux / 15 UHD Remux
+#               16 UHD Remux TV / 12 Remux TV / 7 Encode / 14 Encode TV / 10 WEB-DL/WEBRip
+#               13 WEB-DL/WEBRip TV / 4 MiniBD / 8 CD / 9 Track（无 Other 项）
+#   codec_sel: 1 H.264 / 14 H.265 / 2 VC-1 / 16 x264 / 3 Xvid / 18 MPEG-2 / 5 Other
+#   audiocodec_sel: 16 DTS:X / 1 DTS-HDMA / 3 TrueHD / 11 LPCM / 4 DTS / 2 AC3-EAC3
+#                   6 AAC / 7 FLAC / 10 APE / 17 WAV / 18 MPEG / 13 Other
+#   standard_sel: 1 1080p / 2 1080i / 5 4K2160p / 3 720p / 4 SD / 6 iPad（无 Other 项）
+#   processing_sel: 1 CN中国内地 / 2 US-EU欧美 / 3 HK-TW港台 / 4 JP日本 / 5 KR韩国
+#                   6 India印度 / 7 Other / 8 SEA东南亚
+#   team_sel: 2 HDU / 5 Other
 mappings:
   type:
     "category.movie": "401"
@@ -135,23 +173,31 @@ mappings:
     "category.documentaries": "404"
     "category.animation": "405"
     "category.mv": "406"
+    "category.music_video": "406"
     "category.sports": "407"
     "category.music": "408"
     "category.game": "410"
     "category.other": "411"
     "default": "411"
 
+  # 站点无 Other 媒介：未知媒介就近落 Encode(7)，避免提交 0（请选择）被站点判为未选
   medium:
     "medium.bluray": "1"
+    "medium.bluray_diy": "1"
     "medium.uhd_bluray": "11"
+    "medium.uhd_diy": "11"
     "medium.hdtv": "5"
     "medium.dvd": "6"
+    "medium.dvdr": "6"
     "medium.remux": "3"
-    "medium.uhd_remux": "15"
-    "medium.uhd_remux_tv": "16"
+    "medium.bluray_remux": "3"
     "medium.remux_tv": "12"
+    "medium.uhd_remux": "15"
+    "medium.uhd_bluray_remux": "15"
+    "medium.uhd_remux_tv": "16"
     "medium.encode": "7"
     "medium.encode_tv": "14"
+    "medium.bdrip": "7"
     "medium.webdl": "10"
     "medium.webrip": "10"
     "medium.webdl_tv": "13"
@@ -159,12 +205,14 @@ mappings:
     "medium.minibd": "4"
     "medium.cd": "8"
     "medium.track": "9"
-    "medium.other": "0"
-    "default": "0"
+    "medium.other": "7"
+    "default": "7"
 
   video_codec:
     "video.h264": "1"
+    "video.avc": "1"
     "video.h265": "14"
+    "video.hevc": "14"
     "video.x264": "16"
     "video.vc1": "2"
     "video.xvid": "3"
@@ -176,11 +224,15 @@ mappings:
   audio_codec:
     "audio.dtsx": "16"
     "audio.dts_hd_ma": "1"
+    "audio.dts_hd": "1"
     "audio.truehd": "3"
+    "audio.truehd_atmos": "3"
     "audio.lpcm": "11"
     "audio.dts": "4"
     "audio.ac3": "2"
+    "audio.eac3": "2"
     "audio.ddp": "2"
+    "audio.ddp_atmos": "2"
     "audio.aac": "6"
     "audio.flac": "7"
     "audio.ape": "10"
@@ -190,6 +242,7 @@ mappings:
     "audio.other": "13"
     "default": "13"
 
+  # 站点无 Other 分辨率：未知分辨率回落 1080p（0=请选择会让站点判为未选）
   resolution:
     "resolution.r4320p": "5"
     "resolution.r2160p": "5"
@@ -198,21 +251,33 @@ mappings:
     "resolution.r720p": "3"
     "resolution.sd": "4"
     "resolution.ipad": "6"
-    "resolution.other": "0"
-    "default": "0"
+    "resolution.other": "1"
+    "default": "1"
 
   team:
     "team.hdu": "2"
     "team.other": "5"
     "default": "5"
 
+  # processing_sel 是地区语义 → 键必须用标准化地区值 source.*（不是 processing.*）
   processing:
-    "processing.china": "1"
-    "processing.hongkong_taiwan": "3"
-    "processing.western": "2"
-    "processing.japan": "4"
-    "processing.korea": "5"
-    "processing.india": "6"
-    "processing.southeast_asia": "8"
-    "processing.other": "7"
+    "source.china": "1"
+    "source.hongkong": "3"
+    "source.taiwan": "3"
+    "source.hongkong_taiwan": "3"
+    "source.macau": "3"
+    "source.western": "2"
+    "source.europe": "2"
+    "source.uk": "2"
+    "source.usa": "2"
+    "source.canada": "2"
+    "source.australia": "2"
+    "source.japan": "4"
+    "source.korea": "5"
+    "source.india": "6"
+    "source.southeast_asia": "8"
+    "source.singapore": "8"
+    "source.malaysia": "8"
+    "source.thailand": "8"
+    "source.other": "7"
     "default": "7"
