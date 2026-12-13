@@ -1,0 +1,77 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+    <meta charset="utf-8" />
+    <meta name="generator" content="NexusPHP" />
+    <title>baozi :: 签到 @baozi - Powered by NexusPHP</title>
+</head>
+
+<body>
+    <!-- 本文件是 p.t-baozi.cc/attendance.php 已签到状态的裁剪样本（保留结构，数值已脱敏），
+         用来回归「定制皮肤下的签到判定」：文案命中成功、页面上的 AI 助手表单不能被当成签到表单。 -->
+    <div class="userbar">
+        <span class="userbar__bonus is-long">
+            <span class="userbar__bonus-label">魔力值：</span>
+            <a class="userbar__bonus-value" href="mybonus.php">1,234,567.8</a>
+            <a class="userbar__bonus-hint userbar__bonus-hint--attended" href="attendance.php">[签到已得100, 补签卡: 9653]</a>
+        </span>
+    </div>
+    <main>
+        <div class="attendance-page">
+            <header class="attendance-hero">
+                <span class="attendance-hero__icon" aria-hidden="true">签</span>
+                <div class="attendance-hero__copy">
+                    <span>签到成功</span>
+                    <h1>签到</h1>
+                    <p>这是您的第 <b>391</b> 次签到，已连续签到 <b>390</b> 天，本次签到获得 <b>100</b> 个魔力值。点击白色背景的圆点进行补签。你目前拥有补签卡 <b>9653</b> 张。</p>
+                </div>
+                <div class="attendance-hero__ranking">今日签到排名：<b>1019</b> / <b>1022</b></div>
+            </header>
+            <section class="attendance-stats" aria-label="签到概览">
+                <article><span>累计签到</span><strong>391</strong><small>天</small></article>
+                <article><span>连续签到</span><strong>390</strong><small>天</small></article>
+                <article><span>本次奖励</span><strong>100</strong><small>魔力</small></article>
+                <article><span>补签卡</span><strong>9,653</strong><small>张</small></article>
+            </section>
+            <div class="attendance-layout">
+                <section class="attendance-calendar-panel" aria-labelledby="attendance-calendar-title">
+                    <header>
+                        <div><span>签到日历</span>
+                            <h2 id="attendance-calendar-title">本月记录</h2>
+                        </div>
+                        <p>橙色日期代表已签到，可补签日期会显示圆点提示。</p>
+                    </header>
+                    <div id="calendar"></div>
+                </section>
+                <aside class="attendance-rules-panel" aria-labelledby="attendance-rules-title">
+                    <header><span aria-hidden="true">✦</span>
+                        <div><small>奖励说明</small>
+                            <h2 id="attendance-rules-title">签到规则</h2>
+                        </div>
+                    </header>
+                    <ol class="attendance-rules">
+                        <li><span>01</span>
+                            <p>首次签到获得 100 个魔力值。</p>
+                        </li>
+                        <li><span>02</span>
+                            <p>每次连续签到可额外获得 100 个魔力值，直到 3000 封顶。</p>
+                        </li>
+                    </ol>
+                </aside>
+            </div>
+        </div>
+    </main>
+    <!-- 站点自带的 AI 助手输入框：全站注入，type=submit 但没有「签到」语义，不能被当成签到表单。 -->
+    <form class="baozi-ai-pet__composer">
+        <label class="baozi-ai-pet__sr-only" for="baozi-ai-pet-question">向包小答提问</label>
+        <textarea id="baozi-ai-pet-question" rows="1" maxlength="1000" placeholder="输入站点规则或常见问题…"></textarea>
+        <button type="submit" aria-label="发送问题">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M3.5 4.4 21 12 3.5 19.6l1.2-6.1L14 12l-9.3-1.5-1.2-6.1Z" />
+            </svg>
+        </button>
+    </form>
+</body>
+
+</html>

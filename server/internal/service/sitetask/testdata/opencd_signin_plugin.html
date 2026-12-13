@@ -1,0 +1,36 @@
+<form enctype="multipart/form-data" action="plugin_sign-in.php?cmd=signin" method="post" id="frmSignin" ><input type="hidden" name="csrf_token" value="0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" />
+<table>
+	<tr>
+		<td style="background-color:#fff;padding:2px;">
+			<input type="hidden" name="imagehash" value="0e17fcb68ae2ed7c357662b6f42d169a"/>
+			<img src="image.php?action=regimage&imagehash=0e17fcb68ae2ed7c357662b6f42d169a" border="0"/>
+			<!--<div style="width:320px;height:130px;">$recaptcha$</div>-->
+			<div>
+				<input type="text" autocomplete="off" style="width:60px; border: 1px solid gray;" id="imagestring" name="imagestring" value=""/>
+				<span style="font-size:12px;display:none;">请输入两个单词，中间使用一个空格</span>
+				<button id="ok" style="padding:2px;" msg="" onclick="javascript:do_signin(this);return false;">签到</button>
+				<button style="padding:2px;" onclick="javascript:jQuery(parent.window.document.body).find('#i_signin').remove();return false;">算了</button>
+			</div>
+		</td>
+	</tr>
+</table>
+</form>
+<script type="text/javascript" src="jquery-1.8.3.min.js"></script>
+<script type="text/javascript">
+jQuery(function(){
+	jQuery("#imagestring").focus();
+});
+// 签到
+function do_signin(source)
+{
+
+	if (jQuery("#imagestring").val()=="")
+	{
+		alert("请输入验证码");
+		jQuery("#imagestring").select();
+		return false;
+	}
+	var form = jQuery("#frmSignin");
+	parent.do_signin(form);
+}
+</script>

@@ -22,6 +22,10 @@ import (
 //   - 站点是否可签到完全由静态清单决定（signinSpecFor）：清单里有 = attendance，没有 = none；
 //   - 执行时打开清单里的页面，解析表单/链接后提交；AJAX / API 型站点按清单里的
 //     Method / Body / Headers 直接请求（见 buildSpecSigninAction）；
+//   - 签名接口型（先取页面参数再提交）走 signin_signature.go；
+//   - NexusPHP 的 attendance.php 走 signin_nexusphp.go 的专用链路：它能「GET 即签到」、
+//     可能带图片验证码（signin_captcha.go 识别）、且「刚签成」与「今天已签」同一个页面，
+//     通用解析在这三点上都会判错，所以先分流；
 //   - 结果（今日已签 / 签到成功 / 失败原因 / 上次签到时间）写进 site_task_states，
 //     并同步一份到 site_signin_caps 作为审计记录；
 //   - 未配置签到页的站点一律 skip，不记 fail —— 那本来就不该有签到。
@@ -766,13 +770,29 @@ func (s *Service) signinOnce(ctx context.Context, target siteTarget, base string
 		return s.signinByPageSignature(ctx, target, spec)
 	}
 	// 2) 页面模式：先打开签到页，已签就直接跳过，否则按页面里的表单/链接提交。
-	pageProbe, err := loadSigninPage(ctx, target, spec)
+	page, err := fetchSigninPage(ctx, target, spec)
 	if err != nil {
 		probe.Status = signinStatusUnsigned
 		probe.Message = truncateRunes(err.Error(), 200)
 		s.saveSigninState(target, probe, "", "fail")
 		return "fail", err.Error()
 	}
+	// 2.4) NexusPHP 老版插件签到（plugin_sign-in.php，皇后那套）先分流：
+	// 它返回 JSON、必须带 csrf_token、验证码仍是 imagehash/imagestring，
+	// 通用表单提交会把 JSON 当纯文本，判成「签到结果无法确认」。
+	if isSigninPluginPage(spec.URL, page) {
+		return s.signinSigninPlugin(ctx, target, spec, strings.TrimSpace(spec.URL), page)
+	}
+	// 2.5) NexusPHP 的 attendance.php 单独一条链路（signin_nexusphp.go）：
+	// 它能「GET 即签到」、可能带图片验证码、且「刚签成」与「今天已签」渲染同一页，
+	// 通用解析在这三点上都会判错，所以先分流。
+	if isNexusPHPAttendancePage(spec.URL, page) {
+		return s.signinNexusPHP(ctx, target, spec, strings.TrimSpace(spec.URL), page)
+	}
+	pageProbe := parseSigninPage(spec.URL, page)
+	pageProbe.Support = signinSupportAttendance
+	pageProbe.Path = signinSpecPath(spec)
+	pageProbe.PageURL = strings.TrimSpace(spec.URL)
 	if pageProbe.Status == signinStatusSigned {
 		s.saveSigninState(target, pageProbe, "", "skip")
 		return "skip", "今日已签到"
@@ -810,20 +830,9 @@ func (s *Service) finishSignin(ctx context.Context, target siteTarget, probe sig
 // 副作用：向站点发起 1 次 GET。
 func loadSigninPage(ctx context.Context, target siteTarget, spec signinTargetSpec) (signinProbe, error) {
 	pageURL := strings.TrimSpace(spec.URL)
-	headers := map[string]string{
-		"Cookie": target.Cookie,
-		"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-	}
-	body, status, err := doTaskRequest(ctx, http.MethodGet, pageURL, headers, "")
+	text, err := fetchSigninPage(ctx, target, spec)
 	if err != nil {
 		return signinProbe{}, err
-	}
-	if status < 200 || status >= 300 {
-		return signinProbe{}, fmt.Errorf("签到页返回 HTTP %d：%s", status, snippet(string(body)))
-	}
-	text := string(body)
-	if isLoginPage(text) {
-		return signinProbe{}, fmt.Errorf("登录态已失效（签到页返回登录页）")
 	}
 	probe := parseSigninPage(pageURL, text)
 	// 页面解析不出入口时也保留「已配置签到页」的能力：能力由清单决定，不因一次解析失败降级。
@@ -831,6 +840,42 @@ func loadSigninPage(ctx context.Context, target siteTarget, spec signinTargetSpe
 	probe.Path = signinSpecPath(spec)
 	probe.PageURL = pageURL
 	return probe, nil
+}
+
+// fetchSigninPage 打开签到页并返回原始 HTML。
+//
+// 为什么单独抽出来：解析层有两条（通用 parseSigninPage / NexusPHP 专用），
+// 后者要自己看原始 HTML（找 imagehash、找验证码图片），不能只拿解析后的 probe。
+//
+// 参数/返回：target 提供 Cookie，spec 提供地址；返回页面 HTML。
+// 失败场景：网络失败、HTTP 非 2xx、返回登录页。
+// 副作用：向站点发起 1 次 GET。
+func fetchSigninPage(ctx context.Context, target siteTarget, spec signinTargetSpec) (string, error) {
+	return fetchSigninPageURL(ctx, target, strings.TrimSpace(spec.URL))
+}
+
+// fetchSigninPageURL 打开任意签到相关地址并返回 HTML（同一个站可能要先看首页再看插件页）。
+//
+// 参数/返回：target 提供 Cookie，pageURL 为完整地址；返回页面 HTML。
+// 失败场景：网络失败、HTTP 非 2xx、返回登录页。
+// 副作用：向站点发起 1 次 GET。
+func fetchSigninPageURL(ctx context.Context, target siteTarget, pageURL string) (string, error) {
+	headers := map[string]string{
+		"Cookie": target.Cookie,
+		"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+	}
+	body, status, err := doTaskRequest(ctx, http.MethodGet, pageURL, headers, "")
+	if err != nil {
+		return "", err
+	}
+	if status < 200 || status >= 300 {
+		return "", fmt.Errorf("签到页返回 HTTP %d：%s", status, snippet(string(body)))
+	}
+	text := string(body)
+	if isLoginPage(text) {
+		return "", fmt.Errorf("登录态已失效（签到页返回登录页）")
+	}
+	return text, nil
 }
 
 // buildSpecSigninAction 按静态清单构造请求（AJAX / API 型站点）。

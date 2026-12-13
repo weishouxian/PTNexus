@@ -16,7 +16,8 @@ import (
 //   - 表里没有 = 不参与签到（none），前端不展示、也不允许建签到计划。
 //
 // 新增站点：在 signinTargetSpecs 里按站点代码补一条即可。绝大多数 NexusPHP 站点
-// 只填 URL；特殊站点再按需补 Method / Body / Headers / TokenFromCredential，
+// 只填 URL（attendance.php 的执行细节由 signin_nexusphp.go 负责，含图片验证码）；
+// 特殊站点再按需补 Method / Body / Headers / TokenFromCredential，
 // 「先取页面签名参数再提交」的站点（TTG）补 SignURL / SignFields / SignedMarkRegex。
 
 // signinTargetSpec 描述一个站点的签到入口。
@@ -88,6 +89,13 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 	"52pt": {URL: "https://52pt.site/bakatestfinal.php"},
 	// 星陨阁：站点代码是 xingyunge，域名是 xingyungept.org。
 	"xingyunge": {URL: "https://pt.xingyungept.org/attendance.php"},
+	// 包子：Laravel 版 NexusPHP（c_secure_pass 会话），签到验证码默认关，
+	// 打开 attendance.php 这一下就把签到做完（attendance.php:49），皮肤是定制皮肤但结构同源。
+	"baozi": {URL: "https://p.t-baozi.cc/attendance.php"},
+	// 皇后：签到是 plugin_sign-in.php 弹框（首页右上角「簽到」按钮），要 csrf_token + 图片验证码，
+	// 返回 JSON。URL 指首页是有意的 —— 首页「簽到」变「查看簽到記錄」就说明今天签过了，
+	// 已签的那天只要 1 个请求，不用白跑一轮验证码识别（见 signin_signinplugin.go）。
+	"opencd": {URL: "https://open.cd/index.php", Note: "签到在 plugin_sign-in.php 弹框，先看首页按钮状态"},
 
 	// ── 非标准页面 ──
 	// 猪猪：签到在日历页上，交给页面解析（按钮/表单文案「签到」）。
