@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta name="generator" content="NexusPHP"/>
+<title>OurBits :: 签到 - Powered by NexusPHP</title>
+<script type="text/javascript" src="/lib/jquery/jquery.min.js"></script>
+</head>
+<body>
+<!-- 样本来源：https://ourbits.club/attendance.php（未签到状态，已去掉个人头部信息）。
+     这个站把签到表单换成了 Cloudflare Turnstile：表单里没有 imagehash/imagestring，
+     只有一个 cf-turnstile 组件，验证通过后 TurnstileCallback 自动提交表单。 -->
+<h2 align="left">签到</h2>
+<table width="100%" border="1" cellspacing="0" cellpadding="10"><tr><td class="text">
+<form method="POST" id="attendance">
+        <span id="captcha_note">请耐心等待签到验证程序加载.....</span><br>
+        <div class="cf-turnstile" data-sitekey="0x4AAAAAAADWQPwY98KpMVND" data-callback="TurnstileCallback"></div>
+        <script>
+            function TurnstileCallback() {
+                $('form#attendance').submit();
+            };
+            setTimeout(function () {
+                $('#captcha_note').text('如验证程序长时间未加载完成，请将 challenges.cloudflare.com 加入代理规则后重试。');
+            }, 5e3)
+        </script>
+    </form>
+</td></tr></table>
+<ul><li>首次签到获得 10 个魔力值。</li><li>每次签到可额外获得 1 个魔力值，直到 100 封顶。</li><li><ol><li>连续签到 10 天后，每次签到额外获得 5 魔力值（不累计）。</li><li>连续签到 20 天后，每次签到额外获得 20 魔力值（不累计）。</li><li>连续签到 30 天后，每次签到额外获得 40 魔力值（不累计）。</li></ol></li></ul>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js"></script>
+</body>
+</html>

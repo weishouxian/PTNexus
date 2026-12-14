@@ -66,6 +66,9 @@ var (
 	nexusPHPSuccessPattern = regexp.MustCompile(`第\s*[0-9,]+\s*次签到`)
 	// nexusPHPCaptchaErrorKeywords 是验证码没过时站点吐的文案（check_code 走 stderr）。
 	nexusPHPCaptchaErrorKeywords = []string{"安全码", "验证码", "image code", "captcha"}
+	// nexusPHPTurnstileSiteKeyPattern 抓 Turnstile 组件的 data-sitekey。
+	// 实测 OurBits 的写法：<div class="cf-turnstile" data-sitekey="0x4AAAAAAAD..." data-callback="...">
+	nexusPHPTurnstileSiteKeyPattern = regexp.MustCompile(`(?i)data-sitekey="([^"]+)"`)
 )
 
 // nexusPHPAttendancePage 是一个 NexusPHP 签到页的解析结果。
@@ -82,6 +85,12 @@ type nexusPHPAttendancePage struct {
 	// CaptchaHash / CaptchaURL 是图形验证码的标识与图片地址；没有验证码时为空。
 	CaptchaHash string
 	CaptchaURL  string
+	// Turnstile 表示页面上挂的是 Cloudflare Turnstile 人机验证（而不是图片验证码）。
+	// 这种表单服务端提交不了：站点会把 cf-turnstile-response 拿去 challenges.cloudflare.com
+	// 做 siteverify，token 只能由真实浏览器执行 CF 的 JS 换出来。
+	Turnstile bool
+	// TurnstileSiteKey 是 data-sitekey（排查用：能直接确认站点用的是哪个 CF 站点密钥）。
+	TurnstileSiteKey string
 }
 
 // isNexusPHPSuccessText 判断一段纯文本是不是「签到成功」页。
@@ -125,6 +134,7 @@ func parseNexusPHPAttendance(pageURL, page string) nexusPHPAttendancePage {
 	text := normalizeText(stripHTMLTags(page))
 	result.Signed = hasAnyKeyword(text, nexusPHPSignedKeywords)
 	result.Succeeded = isNexusPHPSuccessText(text)
+	result.Turnstile, result.TurnstileSiteKey = detectNexusPHPTurnstile(page)
 	root, err := xhtml.Parse(strings.NewReader(page))
 	if err != nil {
 		return result
@@ -155,8 +165,31 @@ func parseNexusPHPAttendance(pageURL, page string) nexusPHPAttendancePage {
 	return result
 }
 
-// looksLikeNexusPHPAttendanceForm 判断一个 form 是不是签到表单。
+// detectNexusPHPTurnstile 判断签到页上挂的是不是 Cloudflare Turnstile 人机验证。
 //
+// 判据取「组件 class=cf-turnstile」或「引了 challenges.cloudflare.com 的 turnstile 脚本」
+// 或「表单字段 cf-turnstile-response」——三者出现任一即认定是 Turnstile 形态。
+// 这三个特征都来自 Wing/driver 的标准输出，站点换皮肤不会改；只有换掉验证方案才会消失，
+// 那时会自然回到图片验证码或直接提交的链路。
+//
+// 参数/返回：page 为原始 HTML；返回是否命中与 data-sitekey（取不到时为空）。
+// 失败场景：无（纯字符串判定）。
+// 副作用：无。
+func detectNexusPHPTurnstile(page string) (bool, string) {
+	lower := strings.ToLower(page)
+	hit := strings.Contains(lower, "cf-turnstile") ||
+		strings.Contains(lower, "challenges.cloudflare.com/turnstile")
+	if !hit {
+		return false, ""
+	}
+	siteKey := ""
+	if match := nexusPHPTurnstileSiteKeyPattern.FindStringSubmatch(page); len(match) > 1 {
+		siteKey = strings.TrimSpace(match[1])
+	}
+	return true, siteKey
+}
+
+// looksLikeNexusPHPAttendanceForm 判断一个 form 是不是签到表单。
 // 优先认字段：NexusPHP 签到表单哪怕没有按钮文案（英文皮肤写 Check in），
 // 也一定带 imagehash/imagestring 隐藏域。没有验证码的站则退回看按钮文案与 action。
 func looksLikeNexusPHPAttendanceForm(form *xhtml.Node, values url.Values) bool {
@@ -274,6 +307,12 @@ func (s *Service) signinNexusPHP(ctx context.Context, target siteTarget, spec si
 			return succeed("签到成功")
 		}
 		return skip("今日已签到")
+	}
+	// Cloudflare Turnstile 挡在表单前：站点会把 cf-turnstile-response 交回 CF 做 siteverify，
+	// 而那个 token 只能由真实浏览器执行 CF 的 JS 换出来 —— 服务端无论怎么拼请求都拿不到。
+	// 这里不再当成失败反复重试，而是标成「需浏览器代签」，交给浏览器扩展去点。
+	if state.Turnstile {
+		return s.signinNeedsBrowser(target, probe, pageURL, state.TurnstileSiteKey)
 	}
 	if !state.HasForm {
 		return fail("签到页上没有识别到签到表单")

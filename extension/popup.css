@@ -109,6 +109,12 @@ button.primary {
   color: #ffffff;
 }
 
+button.secondary {
+  background: #f3f4f6;
+  border-color: #d1d5db;
+  color: #111827;
+}
+
 button:active:not(:disabled) {
   transform: translateY(1px);
 }

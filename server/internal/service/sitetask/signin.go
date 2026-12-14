@@ -87,6 +87,11 @@ type signinProbe struct {
 	PageURL string
 	Message string
 	Action  *signinAction
+	// BrowserRequired 表示这一次签到撞上了「必须真实浏览器」的人机验证
+	// （Cloudflare Turnstile 等），服务端拿不到 token，需要浏览器扩展代签。
+	// 它不是失败：站点没拒绝我们，只是这道关服务端过不去。写进 site_signin_caps
+	// 供扩展拉取代签清单，签成后自动清零。
+	BrowserRequired bool
 }
 
 // SigninSnapshot 是给前端看的签到快照（挂在「站点任务」每一行上）。
@@ -723,6 +728,9 @@ func (s *Service) saveSigninCap(target siteTarget, probe signinProbe, signedAt, 
 	cap.Message = truncateRunes(probe.Message, 480)
 	cap.CheckedAt = formatTaskTime(time.Now())
 	cap.ProbeCount++
+	// 只要这一轮给了结论就重写浏览器代签标记：签成/已签/普通失败都要把它清掉，
+	// 否则站点换了验证方式之后这一列会永远挂着 true，扩展每天白开一次标签页。
+	cap.BrowserRequired = probe.BrowserRequired
 	if outcome != "" {
 		cap.LastResult = outcome
 	}

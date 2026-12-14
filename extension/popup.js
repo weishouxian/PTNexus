@@ -11,6 +11,7 @@ const els = {
   password: null,
   rememberPassword: null,
   syncBtn: null,
+  browserSigninBtn: null,
   status: null,
 };
 
@@ -26,11 +27,50 @@ function bindElements() {
   els.password = document.getElementById("password");
   els.rememberPassword = document.getElementById("rememberPassword");
   els.syncBtn = document.getElementById("syncBtn");
+  els.browserSigninBtn = document.getElementById("browserSigninBtn");
   els.status = document.getElementById("status");
 }
 
 function bindEvents() {
   els.syncBtn.addEventListener("click", onSync);
+  els.browserSigninBtn.addEventListener("click", onBrowserSignin);
+}
+
+// onBrowserSignin 让后台脚本立刻跑一次代签流程（后台脚本负责开标签、等待、回报）。
+//
+// 参数/返回：无；结果通过状态行展示。
+// 失败场景：后台未回复/配置缺失时给出提示。
+// 副作用：会在浏览器里打开（随后关闭）目标站点的签到页。
+async function onBrowserSignin() {
+  setBusy(true);
+  setStatus("正在让浏览器代签...", "info");
+  try {
+    // 与「同步」不同，代签要用后台已保存的配置：先把当前表单值落盘，
+    // 否则用户在表单里改了地址/密码但没点同步时，后台读到的还是旧配置。
+    const config = readConfigFromForm({ requirePassword: false });
+    await persistConfig(config);
+    refreshConfigApiBaseUrl(config);
+
+    const response = await chrome.runtime.sendMessage({ type: "browser-signin-now" });
+    if (!response || response.success === false) {
+      setStatus(`代签失败：${(response && response.message) || "后台未响应"}`, "error");
+      return;
+    }
+    const result = response.result || {};
+    if (result.error) {
+      setStatus(`代签失败：${result.error}`, "error");
+      return;
+    }
+    if (result.skipped) {
+      setStatus(`没有需要代签的站点（${result.skipped}）`, "warning");
+      return;
+    }
+    setStatus(`已打开 ${result.opened || 0} 个签到页，约 ${40} 秒后由服务端复查结果`, "success");
+  } catch (error) {
+    setStatus(`代签失败：${error.message || error}`, "error");
+  } finally {
+    setBusy(false);
+  }
 }
 
 async function onSync() {
@@ -719,6 +759,9 @@ function showApiFallbackNotice(fallbackApiBaseUrl) {
 
 function setBusy(busy) {
   els.syncBtn.disabled = busy;
+  if (els.browserSigninBtn) {
+    els.browserSigninBtn.disabled = busy;
+  }
 }
 
 function setStatus(message, level) {

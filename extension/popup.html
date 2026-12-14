@@ -40,7 +40,14 @@
 
       <div class="actions">
         <button id="syncBtn" type="button" class="primary">同步</button>
+        <button id="browserSigninBtn" type="button" class="secondary">浏览器代签</button>
       </div>
+
+      <p class="hint secondary-hint">
+        我堡这类站点的签到挂的是 Cloudflare Turnstile，服务端签不了。
+        「浏览器代签」会在后台标签打开它的签到页，页面自己过验证并提交，随后由服务端复查结果；
+        扩展也会每 2 小时自动看一次有没有待代签的站点（需要勾选“记住密码”或刚同步过）。
+      </p>
 
       <div id="status" class="status"></div>
     </main>

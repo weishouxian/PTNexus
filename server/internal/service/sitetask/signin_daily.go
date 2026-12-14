@@ -412,6 +412,11 @@ func buildSigninDaySummary(date string, states []repository.SiteTaskState, logs 
 				brief.Status = "failed"
 				brief.Message = firstNonEmptyText(entry.Message, "签到失败")
 				brief.At = entry.CreatedAt
+			case entry.Status == "browser":
+				// 不是失败：站点没拒绝，只是 Turnstile 这类验证服务端过不去，已交给浏览器扩展。
+				brief.Status = "pending"
+				brief.Message = firstNonEmptyText(entry.Message, "需浏览器代签")
+				brief.At = entry.CreatedAt
 			case strings.Contains(entry.Message, "已签"):
 				// 站点自己就显示今天签过了：对用户来说和签成功一样，不该算失败。
 				brief.Status = "signed"

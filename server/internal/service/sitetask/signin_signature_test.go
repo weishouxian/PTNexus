@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -15,6 +16,22 @@ import (
 //
 // 为什么重点测这里：signed_token 每次打开页面都会变，写死/取错都会让签到天天失败；
 // 而失败时页面只会显示一句笼统的「签到未生效」，排查成本很高。
+
+// withFastSigninRetry 把回读与整轮重试的等待时间清零。
+//
+// 参数/返回：t 用于注册清理；无返回值。
+// 副作用：临时改写包级等待参数，测试结束（t.Cleanup）恢复。
+func withFastSigninRetry(t *testing.T) {
+	t.Helper()
+	confirmOld := signinSignatureConfirmDelay
+	retryOld := signinSignatureRetryDelay
+	signinSignatureConfirmDelay = 0
+	signinSignatureRetryDelay = 0
+	t.Cleanup(func() {
+		signinSignatureConfirmDelay = confirmOld
+		signinSignatureRetryDelay = retryOld
+	})
+}
 
 // ttgHomePage 拼一个 TTG 风格的首页片段：页脚状态块 + 首页 JS 里的签名参数。
 func ttgHomePage(signed bool) string {
@@ -97,6 +114,7 @@ func TestSigninSignaturePageSigned(t *testing.T) {
 
 // TestSigninByPageSignatureFlow 跑完整链路：取页面 → 提交 → 回读确认 → 落库。
 func TestSigninByPageSignatureFlow(t *testing.T) {
+	withFastSigninRetry(t)
 	signed := false
 	var gotForm url.Values
 	mux := http.NewServeMux()
@@ -164,6 +182,7 @@ func TestSigninByPageSignatureFlow(t *testing.T) {
 
 // TestSigninByPageSignatureAlreadySignedReply 验证接口回「今天已签到过」时按跳过处理。
 func TestSigninByPageSignatureAlreadySignedReply(t *testing.T) {
+	withFastSigninRetry(t)
 	mux := http.NewServeMux()
 	// 页面状态块始终显示未签到（站点有时状态没刷新），但接口明确回「已签到过」。
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
@@ -197,8 +216,9 @@ func TestSigninByPageSignatureAlreadySignedReply(t *testing.T) {
 	}
 }
 
-// TestSigninByPageSignatureNotEffective 验证提交后状态没变时记失败，而不是凭文案记成功。
+// TestSigninByPageSignatureNotEffective 验证提交后状态一直没变时记失败，而不是凭文案记成功。
 func TestSigninByPageSignatureNotEffective(t *testing.T) {
+	withFastSigninRetry(t)
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/signed.php" {
@@ -224,5 +244,98 @@ func TestSigninByPageSignatureNotEffective(t *testing.T) {
 	}
 	if !strings.Contains(message, "签到未生效") {
 		t.Fatalf("失败文案应点明没生效，实际 %q", message)
+	}
+}
+
+// TestSigninByPageSignatureEmptyReplyThenEffective 复现 2026-12-14 线上 TTG 的误判：
+// 接口返回 HTTP 200 空响应（签到其实已落库），但紧接着第一次回读拿到的还是
+// 「未签到」的旧渲染。旧实现读一次就判 fail，把当天已经签成记成失败。
+//
+// 期望：多次回读等到状态变化 → success；且不能因为回读没读到就重复提交。
+func TestSigninByPageSignatureEmptyReplyThenEffective(t *testing.T) {
+	withFastSigninRetry(t)
+	var pageHits int32
+	var postHits int32
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/signed.php" {
+			atomic.AddInt32(&postHits, 1)
+			// 空响应：站点签到写库了，只是不回任何文案。
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		hit := atomic.AddInt32(&pageHits, 1)
+		// 第 1 次取参数时未签；第 2 次回读仍是旧渲染；第 3 次才变成已签到。
+		fmt.Fprint(w, ttgHomePage(hit >= 3))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	service, capRepo := newSigninCapTestService(t)
+	target := siteTarget{SiteCode: "ttg", Nickname: "TTG", Cookie: "uid=1"}
+	spec := signinTargetSpec{
+		URL:             server.URL + "/",
+		SignURL:         server.URL + "/signed.php",
+		SignFields:      mustSpecForTest(t, "ttg").SignFields,
+		SignedMarkRegex: mustSpecForTest(t, "ttg").SignedMarkRegex,
+	}
+	status, message := service.signinByPageSignature(context.Background(), target, spec)
+	if status != "success" {
+		t.Fatalf("空响应但状态已生效应记成功，实际 status=%s msg=%s", status, message)
+	}
+	if got := atomic.LoadInt32(&postHits); got != 1 {
+		t.Fatalf("回读等待期间不该重复提交，实际提交 %d 次", got)
+	}
+	cap, err := capRepo.GetBySiteCode("ttg")
+	if err != nil {
+		t.Fatalf("读取签到能力失败: %v", err)
+	}
+	if cap.LastResult != "success" || cap.SignCount != 1 {
+		t.Fatalf("签到成功应累计次数，实际 %+v", cap)
+	}
+}
+
+// TestSigninByPageSignatureRetryWithFreshToken 验证「空响应且页面确实没生效」时，
+// 会重新打开页面换一套新签名参数再提交，而不是拿旧 token 反复撞。
+func TestSigninByPageSignatureRetryWithFreshToken(t *testing.T) {
+	withFastSigninRetry(t)
+	var postHits int32
+	var tokens []string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/signed.php" {
+			_ = r.ParseForm()
+			atomic.AddInt32(&postHits, 1)
+			tokens = append(tokens, r.PostForm.Get("signed_token"))
+			if atomic.LoadInt32(&postHits) == 1 {
+				// 第一轮空响应且没生效
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+			fmt.Fprint(w, "签到成功")
+			return
+		}
+		fmt.Fprint(w, ttgHomePage(atomic.LoadInt32(&postHits) >= 2))
+	})
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	service, _ := newSigninCapTestService(t)
+	target := siteTarget{SiteCode: "ttg", Nickname: "TTG", Cookie: "uid=1"}
+	spec := signinTargetSpec{
+		URL:             server.URL + "/",
+		SignURL:         server.URL + "/signed.php",
+		SignFields:      mustSpecForTest(t, "ttg").SignFields,
+		SignedMarkRegex: mustSpecForTest(t, "ttg").SignedMarkRegex,
+	}
+	status, message := service.signinByPageSignature(context.Background(), target, spec)
+	if status != "success" {
+		t.Fatalf("第二轮应签成，实际 status=%s msg=%s", status, message)
+	}
+	if len(tokens) != 2 {
+		t.Fatalf("应提交两次，实际 %d 次", len(tokens))
+	}
+	if tokens[0] == "" || tokens[1] == "" {
+		t.Fatalf("提交缺少签名参数: %v", tokens)
 	}
 }

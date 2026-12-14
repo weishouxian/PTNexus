@@ -44,11 +44,18 @@ type SiteSigninCap struct {
 	// ProbeCount 是累计执行次数（打开签到页或调用接口都算一次）。
 	ProbeCount int `json:"probe_count" gorm:"column:probe_count"`
 
-	// LastResult 是最近一次签到执行结果（success / skip / fail），空表示还没执行过。
+	// LastResult 是最近一次签到执行结果（success / skip / fail / browser），空表示还没执行过。
+	// browser 表示「站点要求 Cloudflare Turnstile 之类的人机验证，服务端签不了，
+	// 已交给浏览器扩展代签」——它不是失败，但也不算签成。
 	LastResult string `json:"last_result" gorm:"column:last_result;size:16"`
 	LastSignAt string `json:"last_sign_at" gorm:"column:last_sign_at;size:32"`
 	// SignCount 是累计签到成功次数（只有真正签成才加，跳过不算）。
 	SignCount int `json:"sign_count" gorm:"column:sign_count"`
+
+	// BrowserRequired 标记该站最近一次签到必须由浏览器完成（Turnstile / hCaptcha 这类
+	// 需要真实浏览器执行 JS 的验证）。浏览器扩展据此拉取代签清单；
+	// 签成或确认今日已签后由签到链路自动清零，不会一直挂着。
+	BrowserRequired bool `json:"browser_required" gorm:"column:browser_required"`
 
 	CreatedAt string `json:"created_at" gorm:"column:created_at;size:32"`
 	UpdatedAt string `json:"updated_at" gorm:"column:updated_at;size:32"`

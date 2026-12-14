@@ -562,6 +562,11 @@ func registerRoutes(
 		sitesAPI.POST("/tasks/signin/plans", siteTaskHandler.CreateSigninPlans)
 		// 当日签到汇总：成功/失败/待签各多少站，失败站点带原因（query date=YYYY-MM-DD）。
 		sitesAPI.GET("/tasks/signin/summary", siteTaskHandler.SigninSummary)
+		// 浏览器代签（Cloudflare Turnstile 这类服务端过不去的人机验证）：
+		// GET 拿待代签清单给对方扩展，POST 回报「浏览器已访问过签到页」，
+		// 由服务端重新抓页面确认结果 —— 结论只认服务端，扩展改不了。
+		sitesAPI.GET("/tasks/signin/browser_targets", siteTaskHandler.BrowserSigninTargets)
+		sitesAPI.POST("/tasks/signin/browser_report", siteTaskHandler.ReportBrowserSignin)
 	}
 
 	configAPI := engine.Group("/api/config")

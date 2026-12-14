@@ -1,12 +1,15 @@
 # PT Nexus Cookie Sync Extension
 
-This folder contains a Chrome/Edge MV3 extension that syncs browser cookies to the `server` backend.
+This folder contains a Chrome/Edge MV3 extension that syncs browser cookies to the `server` backend,
+and signs in sites whose attendance page is gated by Cloudflare Turnstile.
 
 ## Backend APIs used
 
 - `POST /api/auth/login`
 - `GET /api/sites/cookie_sync_targets`
 - `POST /api/sites/cookie_sync_batch`
+- `GET /api/sites/tasks/signin/browser_targets`
+- `POST /api/sites/tasks/signin/browser_report`
 
 ## Install (unpacked)
 
@@ -25,6 +28,25 @@ This folder contains a Chrome/Edge MV3 extension that syncs browser cookies to t
 3. Click `Login Test`.
 4. Click `Sync Cookies`.
 5. Grant requested host permissions when prompted.
+
+## Browser sign-in (Cloudflare Turnstile)
+
+Some sites (e.g. OurBits) protect the attendance form with Cloudflare Turnstile. The token can only be
+produced by a real browser, so the server cannot submit that form — it marks the site as
+`browser_required` and leaves the rest to this extension:
+
+1. The service worker polls `browser_targets` every 2 hours (and on browser start / extension install).
+2. For each target it opens the attendance page in a tab. The page solves the challenge and submits
+   itself (`TurnstileCallback`); the tab is closed after ~40 s.
+3. It then calls `browser_report`, and **the server re-reads the attendance page** to decide the real
+   result. The extension never reports success on its own.
+
+The first attempt uses a background tab; if the site still is not signed, the second attempt opens a
+foreground tab (some Turnstile widgets only issue a token in a visible tab, and the user may need to
+click once). At most two attempts per site per day.
+
+You can also trigger it immediately with the `浏览器代签` button. Background polling needs a stored
+password (`Remember password locally`) or a recently refreshed login token.
 
 ## Notes
 
