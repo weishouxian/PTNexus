@@ -255,6 +255,17 @@ wget -O - https://github.com/weishouxian/PTNexus/releases/latest/download/instal
 
 # 更新日志
 
+### v4.0.26（2026.12.14）
+
+- 新增：NexusPHP 站点专用签到链路 —— 自动识别 attendance 打卡页，无验证码站点 GET 即签；图形验证码按同 hash 连取多帧投票去噪 + 字形模板逐像素还原，验证码错误自动换新 hash 重来（最多 3 轮）
+- 新增：皇后（OpenCD）插件签到与 TTG 签名签到适配 —— 皇后按首页「簽到 / 查看簽到記錄」区分已签，TTG 走 signed_token 签名接口并读取 sp_signed 状态
+- 修复：TTG 签名签到被误判失败 —— signed.php 偶发返回 HTTP 200 空响应而签到其实已落库，改为提交后多次回读确认（3 次 / 间隔 1.5 秒），仍未生效则重新取页面换新 token 整轮重试（2 轮 / 间隔 2 秒）；空响应不再只回读一次就判失败
+- 新增：我堡（OurBits）签到走浏览器扩展代签 —— 该站签到页为 Cloudflare Turnstile，token 只能由真实浏览器交换，服务端无解；现把该站记为「需浏览器代签」（不记失败、不触发重试），由扩展完成后服务端重新抓页面判定成功
+- 新增：浏览器扩展 v0.2.0 —— 后台 service worker + 定时闹钟，每 2 小时拉取代签清单、后台打开签到页完成验证并回报；弹窗新增「浏览器代签」按钮；新增签到相关接口 /api/sites/tasks/signin/browser_targets 与 browser_report
+- 修复：签到成功判定剔除「下次签到时间」「already attended」等干扰文案，避免把该签的站误判为已签而漏签
+- 新增：可乐（colapt）发种 HDR 判定与作品分类跟随站点档案，upxin 配置补全
+- 修复：转种弹窗预览页需滚动才能选站（改为免滚动直达选站）；发布完成页新增「上一步」返回发种页
+
 ### v4.0.25（2026.12.12）
 
 - 新增：加种补偿体系 —— 发布成功但种子没进下载器的记录会自动补加，发种日志新增 auto_add_status（ok/shared/failed/retrying/abandoned/ignored）、尝试次数与下次补偿时间，按 30/60/180/360 分钟退避，累计约 10.5 小时后放弃；页面提供四张可点统计卡与批量「立即补偿 / 忽略」
