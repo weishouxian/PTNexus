@@ -232,6 +232,7 @@ func NewApp() (*App, error) {
 	configHandler := handler.NewConfigHandler(settingsService)
 	sitesHandler := handler.NewSitesHandler(siteRepo)
 	sitesHandler.SetSiteHealth(alertRepo, siteHealthService)
+	sitesHandler.SetNovaHDApplyRepo(repository.NewNovaHDApplyRepository(store))
 	// 站点账号数据（上传量/下载量/等级/做种数）：从站点侧抓取，和下载器流量统计是两回事。
 	// 第三个仓库是「按天快照」，用来算当天增量（上传/下载/做种积分/魔力值）。
 	siteDataService := siteprofile.NewService(

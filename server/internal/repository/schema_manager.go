@@ -87,6 +87,11 @@ func (m *SchemaManager) EnsureSchema() error {
 		return fmt.Errorf("创建辅种记录表失败: %w", err)
 	}
 
+	// NovaHD 外转链接导入成功记录表（用于下次导入跳过重复数据，三方言通用）。
+	if err := NewNovaHDApplyRepository(m.store).Migrate(); err != nil {
+		return fmt.Errorf("创建 NovaHD 外转导入记录表失败: %w", err)
+	}
+
 	// 站点账号数据表（上传量/下载量/等级/做种数等，三方言通用）。
 	if err := NewSiteProfileRepository(m.store).Migrate(); err != nil {
 		return fmt.Errorf("创建站点账号数据表失败: %w", err)

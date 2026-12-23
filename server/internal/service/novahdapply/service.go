@@ -2,6 +2,8 @@ package novahdapply
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"html"
 	"io"
@@ -26,6 +28,7 @@ const (
 )
 
 // ApplyResult 表示单条外转登记的执行结果。
+// Skipped 为 true 表示该行此前已成功导入（或与本次已提交行重复），本次未再提交。
 type ApplyResult struct {
 	Row         int    `json:"row"`
 	TorrentURL  string `json:"torrent_url"`
@@ -33,6 +36,7 @@ type ApplyResult struct {
 	TorrentName string `json:"torrent_name"`
 	TargetURL   string `json:"target_link"`
 	Success     bool   `json:"success"`
+	Skipped     bool   `json:"skipped"`
 	Message     string `json:"message"`
 }
 
@@ -40,6 +44,7 @@ type ApplyResult struct {
 type ApplyReport struct {
 	Total   int           `json:"total"`
 	Success int           `json:"success"`
+	Skipped int           `json:"skipped"`
 	Failed  int           `json:"failed"`
 	Items   []ApplyResult `json:"items"`
 }
@@ -65,10 +70,11 @@ func NormalizeBaseURL(raw string) string {
 
 // ApplyLinks 逐条调用 NovaHD 的 trainee-apply.php 登记外转链接。
 // 参数/返回：ctx 控制整批取消；baseURL 为站点根地址（可缺协议）；cookie 为站点会话 Cookie；
-// rows 为 Excel 解析出的数据行。返回汇总与实际执行明细（含校验失败行）。
+// rows 为 Excel 解析出的数据行；existing 为此前已成功导入的去重键集合（键为 DedupeKey，值为导入时间），可为 nil。
+// 返回汇总与实际执行明细（含校验失败行与跳过行）。
 // 失败场景：单行校验失败或站点拒绝只记录在对应明细中，不影响后续行。
 // 副作用：向站点发起 POST 请求（会写入站点外转登记记录）。
-func ApplyLinks(ctx context.Context, baseURL, cookie string, rows []LinkRow) ApplyReport {
+func ApplyLinks(ctx context.Context, baseURL, cookie string, rows []LinkRow, existing map[string]string) ApplyReport {
 	report := ApplyReport{
 		Total: len(rows),
 		Items: make([]ApplyResult, 0, len(rows)),
@@ -94,7 +100,10 @@ func ApplyLinks(ctx context.Context, baseURL, cookie string, rows []LinkRow) App
 	}
 
 	trimmedCookie := strings.TrimSpace(cookie)
-	for idx, row := range rows {
+	// submittedKeys 记录本次已成功提交的去重键，避免同一个文件里的重复行再次推送。
+	submittedKeys := make(map[string]struct{}, len(rows))
+	submittedCount := 0
+	for _, row := range rows {
 		torrentURL := strings.TrimSpace(row.TorrentURL)
 		result := ApplyResult{
 			Row:         row.Row,
@@ -118,7 +127,29 @@ func ApplyLinks(ctx context.Context, baseURL, cookie string, rows []LinkRow) App
 			continue
 		}
 
-		if idx > 0 {
+		dedupeKey := DedupeKey(result.TorrentID, result.TargetURL)
+		if dedupeKey != "" {
+			if createdAt, ok := existing[dedupeKey]; ok {
+				result.Skipped = true
+				if createdAt != "" {
+					result.Message = "此前已导入成功（" + createdAt + "），本次跳过"
+				} else {
+					result.Message = "此前已导入成功，本次跳过"
+				}
+				report.Items = append(report.Items, result)
+				report.Skipped++
+				continue
+			}
+			if _, ok := submittedKeys[dedupeKey]; ok {
+				result.Skipped = true
+				result.Message = "与本次导入中已提交的行重复，已跳过"
+				report.Items = append(report.Items, result)
+				report.Skipped++
+				continue
+			}
+		}
+
+		if submittedCount > 0 {
 			select {
 			case <-ctx.Done():
 				result.Success = false
@@ -135,12 +166,61 @@ func ApplyLinks(ctx context.Context, baseURL, cookie string, rows []LinkRow) App
 		result.Message = message
 		if ok {
 			report.Success++
+			if dedupeKey != "" {
+				submittedKeys[dedupeKey] = struct{}{}
+			}
+			submittedCount++
 		} else {
 			report.Failed++
 		}
 		report.Items = append(report.Items, result)
 	}
 	return report
+}
+
+// NormalizeTargetLink 规范化目标站地址，用于去重比较。
+// 参数/返回：raw 为原目标站地址；返回去掉 uploaded 查询参数、URL 片段并统一 scheme/host 大小写后的地址。
+// 失败场景：URL 解析失败时退化为去空白 + 转小写 + 去尾部斜杠。
+// 副作用：无。
+func NormalizeTargetLink(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return strings.ToLower(strings.TrimRight(trimmed, "/"))
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.Fragment = ""
+	query := parsed.Query()
+	changed := false
+	for key := range query {
+		if strings.EqualFold(key, "uploaded") {
+			query.Del(key)
+			changed = true
+		}
+	}
+	if changed {
+		parsed.RawQuery = query.Encode()
+	}
+	parsed.Path = strings.TrimRight(parsed.Path, "/")
+	return parsed.String()
+}
+
+// DedupeKey 计算「种子ID + 规范化目标站地址」的去重键（SHA-256 十六进制）。
+// 参数/返回：torrentID 为识别出的种子ID，targetURL 为目标站地址；任一为空返回空串。
+// 失败场景：不适用。
+// 副作用：无。
+func DedupeKey(torrentID, targetURL string) string {
+	id := strings.TrimSpace(torrentID)
+	normalized := NormalizeTargetLink(targetURL)
+	if id == "" || normalized == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(id + "|" + normalized))
+	return hex.EncodeToString(sum[:])
 }
 
 var (

@@ -15,9 +15,10 @@ import (
 )
 
 type SitesHandler struct {
-	repo      *repository.SiteRepository
-	alertRepo *repository.SiteAlertRepository
-	health    *sitehealth.Service
+	repo            *repository.SiteRepository
+	alertRepo       *repository.SiteAlertRepository
+	novahdApplyRepo *repository.NovaHDApplyRepository
+	health          *sitehealth.Service
 }
 
 var specialPublisherSiteCodes = map[string]struct{}{
@@ -34,6 +35,11 @@ func NewSitesHandler(repo *repository.SiteRepository) *SitesHandler {
 func (h *SitesHandler) SetSiteHealth(alertRepo *repository.SiteAlertRepository, health *sitehealth.Service) {
 	h.alertRepo = alertRepo
 	h.health = health
+}
+
+// SetNovaHDApplyRepo 注入 NovaHD 外转导入成功记录仓库，用于导入时跳过重复数据。
+func (h *SitesHandler) SetNovaHDApplyRepo(repo *repository.NovaHDApplyRepository) {
+	h.novahdApplyRepo = repo
 }
 
 func (h *SitesHandler) SitesList(c *gin.Context) {

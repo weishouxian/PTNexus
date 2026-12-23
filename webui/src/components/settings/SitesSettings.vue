@@ -1206,7 +1206,8 @@
       </div>
       <div v-if="novaHDImportResult" style="margin-bottom: 10px; font-size: 13px">
         共 {{ novaHDImportResult.total }} 条：成功
-        <span style="color: var(--el-color-success)">{{ novaHDImportResult.ok }}</span>，失败
+        <span style="color: var(--el-color-success)">{{ novaHDImportResult.ok }}</span>，跳过
+        <span style="color: var(--el-color-info)">{{ novaHDImportResult.skipped }}</span>，失败
         <span style="color: var(--el-color-danger)">{{ novaHDImportResult.failed }}</span>
       </div>
       <el-table
@@ -1222,8 +1223,8 @@
         <el-table-column prop="target_link" label="目标站地址" min-width="170" show-overflow-tooltip />
         <el-table-column label="结果" width="72" align="center">
           <template #default="{ row }">
-            <el-tag :type="row.success ? 'success' : 'danger'" size="small">
-              {{ row.success ? '成功' : '失败' }}
+            <el-tag :type="row.skipped ? 'info' : row.success ? 'success' : 'danger'" size="small">
+              {{ row.skipped ? '跳过' : row.success ? '成功' : '失败' }}
             </el-tag>
           </template>
         </el-table-column>
@@ -2437,12 +2438,14 @@ type NovaHDImportItem = {
   torrent_name: string
   target_link: string
   success: boolean
+  skipped?: boolean
   message: string
 }
 
 type NovaHDImportResult = {
   total: number
   ok: number
+  skipped: number
   failed: number
   items: NovaHDImportItem[]
 }
@@ -2529,12 +2532,15 @@ const submitNovaHDImport = async () => {
     const result: NovaHDImportResult = {
       total: Number(data.total) || 0,
       ok: Number(data.ok) || 0,
+      skipped: Number(data.skipped) || 0,
       failed: Number(data.failed) || 0,
       items: Array.isArray(data.items) ? data.items : [],
     }
     novaHDImportResult.value = result
     if (result.failed > 0) {
-      ElMessage.warning(`导入完成：成功 ${result.ok} 条，失败 ${result.failed} 条`)
+      ElMessage.warning(`导入完成：成功 ${result.ok} 条，跳过 ${result.skipped} 条，失败 ${result.failed} 条`)
+    } else if (result.skipped > 0) {
+      ElMessage.success(`导入完成：成功 ${result.ok} 条，跳过 ${result.skipped} 条`)
     } else {
       ElMessage.success(`导入完成：成功 ${result.ok} 条`)
     }
