@@ -132,6 +132,51 @@ PG               Chinese
 	}
 }
 
+// TestExtractRawTagsFromBDInfoGluedChineseAudio 回归：源站 BDInfo 丢换行把中文音轨
+// 粘在上一行末尾（Maharaja 2024 hdsky 实测），中文音轨仍必须被识别，且 reconcile
+// 不能把副标题「DIY国语配音」带来的国语音轨标签误删。
+func TestExtractRawTagsFromBDInfoGluedChineseAudio(t *testing.T) {
+	bdinfo := `DISC INFO:
+Disc Label:     Maharaja 2024 2160p FRA UHD Blu-ray HDR10 HEVC DTS-HD MA 7.1-Thor@HDSky
+
+AUDIO:
+
+Codec                           Language        Bitrate         Description
+---------------                 -------------   -------------   -----------
+DTS-HD Master Audio             French           5427 kbps      7.1 / 48 kHz /  5427 kbps / 24-bit (DTS Core: 5.1 / 48 kHz /  1509 kbps / 24-bit)
+DTS-HD Master Audio             Tamil            5309 kbps      7.1 / 48 kHz /  5309 kbps / 24-bit (DTS Core: 5.1 / 48 kHz /  1509 kbps / 24-bit)DTS Audio                       Chinese           768 kbps      5.1 / 48 kHz /   768 kbps / 16-bit 中影国配
+
+SUBTITLES:
+
+Codec                           Language        Bitrate         Description
+---------------                 -------------   -------------   -----------
+Presentation Graphics           French           0.66 kbps      1920x1080 / 36 Captions
+Presentation Graphics           French          31.99 kbps      1920x1080 / 1981 Captions
+Presentation Graphics           English         33.54 kbps      1920x1080 / 2015 CaptionsPresentation Graphics           Chinese         29.64 kbps      1920x1080 / 2168 Captions 简体中文
+`
+
+	tags := extractRawTagsFromMediaText(bdinfo, true)
+	if !containsString(tags, "国语") {
+		t.Fatalf("粘连的 Chinese 音轨应识别并打国语标签，实际标签：%v", tags)
+	}
+	if !containsString(tags, "中字") {
+		t.Fatalf("中文字幕应打中字标签，实际标签：%v", tags)
+	}
+
+	audioLangs := DetectAudioLanguagesFromMediaText(bdinfo, true)
+	if !containsString(audioLangs, "国语") {
+		t.Fatalf("DetectAudioLanguagesFromMediaText 应包含国语，实际：%v", audioLangs)
+	}
+	if !containsString(audioLangs, "法语") {
+		t.Fatalf("DetectAudioLanguagesFromMediaText 应包含法语，实际：%v", audioLangs)
+	}
+
+	kept := ReconcileAudioLanguageTagsWithMediaText([]string{"国语", "法语", "中字"}, bdinfo, true)
+	if !containsString(kept, "国语") {
+		t.Fatalf("reconcile 不应误删国语标签，实际：%v", kept)
+	}
+}
+
 func containsString(items []string, target string) bool {
 	for _, item := range items {
 		if item == target {

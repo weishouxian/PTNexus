@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	parser "github.com/pt-nexus/server/internal/service/acquire/extract"
+	processingmedia "github.com/pt-nexus/server/internal/service/processing/media"
 )
 
 var defaultTitleComponentKeys = []string{
@@ -44,7 +45,7 @@ var (
 
 var specialReleaseGroupSuffixes = []string{"mUHD-FRDS", "MNHD-FRDS", "￡cXcY-FRDS", "DMG&VCB-Studio", "VCB-Studio"}
 
-const sourcePlatformAlternatives = `MA|Apple\s?TV\+|ViuTV|MyTVSuper|MyTVS|DNSP|iT|NowE|MyVideo|TWN|LiTV|TVBAnywhere|DMM|iPad|TX|iQIYI|YK|MUBI|TVB|YOUKU|NowPlay|AMZN|Amazon|Netflix|NF|DSNP|MAX|HMAX|HULU|ATVP|iTunes|friDay|USA|EUR|JPN|CEE|FRA|LINETV|PCOK|Hami|GBR|NowPlayer|CR|Crunchyroll|SEEZN|GER|CAN|CHN|Viu|WeTV|meWATCH|CATCHPLAY|AMC\+|TVING|Baha|KKTV|IQ|HKG|ITA|ESP|Disney\+|Disney`
+const sourcePlatformAlternatives = `Open[\s\.]?Matte(?:\s+(?:USA|EUR|JPN|CEE|FRA|GBR|GER|CAN|CHN|HKG|ITA|ESP|TWN))?|MA|Apple\s?TV\+|ViuTV|MyTVSuper|MyTVS|DNSP|iT|NowE|MyVideo|TWN|LiTV|TVBAnywhere|DMM|iPad|TX|iQIYI|YK|MUBI|TVB|YOUKU|NowPlay|AMZN|Amazon|Netflix|NF|DSNP|MAX|HMAX|HULU|ATVP|iTunes|friDay|USA|EUR|JPN|CEE|FRA|LINETV|PCOK|Hami|GBR|NowPlayer|CR|Crunchyroll|SEEZN|GER|CAN|CHN|Viu|WeTV|meWATCH|CATCHPLAY|AMC\+|TVING|Baha|KKTV|IQ|HKG|ITA|ESP|YouTube|Mgtv|Disney\+|Disney`
 
 var (
 	reSourcePlatformBoundary = regexp.MustCompile("(?i)(?:^|[^\\p{L}\\p{N}_])(" + sourcePlatformAlternatives + ")(?:$|[^\\p{L}\\p{N}_])")
@@ -106,13 +107,9 @@ func BuildSimpleTitleComponentsWithMediaInfo(title string, releaseGroup string, 
 		titlePart = updated
 	}
 
-	// 剪辑版本提取并拼接到年份（对齐 Python）。
+	// 剪辑版本提取：归入「发布版本」，年份只保留纯数字（2026-12-21 老卫明确：年份应该都是数字）。
 	if cut, updated := extractCutVersionAndRemove(titlePart); cut != "" {
-		if y := strings.TrimSpace(values["年份"]); y != "" {
-			values["年份"] = strings.TrimSpace(y + " " + cut)
-		} else {
-			values["年份"] = cut
-		}
+		values["发布版本"] = appendReleaseVersionToken(values["发布版本"], cut)
 		titlePart = updated
 	}
 
@@ -129,7 +126,7 @@ func BuildSimpleTitleComponentsWithMediaInfo(title string, releaseGroup string, 
 		values["剧集状态"] = completion
 	}
 	if releaseVersion := extractReleaseVersionFromTitle(titlePart); releaseVersion != "" {
-		values["发布版本"] = releaseVersion
+		values["发布版本"] = appendReleaseVersionToken(values["发布版本"], releaseVersion)
 	}
 	if resolution := extractResolutionFromTitle(titlePart); resolution != "" {
 		values["分辨率"] = resolution
@@ -196,6 +193,8 @@ func normalizeTitleForParsing(title string) string {
 	if normalized == "" {
 		return ""
 	}
+	// 色深复数/空格写法统一成 10bit，避免 10bits 无法命中色深提取而残留进「无法识别」。
+	normalized = processingmedia.NormalizeBitDepthToken(normalized)
 	return stripLeadingCJKTitle(normalized)
 }
 
@@ -502,10 +501,66 @@ func containsTokenFold(text string, token string) bool {
 	return false
 }
 
+// findStandaloneTokenIndexFold 在已转大写的文本中查找同样已转大写的 token 的首个独立出现位置。
+// 独立 = 前后都不是字母/数字/下划线（与片源平台的边界口径一致），
+// 避免 `GER` 命中 `Daggers` 之类单词内部子串。
+func findStandaloneTokenIndexFold(upperText string, upperToken string) int {
+	if upperToken == "" {
+		return -1
+	}
+	offset := 0
+	for offset <= len(upperText) {
+		rel := strings.Index(upperText[offset:], upperToken)
+		if rel < 0 {
+			return -1
+		}
+		start := offset + rel
+		end := start + len(upperToken)
+		if isStandaloneTokenBoundary(upperText, start, end) {
+			return start
+		}
+		offset = start + 1
+	}
+	return -1
+}
+
+func isStandaloneTokenBoundary(text string, start int, end int) bool {
+	isWordRune := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+	}
+	if start > 0 {
+		if r, _ := utf8.DecodeLastRuneInString(text[:start]); isWordRune(r) {
+			return false
+		}
+	}
+	if end < len(text) {
+		if r, _ := utf8.DecodeRuneInString(text[end:]); isWordRune(r) {
+			return false
+		}
+	}
+	return true
+}
+
 func extractMainTitleAndUnrecognized(titlePart string, values map[string]string) (string, string) {
 	trimmed := strings.TrimSpace(titlePart)
 	if trimmed == "" {
 		return "", ""
+	}
+
+	upper := strings.ToUpper(trimmed)
+
+	// 切分保护：片源平台提取在没有年份时会搜索整条标题，剧名里的普通单词
+	// （如剧名 `IT` 撞上平台 token `iT`）会被误认成片源平台。若平台 token 出现在
+	// 强技术锚点（分辨率）之前且标题没有年份约束，则它属于剧名区域：
+	// 既不能作为 techStart 切分点，也不能保留为「片源平台」。
+	platform := strings.TrimSpace(values["片源平台"])
+	platformInTitleZone := false
+	if platform != "" && strings.TrimSpace(values["年份"]) == "" {
+		if platformIdx := findStandaloneTokenIndexFold(upper, strings.ToUpper(platform)); platformIdx >= 0 {
+			if resLoc := reResolutionTok.FindStringIndex(trimmed); resLoc != nil && platformIdx < resLoc[0] {
+				platformInTitleZone = true
+			}
+		}
 	}
 
 	techStart := len(trimmed)
@@ -525,13 +580,17 @@ func extractMainTitleAndUnrecognized(titlePart string, values map[string]string)
 		values["色深"],
 		values["音频编码"],
 	}
-	upper := strings.ToUpper(trimmed)
+	if platformInTitleZone {
+		candidates[4] = ""
+	}
 	for _, cand := range candidates {
 		cand = strings.TrimSpace(cand)
 		if cand == "" {
 			continue
 		}
-		if idx := strings.Index(upper, strings.ToUpper(cand)); idx >= 0 {
+		// 必须按独立 token 匹配：朴素子串查找会让短 token 命中剧名单词内部，
+		// 如 `片源平台=GER` 命中 `Daggers` 的后缀，techStart 被提前到 `Dag` 之后。
+		if idx := findStandaloneTokenIndexFold(upper, strings.ToUpper(cand)); idx >= 0 {
 			techStart = minInt(techStart, idx)
 		}
 	}
@@ -541,6 +600,9 @@ func extractMainTitleAndUnrecognized(titlePart string, values map[string]string)
 	}
 	if techStart < 0 || techStart > len(trimmed) {
 		techStart = len(trimmed)
+	}
+	if platformInTitleZone {
+		values["片源平台"] = ""
 	}
 
 	titleZone := strings.TrimSpace(trimmed[:techStart])
@@ -873,6 +935,25 @@ func isSpaceSeparatedReleaseGroup(group string) bool {
 	}
 }
 
+// appendReleaseVersionToken 把新的版本/剪辑 token 合并进「发布版本」，按大小写不敏感去重。
+func appendReleaseVersionToken(existing string, token string) string {
+	existing = strings.TrimSpace(existing)
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return existing
+	}
+	if existing == "" {
+		return token
+	}
+	parts := strings.Fields(existing)
+	for _, part := range parts {
+		if strings.EqualFold(part, token) {
+			return existing
+		}
+	}
+	return strings.TrimSpace(existing + " " + token)
+}
+
 func extractCompletionStatusFromTitle(title string) string {
 	if strings.TrimSpace(title) == "" {
 		return ""
@@ -919,7 +1000,7 @@ func extractCutVersionAndRemove(title string) (string, string) {
 	}
 
 	// 对齐 Python 的 cut_version_pattern（不求每个别名都完全一致，但覆盖主要变体）。
-	re := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(Theatrical[\s\.]?Cut|Directors?[\s\.]?Cut|DC|Extended(?:[\s\.]?(?:Cut|Edition))?|Final[\s\.]?Cut|Anniversary[\s\.]?Edition|Restored|Remastered|Criterion[\s\.]?(?:Edition|Collection)|Ultimate[\s\.]?Cut|IMAX[\s\.]?Edition|Open[\s\.]?Matte|Unrated(?:[\s\.]?Cut)?)(?:$|[^\p{L}\p{N}_])`)
+	re := regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])(Theatrical[\s\.]?Cut|Directors?[\s\.]?Cut|DC|Extended(?:[\s\.]?(?:Cut|Edition))?|Final[\s\.]?Cut|Anniversary[\s\.]?Edition|Restored|Remastered|Criterion[\s\.]?(?:Edition|Collection)|Ultimate[\s\.]?Cut|IMAX[\s\.]?Edition|Unrated(?:[\s\.]?Cut)?)(?:$|[^\p{L}\p{N}_])`)
 	m := re.FindStringSubmatchIndex(trimmed)
 	if m == nil || len(m) < 4 {
 		return "", title
@@ -1375,7 +1456,7 @@ func isHDRTitleWordRune(r rune) bool {
 }
 
 func extractBitDepthFromTitle(title string) string {
-	re := regexp.MustCompile(`(?i)\b(8|10|12|16|24)\s*BIT\b`)
+	re := regexp.MustCompile(`(?i)\b(8|10|12|16|24)\s*bits?\b`)
 	match := re.FindStringSubmatch(title)
 	if len(match) >= 2 {
 		return match[1] + "bit"

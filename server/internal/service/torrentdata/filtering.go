@@ -82,6 +82,12 @@ func (s *TorrentDataService) applyFilters(data []map[string]any, params Torrents
 		filtered = filterStandardField(filtered, "source", params.SourceFilters)
 	}
 
+	if params.HasWarning {
+		filtered = filterData(filtered, func(item map[string]any) bool {
+			return int(numberValue(item["warning_count"])) > 0
+		})
+	}
+
 	// 标签筛选：命中任一勾选标签即保留（与定时做种的 tag_filters 口径一致）。
 	if len(params.TagFilters) > 0 {
 		allowed := toStringSet(params.TagFilters)

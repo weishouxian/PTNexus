@@ -285,7 +285,37 @@ func ShouldDropRemuxTag(medium string) bool {
 	return !strings.Contains(strings.ToLower(trimmed), "remux")
 }
 
+// ShouldDropDIYTag 判断当前标准媒介是否必须剔除 DIY 标签。
+// 参数/返回：medium 为标准媒介（如 medium.webdl / medium.hdtv）；返回 true 表示该媒介不可能是 DIY 原盘。
+// 口径：DIY 语义只属于蓝光原盘（自制/精简原盘），WEB-DL / HDTV 等非原盘媒介按媒介强制剔除。
+// 失败场景：空媒介或非 webdl/hdtv 返回 false，不做删减。
+func ShouldDropDIYTag(medium string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(medium))
+	if trimmed == "" {
+		return false
+	}
+	if idx := strings.LastIndex(trimmed, "."); idx >= 0 {
+		trimmed = trimmed[idx+1:]
+	}
+	return trimmed == "webdl" || trimmed == "hdtv"
+}
+
 var reBlurayToken = regexp.MustCompile(`(?i)blu-?ray`)
+
+var reBitDepthToken = regexp.MustCompile(`(?i)\b(8|10|12|16|24)\s*bits?\b`)
+
+// NormalizeBitDepthToken 把标题里的色深写法统一成标准形式（如 10bits / 10 bits / 10BITS → 10bit）。
+// 参数/返回：text 为标题或待规范化文本；返回替换后的文本。
+// 失败场景：空字符串原样返回；未命中常见色深数值时不改动。
+// 副作用：无。
+// 说明：与标题解析提取「色深」的口径保持一致，避免复数写法（10bits）落到「无法识别」而被重建标题丢弃。
+func NormalizeBitDepthToken(text string) string {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return trimmed
+	}
+	return reBitDepthToken.ReplaceAllString(trimmed, "${1}bit")
+}
 
 // NormalizeBlurayTokenByMediaType 对齐 Python：MediaInfo -> BluRay，BDInfo -> Blu-ray。
 func NormalizeBlurayTokenByMediaType(text string, isMediainfo bool, isBDInfo bool) string {

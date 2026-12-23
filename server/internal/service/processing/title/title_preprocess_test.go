@@ -1,6 +1,10 @@
 package title
 
-import "testing"
+import (
+	"regexp"
+	"strings"
+	"testing"
+)
 
 // titleComponentValue 从组件数组里取指定 key 的值，缺失返回空串。
 func titleComponentValue(components []map[string]any, key string) string {
@@ -156,6 +160,60 @@ func TestBuildSimpleTitleComponentsHFRNotGluedToMedium(t *testing.T) {
 	}
 }
 
+// TestBuildSimpleTitleComponentsYouTubePlatform 确认 YouTube 归入片源平台而不是「无法识别」。
+func TestBuildSimpleTitleComponentsYouTubePlatform(t *testing.T) {
+	components := BuildSimpleTitleComponents("Jiu Ying Ji 2018 1080p YouTube WEB-DL x264 AAC2.0-ZmWeb", "")
+	if got := titleComponentValue(components, "片源平台"); got != "YouTube" {
+		t.Errorf("片源平台 got %q, want %q", got, "YouTube")
+	}
+	if got := titleComponentValue(components, "媒介"); got != "WEB-DL" {
+		t.Errorf("媒介 got %q, want %q", got, "WEB-DL")
+	}
+	if got := titleComponentValue(components, "无法识别"); got != "" {
+		t.Errorf("无法识别 got %q, want 空", got)
+	}
+}
+
+// TestBuildSimpleTitleComponentsMgtvPlatform 确认 Mgtv（芒果TV）归入片源平台而不是「无法识别」。
+func TestBuildSimpleTitleComponentsMgtvPlatform(t *testing.T) {
+	components := BuildSimpleTitleComponents("All Suspects 2024 1080p Mgtv WEB-DL HEVC AAC-ZmWeb", "")
+	if got := titleComponentValue(components, "片源平台"); got != "Mgtv" {
+		t.Errorf("片源平台 got %q, want %q", got, "Mgtv")
+	}
+	if got := titleComponentValue(components, "媒介"); got != "WEB-DL" {
+		t.Errorf("媒介 got %q, want %q", got, "WEB-DL")
+	}
+	if got := titleComponentValue(components, "视频编码"); got != "H.265" {
+		t.Errorf("视频编码 got %q, want %q", got, "H.265")
+	}
+	if got := titleComponentValue(components, "无法识别"); got != "" {
+		t.Errorf("无法识别 got %q, want 空", got)
+	}
+}
+
+// TestBuildSimpleTitleComponentsPluralBitDepthNormalized 确认 10bits 这类复色深写法
+// 被识别为「色深」并统一成 10bit，不再残留进「无法识别」或被重建标题丢掉。
+func TestBuildSimpleTitleComponentsPluralBitDepthNormalized(t *testing.T) {
+	cases := []string{
+		"Out of Order 2024 1080p WEB-DL 10bits HEVC AAC5.1-ZmWeb",
+		"Out of Order 2024 1080p WEB-DL 10 bits HEVC AAC5.1-ZmWeb",
+		"Out of Order 2024 1080p WEB-DL 10BITS HEVC AAC5.1-ZmWeb",
+	}
+	for _, input := range cases {
+		components := BuildSimpleTitleComponents(input, "")
+		if got := titleComponentValue(components, "色深"); got != "10bit" {
+			t.Errorf("%q: 色深 got %q, want %q", input, got, "10bit")
+		}
+		if got := titleComponentValue(components, "无法识别"); got != "" {
+			t.Errorf("%q: 无法识别 got %q, want 空", input, got)
+		}
+		preview := BuildPreviewTitleFromTitleComponents(MapTitleComponentsToAny(components), input)
+		if !strings.Contains(preview, " 10bit ") {
+			t.Errorf("%q: 预览标题 %q 缺少 10bit", input, preview)
+		}
+	}
+}
+
 // TestBuildSimpleTitleComponentsKeepsRealCompoundMedium 确认真正的复合媒介不受影响。
 func TestBuildSimpleTitleComponentsKeepsRealCompoundMedium(t *testing.T) {
 	cases := []struct {
@@ -168,6 +226,153 @@ func TestBuildSimpleTitleComponentsKeepsRealCompoundMedium(t *testing.T) {
 	for _, tc := range cases {
 		if got := titleComponentValue(BuildSimpleTitleComponents(tc.input, ""), "媒介"); got != tc.want {
 			t.Errorf("%q: 媒介 got %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+// TestBuildSimpleTitleComponentsPlatformTokenInsideTitle 确认剧名里的单词撞上片源平台 token 时
+// 不会被当成切分点：`IT Welcome to Derry ...` 曾被 `IT`（iT=iTunes）截断，导致
+// 主标题变成整条标题、`Welcome to Derry` 排序后落入「无法识别」。
+func TestBuildSimpleTitleComponentsPlatformTokenInsideTitle(t *testing.T) {
+	t.Run("IT Welcome to Derry 无年份", func(t *testing.T) {
+		input := "IT Welcome to Derry S01 2160p UHD BluRay DV x265 10bit TrueHD 7.1 Atmos-HDS"
+		components := BuildSimpleTitleComponents(input, "")
+		expect := map[string]string{
+			"主标题":  "IT Welcome to Derry",
+			"季集":   "S01",
+			"片源平台": "",
+			"媒介":   "UHD BluRay",
+			"HDR格式": "DoVi",
+			"视频编码": "x265",
+			"色深":   "10bit",
+			"音频编码": "TrueHD 7.1 Atmos",
+			"制作组":  "HDS",
+			"无法识别": "",
+		}
+		for key, want := range expect {
+			if got := titleComponentValue(components, key); got != want {
+				t.Errorf("%s: got %q, want %q", key, got, want)
+			}
+		}
+	})
+
+	t.Run("It 剧名 + 季集无年份", func(t *testing.T) {
+		components := BuildSimpleTitleComponents("It S01E01 2160p WEB-DL DDP5.1 H.265-GROUP", "")
+		if got := titleComponentValue(components, "主标题"); got != "It" {
+			t.Errorf("主标题 got %q, want %q", got, "It")
+		}
+		if got := titleComponentValue(components, "片源平台"); got != "" {
+			t.Errorf("片源平台 got %q, want 空", got)
+		}
+		if got := titleComponentValue(components, "无法识别"); got != "" {
+			t.Errorf("无法识别 got %q, want 空", got)
+		}
+	})
+
+	t.Run("年份后平台位于分辨率之前仍识别", func(t *testing.T) {
+		components := BuildSimpleTitleComponents("Some Show 2023 AMZN 1080p WEB-DL H.265-GROUP", "")
+		if got := titleComponentValue(components, "主标题"); got != "Some Show" {
+			t.Errorf("主标题 got %q, want %q", got, "Some Show")
+		}
+		if got := titleComponentValue(components, "片源平台"); got != "AMZN" {
+			t.Errorf("片源平台 got %q, want %q", got, "AMZN")
+		}
+	})
+
+	t.Run("无年份但平台位于分辨率之后仍识别", func(t *testing.T) {
+		components := BuildSimpleTitleComponents("Some Show S01 1080p AMZN WEB-DL H.265-GROUP", "")
+		if got := titleComponentValue(components, "主标题"); got != "Some Show" {
+			t.Errorf("主标题 got %q, want %q", got, "Some Show")
+		}
+		if got := titleComponentValue(components, "片源平台"); got != "AMZN" {
+			t.Errorf("片源平台 got %q, want %q", got, "AMZN")
+		}
+		if got := titleComponentValue(components, "无法识别"); got != "" {
+			t.Errorf("无法识别 got %q, want 空", got)
+		}
+	})
+}
+
+// TestBuildSimpleTitleComponentsTokenBoundaryForTechSplit 确认切分点查找按独立 token 匹配：
+// `House of Flying Daggers ... GER ...` 曾因 `片源平台=GER` 子串命中 `Daggers` 后缀，
+// 把主标题截成 `House of Flying Dag`、`gers` 落入「无法识别」。
+func TestBuildSimpleTitleComponentsTokenBoundaryForTechSplit(t *testing.T) {
+	input := "House of Flying Daggers 2004 1080p Open Matte GER Blu-ray AVC TrueHD 7 1 Atmos-DIY@HDSky"
+	components := BuildSimpleTitleComponents(input, "")
+	expect := map[string]string{
+		"主标题":  "House of Flying Daggers",
+		"年份":   "2004",
+		"片源平台": "Open Matte GER",
+		"分辨率":  "1080p",
+		"媒介":   "Blu-ray",
+		"视频编码": "AVC",
+		"音频编码": "TrueHD 7.1 Atmos",
+		"制作组":  "DIY@HDSky",
+		"无法识别": "",
+	}
+	for key, want := range expect {
+		if got := titleComponentValue(components, key); got != want {
+			t.Errorf("%s: got %q, want %q", key, got, want)
+		}
+	}
+	if got := titleComponentValue(components, "年份"); !regexp.MustCompile(`^\d{4}$`).MatchString(got) {
+		t.Errorf("年份必须纯数字: got %q", got)
+	}
+}
+
+// TestBuildSimpleTitleComponentsOpenMatteBelongsToSourcePlatform 确认 Open Matte（含可选地区码）
+// 归属「片源平台」而不是剪辑版本/发布版本。
+func TestBuildSimpleTitleComponentsOpenMatteBelongsToSourcePlatform(t *testing.T) {
+	cases := []struct {
+		input    string
+		want     string
+		notField string
+	}{
+		{"Some Movie 2004 1080p Open Matte Blu-ray AVC TrueHD 5.1-GROUP", "Open Matte", "发布版本"},
+		{"Some Movie 2004 1080p Open Matte GER Blu-ray AVC TrueHD 5.1-GROUP", "Open Matte GER", "发布版本"},
+	}
+	for _, tc := range cases {
+		components := BuildSimpleTitleComponents(tc.input, "")
+		if got := titleComponentValue(components, "片源平台"); got != tc.want {
+			t.Errorf("%q: 片源平台 got %q, want %q", tc.input, got, tc.want)
+		}
+		if got := titleComponentValue(components, "年份"); got != "2004" {
+			t.Errorf("%q: 年份 got %q, want %q", tc.input, got, "2004")
+		}
+		if got := titleComponentValue(components, tc.notField); got != "" {
+			t.Errorf("%q: %s got %q, want 空", tc.input, tc.notField, got)
+		}
+		if got := titleComponentValue(components, "无法识别"); got != "" {
+			t.Errorf("%q: 无法识别 got %q, want 空", tc.input, got)
+		}
+	}
+}
+
+// TestBuildSimpleTitleComponentsYearNumericCutToReleaseVersion 确认剪辑版本不再拼进年份：
+// 年份只保留 4 位数字，剪辑版本归入「发布版本」并与 REPACK/PROPER 等合并且不重复。
+func TestBuildSimpleTitleComponentsYearNumericCutToReleaseVersion(t *testing.T) {
+	cases := []struct {
+		input       string
+		wantYear    string
+		wantRelease string
+	}{
+		{"Some Movie 2020 Extended Cut 1080p BluRay x264-GROUP", "2020", "Extended Cut"},
+		{"Some Movie 2020 DIRECTORS CUT REPACK 1080p BluRay x264-GROUP", "2020", "DIRECTORS CUT REPACK"},
+		{"Some Movie 2020 DC PROPER 1080p BluRay x264-GROUP", "2020", "DC PROPER"},
+		{"Some Movie 2020 IMAX Edition 1080p BluRay x264-GROUP", "2020", "IMAX Edition"},
+	}
+	for _, tc := range cases {
+		components := BuildSimpleTitleComponents(tc.input, "")
+		if got := titleComponentValue(components, "年份"); got != tc.wantYear {
+			t.Errorf("%q: 年份 got %q, want %q", tc.input, got, tc.wantYear)
+		}
+		if tc.wantRelease != "" {
+			if got := titleComponentValue(components, "发布版本"); got != tc.wantRelease {
+				t.Errorf("%q: 发布版本 got %q, want %q", tc.input, got, tc.wantRelease)
+			}
+		}
+		if got := titleComponentValue(components, "年份"); !regexp.MustCompile(`^\d{4}$`).MatchString(got) {
+			t.Errorf("%q: 年份必须纯数字, got %q", tc.input, got)
 		}
 	}
 }

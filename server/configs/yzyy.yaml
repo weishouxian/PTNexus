@@ -1,0 +1,30 @@
+site_name: "YzYY"
+
+# YzYY（www.yzyy.org）发种映射配置
+#   实测来源：2026-12-21 登录态抓取的 Discuz 插件 dz_seed:publish 流程。
+#   发种不是 NexusPHP 的 upload.php/takeupload.php：
+#     1) 发布页 https://www.yzyy.org/plugin.php?id=dz_seed:publish 只负责收集分类/种子/简介，
+#        上传种子后重定向到 forum.php?mod=post&action=newthread&fid=<版块>；
+#     2) 真正的发种在 Discuz 发帖页完成：分类信息（typeoption[...]）+ 帖子正文 + 隐藏字段
+#        dz_seed_torrent_b64（种子 base64）等由 dz_seed 插件在发帖时落库成种子。
+#   风控：新账号发帖前需同意「发帖须知」插件 liangzai_postingnotice:remind；前 10 个种子需审核。
+#   因此本站走专属适配器 sites/yzyy.go，直接模拟发帖表单提交（不依赖 NexusPHP 六维度）。
+#
+# 版块 fid（发布页「资源分类」实测）：
+#   9 华语剧 / 8 外语剧 / 13 华语电影 / 14 外语电影 / 10 华语音乐 / 11 外语音乐 /
+#   34 软件 / 42 综艺-视频 / 43 综艺-音频 / 30 高清修复区-剧集 / 31 高清修复区-电影
+categories:
+  movie_cn: "13"
+  movie_foreign: "14"
+  tv_cn: "9"
+  tv_foreign: "8"
+  variety: "42"
+  ai_tv: "30"
+  ai_movie: "31"
+  music_cn: "10"
+  music_foreign: "11"
+  software: "34"
+  audiobook: "43"
+
+newthread_path: "/forum.php?mod=post&action=newthread"
+post_path: "/forum.php?mod=post&action=newthread&extra=&topicsubmit=yes"

@@ -351,6 +351,28 @@ func (s *MigrateService) BatchDeletePublishLogs(ids []uint64) (map[string]any, i
 	}, 200
 }
 
+// ClearPublishLogs 清空发种日志：只保留「待发布」（queued）与「待补偿」（failed/retrying）的记录。
+// 参数/返回：无参数；返回实际删除条数与状态码。
+// 失败场景：日志仓储未初始化或删除失败返回 500。
+// 副作用：删除各终态日志；不取消队列任务（待发布记录与其队列任务一并保留）。
+func (s *MigrateService) ClearPublishLogs() (map[string]any, int) {
+	if s == nil || s.publishLogRepo == nil {
+		return map[string]any{"success": false, "message": "发种日志未初始化"}, 500
+	}
+
+	deletedCount, err := s.publishLogRepo.ClearExceptPending()
+	if err != nil {
+		return map[string]any{"success": false, "message": "清空日志失败: " + err.Error()}, 500
+	}
+
+	logx.Infof(publishLogModule, "清空发种日志 deleted=%d kept=待发布/待补偿", deletedCount)
+	return map[string]any{
+		"success":       true,
+		"message":       fmt.Sprintf("已清空 %d 条日志（保留待发布与待补偿）", deletedCount),
+		"deleted_count": deletedCount,
+	}, 200
+}
+
 func (s *MigrateService) appendPublishLog(payload map[string]any, ctxTaskID string, ctxTorrentID string, result map[string]any, statusCode int, cost time.Duration) {
 	if s == nil || s.publishLogRepo == nil {
 		return

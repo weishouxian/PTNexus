@@ -43,6 +43,8 @@ type TorrentsDataParams struct {
 	SeriesKey string
 	// SeriesSeason 与 SeriesKey 一起使用：大于 0 时只保留该季（季号为 0 的整季包同样命中）。
 	SeriesSeason int
+	// HasWarning 为 true 时只保留「发布前提醒」有告警的种子（seed_parameters 告警并集非空）。
+	HasWarning bool
 }
 
 type siteSummary struct {

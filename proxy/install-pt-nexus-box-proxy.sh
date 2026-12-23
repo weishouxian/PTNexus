@@ -252,45 +252,86 @@ download_bdinfo_tools() {
     return 0
 }
 
-# 下载静态 ffmpeg 9.0（BtbN 静态构建）
+# 下载静态 ffmpeg（BtbN 静态构建）
 # 系统源 ffmpeg（Debian 12=5.1 / 13=7.1.5）对 HEVC 蓝光原盘(m2ts)快速 seek 有
-# `Could not find ref with POC` 固有 bug，命中就灰屏花帧；ffmpeg 9.0 起能
-# `Skipping invalid undecodable NALU` 继续解码产出正确画面。故下载静态 9.0 并用
+# `Could not find ref with POC` 固有 bug，命中就灰屏花帧；ffmpeg 9.x 起能
+# `Skipping invalid undecodable NALU` 继续解码产出正确画面。故下载静态 ffmpeg 并用
 # PTNEXUS_FFMPEG_PATH / PTNEXUS_FFPROBE_PATH 环境变量让 proxy 优先使用它。
+#
+# ⚠️ 不能硬编码版本号：BtbN 的 latest tag 是滚动的，分支退役后资产会被撤下
+# （n9.0 于 2026-12 退役，固定文件名直接 404 ⇒ 静默回退系统 ffmpeg ⇒ HEVC 花帧）。
+# 这里运行时从 GitHub API 解析当前最高的 n 分支；解析失败才回退内置兜底版本。
+FFMPEG_FALLBACK_VERSION="9.1"
+FFMPEG_STATIC_ROOT="/opt/ffmpeg-static"
+FFMPEG_CURRENT_LINK="$FFMPEG_STATIC_ROOT/current"   # 稳定软链，升级不用改运行段
+
+# 输出 BtbN latest 里该架构可用的 ffmpeg 资产名（如 ffmpeg-n9.1-latest-linux64-gpl-9.1.tar.xz）
+ffmpeg_resolve_asset() {
+    local arch_tag="$1"
+    local ver=""
+
+    ver=$(curl -fsSL -m 20 --connect-timeout 8 \
+        "https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest" 2>/dev/null \
+        | grep -oE "ffmpeg-n[0-9]+(\.[0-9]+)*-latest-${arch_tag}-gpl-[0-9]+(\.[0-9]+)*\.tar\.xz" \
+        | sed -E "s/.*ffmpeg-n([0-9.]+)-latest-.*/\1/" \
+        | sort -V | tail -1)
+
+    if [ -z "$ver" ]; then
+        log "无法从 GitHub API 解析 ffmpeg 版本，回退内置 ${FFMPEG_FALLBACK_VERSION}" >&2
+        ver="$FFMPEG_FALLBACK_VERSION"
+    fi
+
+    echo "ffmpeg-n${ver}-latest-${arch_tag}-gpl-${ver}.tar.xz"
+}
+
 download_ffmpeg() {
-    log "正在下载静态 ffmpeg 9.0..."
+    log "正在准备静态 ffmpeg..."
 
-    local FFMPEG_DIR="/opt/ffmpeg-static"
-    local FFMPEG_TARBALL="ffmpeg-n9.0-latest-$([ "$ARCH" = "arm64" ] && echo "linuxarm64" || echo "linux64")-gpl-9.0.tar.xz"
-    local FFMPEG_ASSET="ffmpeg-n9.0-latest-$([ "$ARCH" = "arm64" ] && echo "linuxarm64" || echo "linux64")-gpl-9.0.tar.xz"
-    local FFMPEG_URL="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$FFMPEG_ASSET"
+    local arch_tag="linux64"
+    [ "$ARCH" = "arm64" ] && arch_tag="linuxarm64"
 
-    # 已有完整的 ffmpeg 9.0 则跳过（避免每次更新重复下载 150MB+）
-    if [ -x "$FFMPEG_DIR/ffmpeg-n9.0-latest-$([ "$ARCH" = "arm64" ] && echo "linuxarm64" || echo "linux64")-gpl-9.0/bin/ffmpeg" ] \
-       && [ -x "$FFMPEG_DIR/ffmpeg-n9.0-latest-$([ "$ARCH" = "arm64" ] && echo "linuxarm64" || echo "linux64")-gpl-9.0/bin/ffprobe" ]; then
-        log "静态 ffmpeg 9.0 已存在，跳过下载"
+    # 已装好（current 软链有效）则跳过，避免每次更新重复下载 150MB+
+    if [ -x "$FFMPEG_CURRENT_LINK/bin/ffmpeg" ] && [ -x "$FFMPEG_CURRENT_LINK/bin/ffprobe" ]; then
+        log "静态 ffmpeg 已存在（$("$FFMPEG_CURRENT_LINK/bin/ffmpeg" -version 2>/dev/null | head -1)），跳过下载"
         return 0
     fi
 
-    mkdir -p "$FFMPEG_DIR"
-    cd "$FFMPEG_DIR"
+    local asset
+    asset=$(ffmpeg_resolve_asset "$arch_tag")
+    local tarball="$asset"
+    local dirname="${asset%.tar.xz}"
+    local url="https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/$asset"
 
-    log "下载: $FFMPEG_URL"
-    if ! curl -L -f --connect-timeout 20 --retry 3 -o "$FFMPEG_TARBALL" "$FFMPEG_URL"; then
-        warn "静态 ffmpeg 9.0 下载失败（将回退到系统 ffmpeg，HEVC 原盘截图可能花帧）"
+    mkdir -p "$FFMPEG_STATIC_ROOT"
+    cd "$FFMPEG_STATIC_ROOT" || return 1
+
+    log "下载: $url"
+    if ! curl -L -f --connect-timeout 20 --retry 3 -o "$tarball" "$url"; then
+        warn "静态 ffmpeg 下载失败（$asset，将回退到系统 ffmpeg，HEVC 原盘截图可能花帧）"
+        rm -f "$tarball"
         cd - >/dev/null
         return 1
     fi
 
-    log "解压 ffmpeg 9.0..."
-    tar -xJf "$FFMPEG_TARBALL" || {
-        warn "ffmpeg 9.0 解压失败（将回退到系统 ffmpeg）"
+    log "解压 $asset ..."
+    if ! tar -xJf "$tarball"; then
+        warn "ffmpeg 解压失败（将回退到系统 ffmpeg）"
+        rm -f "$tarball"
         cd - >/dev/null
         return 1
-    }
-    rm -f "$FFMPEG_TARBALL"
+    fi
+    rm -f "$tarball"
 
-    log "静态 ffmpeg 9.0 就绪"
+    # 稳定软链：运行段只认 current，换版本无需改代码
+    ln -sfn "$FFMPEG_STATIC_ROOT/$dirname" "$FFMPEG_CURRENT_LINK"
+
+    if [ ! -x "$FFMPEG_CURRENT_LINK/bin/ffmpeg" ]; then
+        warn "解压后未找到 ffmpeg 可执行文件（$dirname）"
+        cd - >/dev/null
+        return 1
+    fi
+
+    log "静态 ffmpeg 就绪: $("$FFMPEG_CURRENT_LINK/bin/ffmpeg" -version 2>/dev/null | head -1)"
     cd - >/dev/null
     return 0
 }
@@ -343,9 +384,20 @@ if [ ! -f "$PROXY_BIN" ]; then
     exit 1
 fi
 
-# 询问用户输入端口
-echo "请输入代理服务端口 (默认: 9090):"
-read -r PORT_INPUT < /dev/tty
+# 代理端口：优先级 PROXY_PORT 环境变量 > 交互输入 > 默认 9090
+# ⚠️ 不要用 `read < /dev/tty`：`curl ... | sudo bash` 时脚本本身就从 stdin 灌入，
+# 再在 stdin/tty 上等用户输入会错配（回车送不到 read 所在的 fd，表现为「按回车没反应」）。
+# 管道模式下直接取默认值，需要自定义端口时用 `sudo PROXY_PORT=9091 bash ...`。
+PORT_INPUT="${PROXY_PORT:-${PORT_INPUT:-}}"
+if [ -z "$PORT_INPUT" ]; then
+    if [ -t 0 ]; then
+        echo "请输入代理服务端口 (默认: 9090):"
+        read -r PORT_INPUT || PORT_INPUT=""
+    else
+        echo "非交互安装（stdin 不是终端），使用默认端口 9090"
+        echo "  自定义端口：curl -sL <安装脚本URL> | sudo PROXY_PORT=9091 bash"
+    fi
+fi
 if [ -z "$PORT_INPUT" ]; then
     PORT_INPUT="9090"
 fi
@@ -441,14 +493,17 @@ fi
 # 4. 以后台模式启动程序
 echo "[3/4] 正在后台启动 '$PROXY_BIN' (端口: $PORT_INPUT)..."
 
-# 优先使用静态 ffmpeg 9.0（HEVC 原盘截图修复花帧），不存在则回退系统 ffmpeg
-FFMPEG_STATIC_DIR="/opt/ffmpeg-static/ffmpeg-n9.0-latest-$([ "$(uname -m)" = "aarch64" ] && echo "linuxarm64" || echo "linux64")-gpl-9.0"
-if [ -x "$FFMPEG_STATIC_DIR/bin/ffmpeg" ] && [ -x "$FFMPEG_STATIC_DIR/bin/ffprobe" ]; then
+# 优先使用静态 ffmpeg（HEVC 原盘截图修复花帧），不存在则回退系统 ffmpeg
+# 取 current 软链或已解压的最高版本目录，避免版本号硬编码
+FFMPEG_STATIC_DIR=$(for _d in /opt/ffmpeg-static/current /opt/ffmpeg-static/ffmpeg-n*-latest-*-gpl-*; do
+    [ -x "$_d/bin/ffmpeg" ] && [ -x "$_d/bin/ffprobe" ] && echo "$_d"
+done | sort -V | tail -1)
+if [ -n "$FFMPEG_STATIC_DIR" ]; then
     export PTNEXUS_FFMPEG_PATH="$FFMPEG_STATIC_DIR/bin/ffmpeg"
     export PTNEXUS_FFPROBE_PATH="$FFMPEG_STATIC_DIR/bin/ffprobe"
-    echo "已启用静态 ffmpeg 9.0: $PTNEXUS_FFMPEG_PATH"
+    echo "已启用静态 ffmpeg: $PTNEXUS_FFMPEG_PATH ($("$PTNEXUS_FFMPEG_PATH" -version 2>/dev/null | head -1))"
 else
-    echo "未找到静态 ffmpeg 9.0，回退到系统 ffmpeg（HEVC 原盘截图可能花帧）"
+    echo "未找到静态 ffmpeg，回退到系统 ffmpeg（HEVC 原盘截图可能花帧）"
 fi
 
 # 使用 nohup 将程序放到后台，并将标准输出和错误输出重定向到日志文件
@@ -661,9 +716,9 @@ main() {
         warn "BDInfo工具下载失败，代理程序仍可正常使用但BDInfo功能将不可用"
     fi
 
-    # 下载静态 ffmpeg 9.0（HEVC 原盘截图修复花帧，失败不中断）
+    # 下载静态 ffmpeg（HEVC 原盘截图修复花帧，失败不中断）
     if ! download_ffmpeg; then
-        warn "静态 ffmpeg 9.0 下载失败，将回退到系统 ffmpeg"
+        warn "静态 ffmpeg 下载失败，将回退到系统 ffmpeg"
     fi
 
     set_permissions

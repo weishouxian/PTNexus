@@ -36,6 +36,7 @@ func (h *CrossSeedHandler) Data(c *gin.Context) {
 		IsDeleted:          c.Query("is_deleted"),
 		ExcludeTargetSites: c.Query("exclude_target_sites"),
 		ReviewStatus:       c.Query("review_status"),
+		HasWarning:         c.Query("has_warning"),
 	}
 	result, err := h.service.QueryData(params)
 	if err != nil {
@@ -43,6 +44,11 @@ func (h *CrossSeedHandler) Data(c *gin.Context) {
 		return
 	}
 	c.JSON(http.StatusOK, result)
+}
+
+func (h *CrossSeedHandler) ScanWarnings(c *gin.Context) {
+	result, status := h.service.ScanWarnings()
+	c.JSON(status, result)
 }
 
 func (h *CrossSeedHandler) TestNoAuth(c *gin.Context) {

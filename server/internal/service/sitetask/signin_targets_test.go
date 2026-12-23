@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/glebarez/sqlite"
 	"gorm.io/gorm"
@@ -163,9 +164,11 @@ func TestSigninSnapshotForUsesSpec(t *testing.T) {
 	}
 
 	// 清单里有、能力表有记录：状态取能力表，路径缺省时用清单路径补齐。
+	// 当日状态按 last_sign_at 是否落在今天判定，所以日期要用今天，不能用固定历史日期。
+	lastSignAt := time.Now().In(taskLocation()).Format("2006-01-02") + " 08:02:17"
 	cap := repository.SiteSigninCap{
 		SiteCode: "zmpt", Support: signinSupportAttendance, Status: signinStatusSigned,
-		LastSignAt: "2026-12-01 08:02:17",
+		LastSignAt: lastSignAt,
 	}
 	snapshot := signinSnapshotFor(cap, repository.SiteTaskState{SiteCode: "zmpt"})
 	if snapshot.Support != signinSupportAttendance || snapshot.Status != signinStatusSigned {
@@ -177,7 +180,7 @@ func TestSigninSnapshotForUsesSpec(t *testing.T) {
 	if snapshot.Path != signinSpecPath(mustSpecForTest(t, "zmpt")) {
 		t.Fatalf("路径没从清单补齐: %q", snapshot.Path)
 	}
-	if snapshot.LastSignAt != "2026-12-01 08:02:17" {
+	if snapshot.LastSignAt != lastSignAt {
 		t.Fatalf("上次签到时间没带上: %+v", snapshot)
 	}
 

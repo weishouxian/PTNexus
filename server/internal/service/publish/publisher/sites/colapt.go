@@ -21,6 +21,7 @@ import (
 	acquireextract "github.com/pt-nexus/server/internal/service/acquire/extract"
 	acquirefetch "github.com/pt-nexus/server/internal/service/acquire/fetch"
 	"github.com/pt-nexus/server/internal/service/publish/publisher"
+	publishuploader "github.com/pt-nexus/server/internal/service/publish/uploader"
 	"gopkg.in/yaml.v3"
 )
 
@@ -576,7 +577,13 @@ func colaptSubmit(
 	}
 	if result.Status >= 400 {
 		logs = append(logs, fmt.Sprintf("步骤3 提交失败：%s", summarizeResponseBody(string(result.Body))))
-		return nil, logs, colaptErrorFromResponse(result, "提交种子")
+		submitErr := colaptErrorFromResponse(result, "提交种子")
+		// 404 not_found（Title not found）：作品标识关联不到站点作品，同样的参数重试必然同样被拒，
+		// 包装成 RejectedError 让上层标记 non_retryable，队列直接判失败而不是白重试数轮。
+		if result.Status == http.StatusNotFound && colaptErrorCode(result) == "not_found" {
+			return nil, logs, &publishuploader.RejectedError{Reason: submitErr.Error(), Err: submitErr}
+		}
+		return nil, logs, submitErr
 	}
 
 	parsed := map[string]any{}

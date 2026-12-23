@@ -14,6 +14,7 @@ type CrossSeedQueryParams struct {
 	IsDeleted          string
 	ExcludeTargetSites string
 	ReviewStatus       string
+	HasWarning         string
 }
 
 type CrossSeedService struct {

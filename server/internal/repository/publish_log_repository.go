@@ -167,6 +167,11 @@ type PublishLogQuery struct {
 	// AutoAddStatuses 按加种补偿状态筛选（多值 OR）。
 	// 空切片不筛选；传 AutoAddStatusFailed + AutoAddStatusRetrying 即为「待补偿」。
 	AutoAddStatuses []string
+
+	// StartTime / EndTime 按「加入时间」（created_at）做时间范围筛选，格式 YYYY-MM-DD HH:MM:SS。
+	// 空字符串表示该侧不限；闭区间（>= start 且 <= end）。
+	StartTime string
+	EndTime   string
 }
 
 // PublishLogRepository 负责发种日志的写入与分页查询。
@@ -621,7 +626,45 @@ func (r *PublishLogRepository) List(query PublishLogQuery) ([]PublishLogEntry, i
 	}
 	offset := (page - 1) * pageSize
 
-	db := r.store.DB.Model(&PublishLogEntry{})
+	db := r.applyPublishLogFilters(r.store.DB.Model(&PublishLogEntry{}), query)
+
+	var total int64
+	if err := db.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+
+	rows := make([]PublishLogEntry, 0)
+	if err := db.Order("id DESC").Offset(offset).Limit(pageSize).Find(&rows).Error; err != nil {
+		return nil, 0, err
+	}
+	return rows, total, nil
+}
+
+// ListAllForExport 按筛选条件取出全部匹配的发种日志（不分页），供导出 CSV 使用。
+// 参数/返回：query 同 List 的筛选条件（忽略 Page/PageSize）；limit 为最多返回条数（<=0 时取默认 50000）；返回按 id 倒序的记录与 error。
+// 失败场景：仓储/DB 未初始化或查询失败返回 error。
+// 副作用：只读 publish_logs。
+func (r *PublishLogRepository) ListAllForExport(query PublishLogQuery, limit int) ([]PublishLogEntry, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return nil, errors.New("publish log repo is nil")
+	}
+	if limit <= 0 {
+		limit = 50000
+	}
+
+	db := r.applyPublishLogFilters(r.store.DB.Model(&PublishLogEntry{}), query)
+	rows := make([]PublishLogEntry, 0)
+	if err := db.Order("id DESC").Limit(limit).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	return rows, nil
+}
+
+// applyPublishLogFilters 把查询条件拼到 GORM 查询上（列表与导出共用，保证两处筛选口径一致）。
+// 参数/返回：db 为基础查询；query 为筛选条件；返回追加条件后的查询。
+// 失败场景：无（SQL 错误在调用方执行时返回）。
+// 副作用：无（只构造查询）。
+func (r *PublishLogRepository) applyPublishLogFilters(db *gorm.DB, query PublishLogQuery) *gorm.DB {
 	if value := strings.TrimSpace(query.Status); value != "" {
 		db = db.Where("status = ?", value)
 	}
@@ -642,6 +685,12 @@ func (r *PublishLogRepository) List(query PublishLogQuery) ([]PublishLogEntry, i
 	}
 	if value := strings.TrimSpace(query.TorrentID); value != "" {
 		db = db.Where("torrent_id = ?", value)
+	}
+	if value := strings.TrimSpace(query.StartTime); value != "" {
+		db = db.Where("created_at >= ?", value)
+	}
+	if value := strings.TrimSpace(query.EndTime); value != "" {
+		db = db.Where("created_at <= ?", value)
 	}
 	if len(query.AutoAddStatuses) > 0 {
 		statuses := make([]string, 0, len(query.AutoAddStatuses))
@@ -675,17 +724,7 @@ func (r *PublishLogRepository) List(query PublishLogQuery) ([]PublishLogEntry, i
 			)
 		}
 	}
-
-	var total int64
-	if err := db.Count(&total).Error; err != nil {
-		return nil, 0, err
-	}
-
-	rows := make([]PublishLogEntry, 0)
-	if err := db.Order("id DESC").Offset(offset).Limit(pageSize).Find(&rows).Error; err != nil {
-		return nil, 0, err
-	}
-	return rows, total, nil
+	return db
 }
 
 // DeleteByIDs 按主键列表批量删除发种日志记录。
@@ -701,6 +740,26 @@ func (r *PublishLogRepository) DeleteByIDs(ids []uint64) (int64, error) {
 	}
 
 	result := r.store.DB.Where("id IN ?", ids).Delete(&PublishLogEntry{})
+	if result.Error != nil {
+		return 0, result.Error
+	}
+	return result.RowsAffected, nil
+}
+
+// ClearExceptPending 清空发种日志，仅保留「待发布」（status=queued）与「待补偿」（auto_add_status=failed/retrying）的记录。
+// 参数/返回：无参数；返回实际删除行数与 error。
+// 失败场景：DB 未初始化或删除失败返回 error。
+// 副作用：DELETE publish_logs（不动 publish_queue_tasks，保留的待发布日志对应队列任务继续有效）。
+func (r *PublishLogRepository) ClearExceptPending() (int64, error) {
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return 0, errors.New("publish log repo is nil")
+	}
+
+	// COALESCE 兼容 NULL 列：避免 `NOT (status='queued' OR auto_add_status IN ...)` 因三值逻辑漏删。
+	result := r.store.DB.
+		Where("COALESCE(status, '') <> ?", "queued").
+		Where("COALESCE(auto_add_status, '') NOT IN ?", pendingAutoAddStatuses).
+		Delete(&PublishLogEntry{})
 	if result.Error != nil {
 		return 0, result.Error
 	}

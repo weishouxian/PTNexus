@@ -155,13 +155,7 @@ func ReplaceTitleAudioCodecToken(text, standardAudioCodec string) string {
 	if family == "" || family == standard {
 		return trimmed
 	}
-	var matched *audioTitleFamilyRule
-	for idx, rule := range audioTitleFamilyRules {
-		if rule.standard == family {
-			matched = &audioTitleFamilyRules[idx]
-			break
-		}
-	}
+	matched := audioTitleFamilyRuleByStandard(family)
 	if matched == nil {
 		return trimmed
 	}
@@ -170,6 +164,86 @@ func ReplaceTitleAudioCodecToken(text, standardAudioCodec string) string {
 		return trimmed
 	}
 	return strings.TrimSpace(next)
+}
+
+var (
+	// reTitleAudioRemainderLayout 吞掉编码 token 后粘连声道布局的剩余小数段（如 TrueHD7.1 的 ".1"）。
+	reTitleAudioRemainderLayout = regexp.MustCompile(`^(?:\.\d){1,2}`)
+	// reTitleAudioSpacedLayout 匹配编码 token 后以空格/点分隔的声道布局（如 " 7.1"、" 5.1.2"）。
+	reTitleAudioSpacedLayout = regexp.MustCompile(`^[ .]+[1-9]\d?\.\d(?:\.\d)?`)
+	// reTitleAudioAtmosSuffix 匹配紧随其后的 Atmos/JOC 标记。
+	reTitleAudioAtmosSuffix = regexp.MustCompile(`(?i)^[ .]*(?:Atmos|JOC)\b`)
+)
+
+// ReplaceTitleAudioDisplayToken 用完整音频展示串（编码 + 声道 + Atmos，如 "DTS-HD MA 5.1"）
+// 替换文本里旧的整段音频规格（旧编码 token 连同其声道布局与 Atmos 标记）。
+// 参数/返回：text 为标题或标题组件值；display 为新音轨展示串；未命中旧音频 token 时原样返回。
+// 失败场景：空文本、空展示串或不识别旧音频家族时不改动；不返回错误。
+// 副作用：无。
+//
+// 背景：多音轨策略重选音轨后，只替换编码 token（ReplaceTitleAudioCodecToken）会留下旧声道与 Atmos
+// （如 TrueHD 7.1 Atmos → DTS-HD MA 7.1 Atmos），与选中的 DTS-HD MA 5.1 音轨矛盾；
+// 发布链路需要整段音频规格一起换掉，保证标题与站点的音频编码字段一致。
+func ReplaceTitleAudioDisplayToken(text, display string) string {
+	trimmed := strings.TrimSpace(text)
+	display = strings.TrimSpace(display)
+	if trimmed == "" || display == "" {
+		return trimmed
+	}
+	family := TitleAudioCodecFamily(trimmed)
+	if family == "" {
+		return trimmed
+	}
+	matched := audioTitleFamilyRuleByStandard(family)
+	if matched == nil {
+		return trimmed
+	}
+	loc := matched.replace.FindStringSubmatchIndex(trimmed)
+	if loc == nil {
+		return trimmed
+	}
+	tokenStart := loc[0]
+	if loc[2] >= 0 && loc[3] > loc[2] {
+		tokenStart = loc[3]
+	}
+	tokenEnd := loc[1]
+	// group2 捕获了粘连在编码后的声道首位数字（如 TrueHD7.1 的 7），把 ".1" 这种剩余段一起吃掉。
+	if loc[4] >= 0 && loc[5] > loc[4] {
+		if tail := reTitleAudioRemainderLayout.FindStringIndex(trimmed[tokenEnd:]); tail != nil {
+			tokenEnd += tail[1]
+		}
+	}
+	if layout := reTitleAudioSpacedLayout.FindStringIndex(trimmed[tokenEnd:]); layout != nil {
+		tokenEnd += layout[1]
+	}
+	if atmos := reTitleAudioAtmosSuffix.FindStringIndex(trimmed[tokenEnd:]); atmos != nil {
+		tokenEnd += atmos[1]
+	}
+	if tokenStart < 0 || tokenEnd > len(trimmed) || tokenStart >= tokenEnd {
+		return trimmed
+	}
+	next := trimmed[:tokenStart] + display + trimmed[tokenEnd:]
+	if strings.TrimSpace(next) == "" {
+		return trimmed
+	}
+	return strings.TrimSpace(next)
+}
+
+// audioTitleFamilyRuleByStandard 按标准键（含 Atmos 细分键）反查所属音频家族的替换规则。
+// 说明：TitleAudioCodecFamily 对 TrueHD/DDP 带 Atmos 标记时返回细分键（audio.truehd_atmos/audio.ddp_atmos），
+// 而规则表里只有基础键（audio.truehd/audio.ddp）+ atmos 字段，必须同时匹配两者，否则带 Atmos 的标题永远取不到规则。
+func audioTitleFamilyRuleByStandard(standard string) *audioTitleFamilyRule {
+	trimmed := strings.TrimSpace(standard)
+	if trimmed == "" {
+		return nil
+	}
+	for idx := range audioTitleFamilyRules {
+		rule := &audioTitleFamilyRules[idx]
+		if rule.standard == trimmed || rule.atmos == trimmed {
+			return rule
+		}
+	}
+	return nil
 }
 
 // audioTitleHasAtmosMarker 判断文本是否带 Atmos/JOC 标记（用于 TrueHD/DDP 的细分标准键）。

@@ -633,10 +633,11 @@ export function createSeedFlow(deps: SeedFlowDeps): SeedFlowApi {
             }
           }
           if (!torrentData.value.douban_link) {
-            const doubanRegex = /(https:\/\/movie\.douban\.com\/subject\/\d+)/
+            // 兼容 movie.douban.com 以外的简写（douban.com / www.douban.com / m.douban.com），统一填成标准链接
+            const doubanRegex = /(https?:\/\/(?:[a-z0-9-]+\.)?douban\.com\/subject\/(\d+))/i
             const doubanMatch = torrentData.value.intro.body.match(doubanRegex)
-            if (doubanMatch && doubanMatch[1]) {
-              torrentData.value.douban_link = doubanMatch[1]
+            if (doubanMatch && doubanMatch[2]) {
+              torrentData.value.douban_link = `https://movie.douban.com/subject/${doubanMatch[2]}`
               doubanExtracted = true
             }
           }
@@ -888,10 +889,11 @@ export function createSeedFlow(deps: SeedFlowDeps): SeedFlowApi {
               }
             }
             if (!torrentData.value.douban_link) {
-              const doubanRegex = /(https:\/\/movie\.douban\.com\/subject\/\d+)/
+              // 兼容 movie.douban.com 以外的简写（douban.com / www.douban.com / m.douban.com），统一填成标准链接
+              const doubanRegex = /(https?:\/\/(?:[a-z0-9-]+\.)?douban\.com\/subject\/(\d+))/i
               const doubanMatch = torrentData.value.intro.body.match(doubanRegex)
-              if (doubanMatch && doubanMatch[1]) {
-                torrentData.value.douban_link = doubanMatch[1]
+              if (doubanMatch && doubanMatch[2]) {
+                torrentData.value.douban_link = `https://movie.douban.com/subject/${doubanMatch[2]}`
                 doubanExtracted = true
               }
             }

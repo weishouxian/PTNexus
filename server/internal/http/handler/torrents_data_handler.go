@@ -48,6 +48,8 @@ func (h *TorrentDataHandler) Data(c *gin.Context) {
 		// 剧集坐标筛选：删种保护的「查看该资源全部种子」跳转参数。
 		SeriesKey:    strings.TrimSpace(c.Query("series_key")),
 		SeriesSeason: intQuery(c, "series_season", 0),
+		// 发布前提醒：只看有告警的种子（seed_parameters 聚合）。
+		HasWarning: boolQuery(c, "has_warning"),
 	}
 	result, err := h.service.GetData(params)
 	if err != nil {

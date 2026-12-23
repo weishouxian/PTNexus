@@ -19,6 +19,25 @@
   ],
   "history": [
     {
+      "version": "v4.0.27",
+      "date": "2026.12.23",
+      "changes": [
+        "新增：多个发种目标站接入 —— PT Hive（专用上传页 + 简介内联 MediaInfo）、DiscFan（蝶粉，限电影/华语地区/近 5 年）、SBPT、itzmx、YzYY，含各自站点的 configs/*.yaml 与专用适配器",
+        "新增：发种日志支持时间范围与源站筛选，并可按当前筛选条件导出 CSV —— 列顺序为时间、源站、是否是官种、源站种子地址、标题、目标站地址、目标站、状态；时间统一 yyyy-MM-dd HH:mm:ss，目标站地址自动去掉 uploaded 参数",
+        "新增：站点管理 NovaHD 外转链接导入 —— 下载模板填写「种子地址、种子名称、目标站地址」，上传 .xlsx 后从种子地址自动识别种子ID并逐条调用 trainee-apply.php，回显逐行结果",
+        "新增：转种「发布前提醒」与问题资源扫描 —— 新增分辨率大小写、简介格式、MediaInfo/BDInfo 格式异常、豆瓣链接简写、音频编码归一（DTS:X 等）等规则；seed_parameters 新增 warning_count/warnings_json 列，「一种多站」页支持只看有警告资源并可全量重扫",
+        "新增：下载器设置改为单台独立保存与删除（POST /api/settings/downloader 与 /delete），密码留空沿用旧值，不再依赖顶部「保存所有设置」",
+        "新增：发种日志「清空日志」（POST /api/publish_logs/clear），保留待发布与待加种补偿中的记录",
+        "修复：多音轨策略重选轨道后发布标题不同步（TrueHD/DTS-HD MA 等 Atmos 细分编码未命中替换规则）",
+        "修复：无字幕轨资源不再被置为「待确认截图」；WEB-DL/HDTV 按媒介剔除源站误标的 DIY、Remux 标签；10bits 色深识别并归一为 10bit",
+        "修复：标题解析补充 YouTube/芒果TV 片源平台，切分点改为独立 token 匹配，年份按纯数字判定，Open Matte 归片源平台",
+        "修复：签到状态按日期校正（过 0 点后可重新签到）、樱花站带图形验证码页面被误判为插件签到、Sunny/樱花状态回读；TTG 空响应重试后正确判定",
+        "修复：可乐（colapt）提交返回 404 not_found 直接判失败不再降级重试；好多油域名更新为 pt.hdupt.com；Pixhost 默认域名改为 img3.pixhost.to",
+        "修复：青蛙「已存在」误把页脚年份当作种子 ID；转种弹窗支持 Esc 关闭；站点数据页移动端卡片无法滚动；下载器密码框防自动填充；hdsky 部分种子漏打国语标签",
+        "修复：盒子代理提取 MediaInfo 因系统 locale 导致输出格式异常"
+      ]
+    },
+    {
       "version": "v4.0.26",
       "date": "2026.12.14",
       "changes": [

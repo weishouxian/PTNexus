@@ -112,10 +112,12 @@ func (s *SettingsService) GetPublishLogsUIViewSettings() map[string]any {
 		"search_query": "",
 		"active_filters": map[string]any{
 			"status":         "",
-			"trigger":        "",
 			"scene":          "",
 			"queue_group_id": "",
+			"source_site":    "",
 			"target_site":    "",
+			"start_time":     "",
+			"end_time":       "",
 		},
 	}
 	cfg := s.cfg.Get()

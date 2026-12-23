@@ -414,6 +414,9 @@ func splitMediaInfoSections(text string) []mediaInfoSection {
 // 失败场景：无段头时返回空切片——调用方不得回退全文扫描，否则会重新引入字幕污染。
 // 副作用：无。
 func splitBDInfoSections(text string) []mediaInfoSection {
+	// 先修复丢失换行导致的粘连表格行（如 `...24-bit)DTS Audio  Chinese...`），
+	// 否则按行取第二列语言时会整行漏掉被粘连的音轨/字幕行。
+	text = parser.NormalizeBDInfoGluedRows(text)
 	reHeader := regexp.MustCompile(`^([A-Z][A-Z0-9 _\-]{2,}):\s*$`)
 
 	sections := make([]mediaInfoSection, 0, 8)

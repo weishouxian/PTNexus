@@ -39,6 +39,7 @@ func ParseTitleForStorage(title string, mediainfo string) (ParseTitleResult, err
 	if formatIsMediainfo || formatIsBDInfo {
 		normalizedTitle = processingmedia.NormalizeBlurayTokenByMediaType(trimmedTitle, formatIsMediainfo, formatIsBDInfo)
 	}
+	normalizedTitle = processingmedia.NormalizeBitDepthToken(normalizedTitle)
 
 	buildResult := BuildTitleComponentsForStorage(normalizedTitle, trimmedMedia, BuildSimpleTitleComponentsWithMediaInfo)
 	return ParseTitleResult{

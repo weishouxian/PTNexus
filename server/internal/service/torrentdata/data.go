@@ -90,22 +90,22 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 		item, exists := aggregated[key]
 		if !exists {
 			item = &torrentSummary{
-				Hash:          row.Hash,
-				Hashes:        []string{},
-				Name:          row.Name,
-				SavePath:      row.SavePath,
-				Size:          size,
-				Progress:      row.Progress,
-				StateSet:      map[string]struct{}{},
-				Sites:         map[string]*siteSummary{},
-				TotalUploaded: 0,
-				Seeders:       row.Seeders,
-				DownloaderIDs: []string{},
-				OfficialSite:  strings.TrimSpace(row.OfficialSite),
-				SeriesKey:     row.SeriesKey,
-				SeriesSeason:  row.SeriesSeason,
+				Hash:           row.Hash,
+				Hashes:         []string{},
+				Name:           row.Name,
+				SavePath:       row.SavePath,
+				Size:           size,
+				Progress:       row.Progress,
+				StateSet:       map[string]struct{}{},
+				Sites:          map[string]*siteSummary{},
+				TotalUploaded:  0,
+				Seeders:        row.Seeders,
+				DownloaderIDs:  []string{},
+				OfficialSite:   strings.TrimSpace(row.OfficialSite),
+				SeriesKey:      row.SeriesKey,
+				SeriesSeason:   row.SeriesSeason,
 				SeriesEpisodes: row.SeriesEpisodes,
-				SeriesPack:    row.SeriesPack,
+				SeriesPack:     row.SeriesPack,
 			}
 			aggregated[key] = item
 		}
@@ -207,6 +207,10 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 		}
 
 		basics := basicsMap[value.Name]
+		warnings := basics.Warnings
+		if warnings == nil {
+			warnings = []repository.SeedParameterWarning{}
+		}
 
 		item := map[string]any{
 			"hash":                     value.Hash,
@@ -239,10 +243,13 @@ func (s *TorrentDataService) GetData(params TorrentsDataParams) (map[string]any,
 			"medium":                   basics.Medium,
 			"source":                   basics.Source,
 			"tags":                     append([]string{}, basics.Tags...),
-			"series_key":               value.SeriesKey,
-			"series_season":            value.SeriesSeason,
-			"series_episodes":          value.SeriesEpisodes,
-			"series_pack":              value.SeriesPack == 1,
+			// 发布前提醒告警：来自 seed_parameters 同名站点行的聚合，供列表「警告」列与「只看有警告」筛选。
+			"warning_count":   len(warnings),
+			"warnings":        warnings,
+			"series_key":      value.SeriesKey,
+			"series_season":   value.SeriesSeason,
+			"series_episodes": value.SeriesEpisodes,
+			"series_pack":     value.SeriesPack == 1,
 		}
 		allItems = append(allItems, item)
 	}

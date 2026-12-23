@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	stdhtml "html"
 	"io"
 	"net/http"
 	neturl "net/url"
@@ -1129,7 +1130,7 @@ func extractDownloadCandidatesFromDetail(html, baseURL, siteCode, detailURL stri
 		if len(match) < 2 {
 			continue
 		}
-		candidate := strings.TrimSpace(match[1])
+		candidate := strings.TrimSpace(stdhtml.UnescapeString(match[1]))
 		if candidate == "" {
 			continue
 		}

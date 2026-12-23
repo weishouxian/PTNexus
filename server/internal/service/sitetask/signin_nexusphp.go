@@ -65,7 +65,7 @@ var (
 	// 皮肤改得动标题（「签到成功」可能被换掉），但这段正文由语言包填充，改不动。
 	nexusPHPSuccessPattern = regexp.MustCompile(`第\s*[0-9,]+\s*次签到`)
 	// nexusPHPCaptchaErrorKeywords 是验证码没过时站点吐的文案（check_code 走 stderr）。
-	nexusPHPCaptchaErrorKeywords = []string{"安全码", "验证码", "image code", "captcha"}
+	nexusPHPCaptchaErrorKeywords = []string{"安全码", "验证码", "图片代码", "image code", "captcha"}
 	// nexusPHPTurnstileSiteKeyPattern 抓 Turnstile 组件的 data-sitekey。
 	// 实测 OurBits 的写法：<div class="cf-turnstile" data-sitekey="0x4AAAAAAAD..." data-callback="...">
 	nexusPHPTurnstileSiteKeyPattern = regexp.MustCompile(`(?i)data-sitekey="([^"]+)"`)
@@ -457,6 +457,25 @@ func (s *Service) postNexusPHPAttendance(ctx context.Context, target siteTarget,
 	if isNexusPHPSuccessText(plain) {
 		return "success", "签到成功", text
 	}
+	// 提交结果不明（成功页文案认不出、或站点返回了重绘后的签到页）：回读签到页按状态确认，
+	// 不把「站点其实已经签成」记成失败（2026-12-18 樱花实测：提交后页面已显示签到成功，响应却认不出）。
+	if confirmURL := strings.TrimSpace(pageURL); confirmURL != "" {
+		confirmHeaders := map[string]string{
+			"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+		}
+		if strings.TrimSpace(target.Cookie) != "" {
+			confirmHeaders["Cookie"] = target.Cookie
+		}
+		if confirmBody, _, confirmErr := doTaskRequest(ctx, http.MethodGet, confirmURL, confirmHeaders, ""); confirmErr == nil && len(confirmBody) > 0 {
+			confirm := parseNexusPHPAttendance(confirmURL, string(confirmBody))
+			if confirm.Succeeded {
+				return "success", "签到成功", text
+			}
+			if confirm.Signed {
+				return "skip", "今日已签到", text
+			}
+		}
+	}
 	return "fail", fmt.Sprintf("签到结果无法确认：%s", snippet(plain)), text
 }
 
@@ -477,12 +496,7 @@ func (s *Service) signinSignedToday(siteCode string) bool {
 	if err != nil || strings.TrimSpace(cap.LastSignAt) == "" {
 		return false
 	}
-	at, ok := parseTaskTime(cap.LastSignAt)
-	if !ok {
-		return false
-	}
-	location := taskLocation()
-	return at.In(location).Format("2006-01-02") == time.Now().In(location).Format("2006-01-02")
+	return signinStatusToday(signinStatusSigned, cap.LastSignAt, time.Now()) == signinStatusSigned
 }
 
 // cloneFormValues 复制一份表单值，避免多轮重试互相污染。

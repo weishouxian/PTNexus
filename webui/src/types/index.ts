@@ -35,6 +35,13 @@ export interface PublishSiteStatus {
 /** 发布状态分组计数，total 为有发布记录的站点数。 */
 export type PublishSummary = Record<PublishStatusGroup | 'total', number>
 
+/** 发布前提醒告警（与后端 crossseed.Warning、seed_parameters.warnings_json 同构）。 */
+export interface SeedWarning {
+  key: string
+  label: string
+  message: string
+}
+
 export interface Torrent {
   unique_id: string
   hash?: string
@@ -65,6 +72,10 @@ export interface Torrent {
   source?: string
   /** 种子发布参数里的标签（seed_parameters.tags，同名种子多站点并集），用于列表「标签」列与标签筛选 */
   tags?: string[]
+  /** 发布前提醒告警数量（seed_parameters 同名站点行告警去重并集），用于列表「警告」列与「只看有警告」筛选 */
+  warning_count?: number
+  /** 发布前提醒告警明细（与编辑页 buildCrossSeedWarnings 同构） */
+  warnings?: SeedWarning[]
   /** 各目标站点的发布状态（按站点聚合，失败优先排序），用于展开行标签着色与内嵌明细表 */
   publish_sites?: PublishSiteStatus[]
   /** 发布状态分组计数，用于列表「发布」列 */

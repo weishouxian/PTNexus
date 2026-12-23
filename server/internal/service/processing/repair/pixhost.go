@@ -20,8 +20,8 @@ import (
 const maxPosterBytes = 25 * 1024 * 1024
 const posterTransferLogModule = "迁移-海报转存"
 const posterTransferDownloadRetry = 2
-const pixhostOutputDirectHost = "img2.pixhost.cc"
-const pixhostUploadAPIURL = "https://api.pixhost.cc/images"
+const pixhostOutputDirectHost = "img3.pixhost.to"
+const pixhostUploadAPIURL = "https://api.pixhost.to/images"
 
 // PixhostUploadConfig 描述 Pixhost 上传 API 与最终直链域名。
 type PixhostUploadConfig struct {
@@ -858,10 +858,10 @@ func normalizePixhostDirectDomain(domain string) string {
 		return pixhostOutputDirectHost
 	}
 	if strings.HasPrefix(host, "api.") {
-		host = "img2." + strings.TrimPrefix(host, "api.")
+		host = "img3." + strings.TrimPrefix(host, "api.")
 	}
 	if host == "pixhost.to" || host == "pixhost.cc" {
-		host = "img2." + host
+		host = "img3." + host
 	}
 	return host
 }

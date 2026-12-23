@@ -2,6 +2,7 @@ package repair
 
 import (
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"os"
@@ -1044,10 +1045,198 @@ func probeDurationSeconds(targetFile string) (float64, error) {
 	}
 	value := strings.TrimSpace(string(output))
 	duration, parseErr := strconv.ParseFloat(value, 64)
-	if parseErr != nil || duration <= 0 {
-		return 0, fmt.Errorf("无法解析视频时长: %s", value)
+	if parseErr == nil && duration > 0 {
+		return duration, nil
 	}
-	return duration, nil
+	// Blu-ray 原盘/ISO 里的 .m2ts（MPEG-TS）容器头不携带 duration（就连裸 m2ts 也不带，时长只写在播放列表 .mpls 里），
+	// format=duration 会输出 N/A。依次回退：流级 duration/DURATION 标签 → mediainfo（毫秒） → 解析 BDMV/PLAYLIST 时长。
+	if duration, ok := probeStreamDurationSeconds(ffprobePath, targetFile); ok {
+		return duration, nil
+	}
+	if duration, ok := probeDurationSecondsWithMediaInfo(targetFile); ok {
+		return duration, nil
+	}
+	if duration, ok := probeDurationSecondsFromBlurayPlaylist(targetFile); ok {
+		return duration, nil
+	}
+	return 0, fmt.Errorf("无法解析视频时长: %s", value)
+}
+
+func probeStreamDurationSeconds(ffprobePath string, targetFile string) (float64, bool) {
+	output, err := exec.Command(
+		ffprobePath,
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=duration:stream_tags=DURATION",
+		"-of", "default=noprint_wrappers=1",
+		targetFile,
+	).CombinedOutput()
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
+			continue
+		}
+		key = strings.ToLower(strings.TrimPrefix(key, "TAG:"))
+		if key != "duration" {
+			continue
+		}
+		if seconds, ok := parseDurationStringValue(value); ok {
+			return seconds, true
+		}
+	}
+	return 0, false
+}
+
+func probeDurationSecondsWithMediaInfo(targetFile string) (float64, bool) {
+	mediainfoPath, err := resolveBinary("mediainfo", "PTNEXUS_MEDIAINFO_PATH")
+	if err != nil {
+		return 0, false
+	}
+	for _, inform := range []string{"Video;%Duration%", "General;%Duration%"} {
+		output, runErr := exec.Command(mediainfoPath, "--Inform="+inform, targetFile).CombinedOutput()
+		if runErr != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(output), "\n") {
+			milliseconds, parseErr := strconv.ParseFloat(strings.TrimSpace(line), 64)
+			if parseErr == nil && milliseconds > 0 {
+				return milliseconds / 1000.0, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// probeDurationSecondsFromBlurayPlaylist 从 BDMV/PLAYLIST/*.mpls 解析时长。
+// 蓝光原盘/ISO 里的 .m2ts 容器头不携带 duration：视频流与 mediainfo 都拿不到时，
+// 它所在的播放列表里有准确的 IN_time/OUT_time（单位 45kHz tick），取引用该 m2ts 的播放列表最长时长；
+// 没有匹配到引用时退而取全部播放列表里的最长时长。
+func probeDurationSecondsFromBlurayPlaylist(videoPath string) (float64, bool) {
+	playlistDir, clipName := locateBlurayPlaylistDir(videoPath)
+	if playlistDir == "" {
+		return 0, false
+	}
+	entries, err := os.ReadDir(playlistDir)
+	if err != nil {
+		return 0, false
+	}
+	bestMatch := 0.0
+	bestAny := 0.0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".mpls") {
+			continue
+		}
+		content, readErr := os.ReadFile(filepath.Join(playlistDir, entry.Name()))
+		if readErr != nil {
+			continue
+		}
+		duration, clips, ok := parseMplsDuration(content)
+		if !ok || duration <= 0 {
+			continue
+		}
+		if duration > bestAny {
+			bestAny = duration
+		}
+		if clipName != "" && clips[clipName] && duration > bestMatch {
+			bestMatch = duration
+		}
+	}
+	if bestMatch > 0 {
+		return bestMatch, true
+	}
+	if bestAny > 0 {
+		return bestAny, true
+	}
+	return 0, false
+}
+
+// locateBlurayPlaylistDir 从媒体文件路径向上找 BDMV 目录，返回 PLAYLIST 目录与 5 位剪辑名。
+func locateBlurayPlaylistDir(videoPath string) (string, string) {
+	clipName := strings.TrimSuffix(filepath.Base(strings.TrimSpace(videoPath)), filepath.Ext(videoPath))
+	if len(clipName) != 5 {
+		clipName = ""
+	}
+	dir := filepath.Dir(videoPath)
+	for depth := 0; depth < 6; depth++ {
+		for _, candidate := range []string{filepath.Join(dir, "PLAYLIST"), filepath.Join(dir, "playlist")} {
+			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+				return candidate, clipName
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "", ""
+}
+
+// parseMplsDuration 解析 MPLS 播放列表：返回总时长（秒）与播放列表引用的剪辑名集合。
+func parseMplsDuration(data []byte) (float64, map[string]bool, bool) {
+	if len(data) < 20 || string(data[0:4]) != "MPLS" {
+		return 0, nil, false
+	}
+	playListStart := int(binary.BigEndian.Uint32(data[8:12]))
+	if playListStart < 0 || playListStart+10 > len(data) {
+		return 0, nil, false
+	}
+	itemCount := int(binary.BigEndian.Uint16(data[playListStart+6 : playListStart+8]))
+	offset := playListStart + 10
+	clips := make(map[string]bool, itemCount)
+	var totalTicks uint64
+	for i := 0; i < itemCount; i++ {
+		if offset+2 > len(data) {
+			break
+		}
+		itemLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+		if itemLen < 20 || offset+2+itemLen > len(data) {
+			break
+		}
+		item := data[offset+2 : offset+2+itemLen]
+		clips[string(item[0:5])] = true
+		inTime := binary.BigEndian.Uint32(item[12:16])
+		outTime := binary.BigEndian.Uint32(item[16:20])
+		if outTime > inTime {
+			totalTicks += uint64(outTime - inTime)
+		}
+		offset += 2 + itemLen
+	}
+	if totalTicks == 0 {
+		return 0, clips, false
+	}
+	return float64(totalTicks) / 45000.0, clips, true
+}
+
+func parseDurationStringValue(value string) (float64, bool) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.EqualFold(trimmed, "N/A") {
+		return 0, false
+	}
+	if seconds, err := strconv.ParseFloat(trimmed, 64); err == nil {
+		if seconds > 0 {
+			return seconds, true
+		}
+		return 0, false
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	hours, errH := strconv.ParseFloat(parts[0], 64)
+	minutes, errM := strconv.ParseFloat(parts[1], 64)
+	seconds, errS := strconv.ParseFloat(parts[2], 64)
+	if errH != nil || errM != nil || errS != nil {
+		return 0, false
+	}
+	total := hours*3600 + minutes*60 + seconds
+	if total <= 0 {
+		return 0, false
+	}
+	return total, true
 }
 
 func formatSecondHMS(second float64) string {

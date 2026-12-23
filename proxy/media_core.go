@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -25,8 +26,8 @@ import (
 	"time"
 )
 
-const defaultPixhostDirectHost = "img2.pixhost.cc"
-const defaultPixhostUploadAPIURL = "https://api.pixhost.cc/images"
+const defaultPixhostDirectHost = "img3.pixhost.to"
+const defaultPixhostUploadAPIURL = "https://api.pixhost.to/images"
 
 type pixhostUploadConfig struct {
 	DirectHost   string
@@ -60,10 +61,10 @@ func normalizePixhostDirectDomain(domain string) string {
 		return defaultPixhostDirectHost
 	}
 	if strings.HasPrefix(host, "api.") {
-		host = "img2." + strings.TrimPrefix(host, "api.")
+		host = "img3." + strings.TrimPrefix(host, "api.")
 	}
 	if host == "pixhost.to" || host == "pixhost.cc" {
-		host = "img2." + host
+		host = "img3." + host
 	}
 	return host
 }
@@ -126,6 +127,7 @@ func executeCommand(name string, args ...string) (string, error) {
 		return "", err
 	}
 	cmd := exec.Command(resolvedName, args...)
+	applyUTF8LocaleEnv(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -142,6 +144,7 @@ func executeCommandWithTimeout(timeout time.Duration, name string, args ...strin
 		return "", err
 	}
 	cmd := exec.Command(resolvedName, args...)
+	applyUTF8LocaleEnv(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -172,6 +175,7 @@ func executeCommandWithTimeoutAndStderr(timeout time.Duration, name string, args
 		return "", "", err
 	}
 	cmd := exec.Command(resolvedName, args...)
+	applyUTF8LocaleEnv(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
@@ -198,14 +202,202 @@ func executeCommandWithTimeoutAndStderr(timeout time.Duration, name string, args
 
 func getVideoDuration(videoPath string) (float64, error) {
 	output, err := executeCommand("ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "default=noprint_wrappers=1:nokey=1", videoPath)
+	if err == nil {
+		if duration, parseErr := strconv.ParseFloat(strings.TrimSpace(output), 64); parseErr == nil && duration > 0 {
+			return duration, nil
+		}
+	}
+	// Blu-ray 原盘/ISO 里的 .m2ts（MPEG-TS）容器头不携带 duration（就连裸 m2ts 也不带，时长只写在播放列表 .mpls 里），
+	// ffprobe format=duration 会输出 N/A。依次回退：流级 duration/DURATION 标签 → mediainfo（毫秒） → 解析 BDMV/PLAYLIST 时长。
+	if duration, ok := probeStreamDurationWithFFprobe(videoPath); ok {
+		return duration, nil
+	}
+	if duration, ok := probeDurationWithMediaInfo(videoPath); ok {
+		return duration, nil
+	}
+	if duration, ok := probeDurationFromBlurayPlaylist(videoPath); ok {
+		return duration, nil
+	}
 	if err != nil {
 		return 0, err
 	}
-	duration, err := strconv.ParseFloat(strings.TrimSpace(output), 64)
-	if err != nil || duration <= 0 {
-		return 0, fmt.Errorf("failed to parse video duration from %q", strings.TrimSpace(output))
+	return 0, fmt.Errorf("failed to parse video duration from %q", strings.TrimSpace(output))
+}
+
+// probeStreamDurationWithFFprobe 读取视频流的 duration 字段或 DURATION 标签（形如 01:42:00.000）。
+func probeStreamDurationWithFFprobe(videoPath string) (float64, bool) {
+	output, err := executeCommand(
+		"ffprobe",
+		"-v", "error",
+		"-select_streams", "v:0",
+		"-show_entries", "stream=duration:stream_tags=DURATION",
+		"-of", "default=noprint_wrappers=1",
+		videoPath,
+	)
+	if err != nil {
+		return 0, false
 	}
-	return duration, nil
+	for _, line := range strings.Split(output, "\n") {
+		key, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
+			continue
+		}
+		key = strings.ToLower(strings.TrimPrefix(key, "TAG:"))
+		if key != "duration" {
+			continue
+		}
+		if duration, ok := parseFlexibleDuration(value); ok {
+			return duration, true
+		}
+	}
+	return 0, false
+}
+
+// probeDurationWithMediaInfo 用 mediainfo 的 Inform 模板取时长；mediainfo 的 %Duration% 单位是毫秒。
+func probeDurationWithMediaInfo(videoPath string) (float64, bool) {
+	for _, inform := range []string{"Video;%Duration%", "General;%Duration%"} {
+		output, err := executeCommandWithTimeout(2*time.Minute, "mediainfo", "--Inform="+inform, videoPath)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(output, "\n") {
+			milliseconds, parseErr := strconv.ParseFloat(strings.TrimSpace(line), 64)
+			if parseErr == nil && milliseconds > 0 {
+				return milliseconds / 1000.0, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// probeDurationFromBlurayPlaylist 从 BDMV/PLAYLIST/*.mpls 解析时长。
+// 蓝光原盘/ISO 里的 .m2ts 容器头不携带 duration：视频流与 mediainfo 都拿不到时，
+// 它所在的播放列表里有准确的 IN_time/OUT_time（单位 45kHz tick），取引用该 m2ts 的播放列表最长时长；
+// 没有匹配到引用时退而取全部播放列表里的最长时长。
+func probeDurationFromBlurayPlaylist(videoPath string) (float64, bool) {
+	playlistDir, clipName := locateBlurayPlaylistDir(videoPath)
+	if playlistDir == "" {
+		return 0, false
+	}
+	entries, err := os.ReadDir(playlistDir)
+	if err != nil {
+		return 0, false
+	}
+	bestMatch := 0.0
+	bestAny := 0.0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.EqualFold(filepath.Ext(entry.Name()), ".mpls") {
+			continue
+		}
+		content, readErr := os.ReadFile(filepath.Join(playlistDir, entry.Name()))
+		if readErr != nil {
+			continue
+		}
+		duration, clips, ok := parseMplsDuration(content)
+		if !ok || duration <= 0 {
+			continue
+		}
+		if duration > bestAny {
+			bestAny = duration
+		}
+		if clipName != "" && clips[clipName] && duration > bestMatch {
+			bestMatch = duration
+		}
+	}
+	if bestMatch > 0 {
+		return bestMatch, true
+	}
+	if bestAny > 0 {
+		return bestAny, true
+	}
+	return 0, false
+}
+
+// locateBlurayPlaylistDir 从媒体文件路径向上找 BDMV 目录，返回 PLAYLIST 目录与 5 位剪辑名。
+func locateBlurayPlaylistDir(videoPath string) (string, string) {
+	clipName := strings.TrimSuffix(filepath.Base(strings.TrimSpace(videoPath)), filepath.Ext(videoPath))
+	if len(clipName) != 5 {
+		clipName = ""
+	}
+	dir := filepath.Dir(videoPath)
+	for depth := 0; depth < 6; depth++ {
+		for _, candidate := range []string{filepath.Join(dir, "PLAYLIST"), filepath.Join(dir, "playlist")} {
+			if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+				return candidate, clipName
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return "", ""
+}
+
+// parseMplsDuration 解析 MPLS 播放列表：返回总时长（秒）与播放列表引用的剪辑名集合。
+func parseMplsDuration(data []byte) (float64, map[string]bool, bool) {
+	if len(data) < 20 || string(data[0:4]) != "MPLS" {
+		return 0, nil, false
+	}
+	playListStart := int(binary.BigEndian.Uint32(data[8:12]))
+	if playListStart < 0 || playListStart+10 > len(data) {
+		return 0, nil, false
+	}
+	itemCount := int(binary.BigEndian.Uint16(data[playListStart+6 : playListStart+8]))
+	offset := playListStart + 10
+	clips := make(map[string]bool, itemCount)
+	var totalTicks uint64
+	for i := 0; i < itemCount; i++ {
+		if offset+2 > len(data) {
+			break
+		}
+		itemLen := int(binary.BigEndian.Uint16(data[offset : offset+2]))
+		if itemLen < 20 || offset+2+itemLen > len(data) {
+			break
+		}
+		item := data[offset+2 : offset+2+itemLen]
+		clips[string(item[0:5])] = true
+		inTime := binary.BigEndian.Uint32(item[12:16])
+		outTime := binary.BigEndian.Uint32(item[16:20])
+		if outTime > inTime {
+			totalTicks += uint64(outTime - inTime)
+		}
+		offset += 2 + itemLen
+	}
+	if totalTicks == 0 {
+		return 0, clips, false
+	}
+	return float64(totalTicks) / 45000.0, clips, true
+}
+
+// parseFlexibleDuration 解析秒数或 hh:mm:ss(.fff) 形式的时长字符串。
+func parseFlexibleDuration(value string) (float64, bool) {
+	trimmed := strings.TrimSpace(value)
+	if trimmed == "" || strings.EqualFold(trimmed, "N/A") {
+		return 0, false
+	}
+	if seconds, err := strconv.ParseFloat(trimmed, 64); err == nil {
+		if seconds > 0 {
+			return seconds, true
+		}
+		return 0, false
+	}
+	parts := strings.Split(trimmed, ":")
+	if len(parts) != 3 {
+		return 0, false
+	}
+	hours, errH := strconv.ParseFloat(parts[0], 64)
+	minutes, errM := strconv.ParseFloat(parts[1], 64)
+	seconds, errS := strconv.ParseFloat(parts[2], 64)
+	if errH != nil || errM != nil || errS != nil {
+		return 0, false
+	}
+	total := hours*3600 + minutes*60 + seconds
+	if total <= 0 {
+		return 0, false
+	}
+	return total, true
 }
 
 func takeScreenshot(videoPath, outputPath string, timePoint float64, subtitleSID int) error {

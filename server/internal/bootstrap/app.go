@@ -377,11 +377,16 @@ func registerRoutes(
 		api.GET("/sites/dupe_options", sitesHandler.DupeOptions)
 		api.GET("/sites/dupe_search_url", sitesHandler.DupeSearchURL)
 		api.POST("/sites/cookie_sync_batch", sitesHandler.BatchUpdateSiteCookies)
+		api.GET("/sites/novahd/import_template", sitesHandler.NovaHDImportTemplate)
+		api.POST("/sites/novahd/import_links", sitesHandler.NovaHDImportLinks)
 		api.POST("/cookiecloud/sync", settingsHandler.CookieCloudSync)
 		api.POST("/test_connection", settingsHandler.TestConnection)
 		api.POST("/upload_image", settingsHandler.UploadImage)
 		api.GET("/settings", settingsHandler.GetSettings)
 		api.POST("/settings", settingsHandler.UpdateSettings)
+		// 单个下载器独立保存/删除：避免为了改一台下载器而全量覆盖整份设置。
+		api.POST("/settings/downloader", settingsHandler.UpsertDownloader)
+		api.POST("/settings/downloader/delete", settingsHandler.DeleteDownloader)
 		api.GET("/downloader_info", settingsHandler.DownloaderInfo)
 		api.GET("/downloaders_list", settingsHandler.DownloadersList)
 		api.GET("/all_downloaders", settingsHandler.AllDownloaders)
@@ -445,6 +450,7 @@ func registerRoutes(
 		api.POST("/cross-seed-data/test-no-auth", crossSeedHandler.TestNoAuth)
 		api.GET("/cross-seed-data/test-no-auth", crossSeedHandler.TestNoAuth)
 		api.POST("/cross-seed-data/delete", crossSeedHandler.DeleteData)
+		api.POST("/cross-seed-data/scan_warnings", crossSeedHandler.ScanWarnings)
 		api.DELETE("/cross-seed-data/delete", crossSeedHandler.DeleteData)
 		api.POST("/cross-seed-data/update_publish_at", crossSeedHandler.UpdatePublishAt)
 
@@ -453,7 +459,9 @@ func registerRoutes(
 		api.POST("/migrate_torrent", migrateHandler.MigrateTorrent)
 
 		api.GET("/publish_logs", migrateHandler.PublishLogs)
+		api.GET("/publish_logs/export", migrateHandler.PublishLogExport)
 		api.POST("/publish_logs/delete", migrateHandler.BatchDeletePublishLogs)
+		api.POST("/publish_logs/clear", migrateHandler.ClearPublishLogs)
 		api.POST("/publish_logs/re_add_downloader", migrateHandler.ReAddPublishLogToDownloader)
 		// 加种补偿：统计卡片 / 批量忽略。批量重加种复用上面的 re_add_downloader（请求体带 ids）。
 		api.GET("/publish_logs/auto_add_stats", migrateHandler.PublishLogAutoAddStats)

@@ -10,6 +10,7 @@ import (
 
 	"github.com/pt-nexus/server/internal/config"
 	"github.com/pt-nexus/server/internal/platform/logx"
+	processingmedia "github.com/pt-nexus/server/internal/service/processing/media"
 	"gopkg.in/yaml.v3"
 )
 
@@ -190,7 +191,7 @@ func mappingValueNode(mapping *yaml.Node, key string) *yaml.Node {
 }
 
 func normalizeTitleForDisplayLocal(title string) string {
-	runes := []rune(strings.TrimSpace(title))
+	runes := []rune(processingmedia.NormalizeBitDepthToken(strings.TrimSpace(title)))
 	if len(runes) == 0 {
 		return ""
 	}

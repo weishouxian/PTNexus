@@ -74,6 +74,20 @@ func TestApplyFiltersSiteCountAndLastPublishRange(t *testing.T) {
 	})
 }
 
+func TestApplyFiltersHasWarning(t *testing.T) {
+	svc := &TorrentDataService{}
+	rows := []map[string]any{
+		{"name": "clean", "warning_count": 0},
+		{"name": "warned", "warning_count": 1},
+		{"name": "missing-field"},
+	}
+
+	got := svc.applyFilters(cloneRows(rows), TorrentsDataParams{HasWarning: true}, nil)
+	if len(got) != 1 || stringValue(got[0]["name"], "") != "warned" {
+		t.Fatalf("期望只保留有告警的行，实际：%v", names(got))
+	}
+}
+
 func cloneRows(rows []map[string]any) []map[string]any {
 	cloned := make([]map[string]any, 0, len(rows))
 	for _, row := range rows {

@@ -104,6 +104,13 @@ func BuildAudioTitlePreviewsFromTracks(components []map[string]any, tracks []par
 	return trackPreviews, previews
 }
 
+// AudioTrackDisplay 把一条音轨拼成标题里的展示写法（编码 + 声道布局 + Atmos）。
+// 参数/返回：track 为结构化音轨；编码键无法识别时返回空串。
+// 副作用：无。
+func AudioTrackDisplay(track parser.AudioTrack) string {
+	return audioTrackDisplay(track)
+}
+
 // audioTrackDisplay 把一条音轨拼成标题里的展示写法：编码 + 声道布局（Atmos 后缀挪到声道之后）。
 // 参数/返回：track 为 extract 包的结构化音轨；编码键无法识别时返回空串。
 // 副作用：无。

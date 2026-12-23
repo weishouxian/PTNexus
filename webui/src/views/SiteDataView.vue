@@ -3771,6 +3771,11 @@ onBeforeUnmount(() => {
   -webkit-overflow-scrolling: touch;
 }
 
+/* 卡片列表是 flex 列的子项，禁止收缩压扁，让溢出量决定滚动范围 */
+.site-card {
+  flex: 0 0 auto;
+}
+
 .site-card-title {
   min-width: 0;
 }
@@ -4653,6 +4658,15 @@ onBeforeUnmount(() => {
 
   .card-head {
     gap: 6px;
+  }
+
+  /* 卡片列表靠 .table-body 约束高度：table-body 是普通块时 .site-data-cards
+     高度只有 auto（会长到内容全高），被外层 .table-card{overflow:hidden} 直接裁掉，
+     自己也到不了溢出状态，结果整列卡片滑不动。这里把 table-body 变成 flex 列，
+     让 .site-data-cards 的 flex:1 / min-height:0 / overflow-y:auto 真正生效。 */
+  .table-body {
+    display: flex;
+    flex-direction: column;
   }
 
   .card-head-left {

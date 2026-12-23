@@ -1,0 +1,218 @@
+site_name: "SBPT"
+
+# SBPT (sbpt.link) 发种映射配置
+# 抓取来源: https://sbpt.link/upload.php (2026-12-19)
+# 表单: action=takeupload.php method=post enctype=multipart/form-data
+# 文件字段: file
+# 关键差异: select 字段名带 [4] 后缀; 无 audiocodec_sel / source_sel / processing_sel;
+#           无 IMDb/豆瓣链接输入框与 technical_info 字段（文件参数写进简介，MediaInfo 内联进 descr）;
+#           tags[4][] 共 14 项; 匿名发布 uplver（由 anonymous.go 默认兜底，无需配置）
+
+upload_file_field: "file"
+
+form_fields:
+  category: "type"
+  medium: "medium_sel[4]"
+  video_codec: "codec_sel[4]"
+  resolution: "standard_sel[4]"
+  team: "team_sel[4]"
+  name: "name"
+  small_descr: "small_descr"
+  description: "descr"
+  "tags[4][]": "tags[4][]"
+
+source_parsers:
+  source_params:
+    type:
+      source_key: "类型"
+    medium:
+      source_key: "媒介"
+    video_codec:
+      source_key: "编码"
+    resolution:
+      source_key: "分辨率"
+    team:
+      source_key: "制作组"
+
+  standard_keys:
+    type:
+      "Movies": "category.movie"
+      "Movies-3D": "category.movie"
+      "电影": "category.movie"
+      "电影(Movie)": "category.movie"
+      "TV-Episode": "category.tv_series"
+      "TV-Pack": "category.tv_series"
+      "电视剧(TV Series)": "category.tv_series"
+      "电视剧": "category.tv_series"
+      "TV-Show": "category.tv_series"
+      "综艺(TV Show)": "category.tv_shows"
+      "综艺": "category.tv_shows"
+      "Documentary": "category.documentaries"
+      "纪录片(Documentary)": "category.documentaries"
+      "纪录片": "category.documentaries"
+      "Animation": "category.animation"
+      "动画(Animation)": "category.animation"
+      "动画": "category.animation"
+      "Music Videos": "category.mv"
+      "音乐短片(MV)": "category.mv"
+      "Music": "category.music"
+      "音乐(Music)": "category.music"
+      "音乐": "category.music"
+      "Sports": "category.sports"
+      "体育(Sport)": "category.sports"
+      "体育": "category.sports"
+      "Others": "category.other"
+      "其他": "category.other"
+
+    medium:
+      "UHD Blu-ray": "medium.uhd_bluray"
+      "UHD原盘": "medium.uhd_bluray"
+      "UHD DIY": "medium.uhd_diy"
+      "FHD Blu-ray": "medium.bluray"
+      "BD原盘": "medium.bluray"
+      "Blu-ray": "medium.bluray"
+      "BD DIY": "medium.bluray_diy"
+      "Blu-ray DIY": "medium.bluray_diy"
+      "MiniBD": "medium.minibd"
+      "Remux": "medium.remux"
+      "Encode": "medium.encode"
+      "WEB-DL": "medium.webdl"
+      "WEBRip": "medium.webrip"
+      "BDRip": "medium.bdrip"
+      "HDTV": "medium.hdtv"
+      "TV": "medium.hdtv"
+      "DVD": "medium.dvd"
+      "DVDR": "medium.dvdr"
+      "HD DVD": "medium.hddvd"
+      "CD": "medium.cd"
+      "Track": "medium.track"
+      "Other": "medium.other"
+
+    video_codec:
+      "H.264 / AVC": "video.h264"
+      "H.264": "video.h264"
+      "H.265 / HEVC": "video.h265"
+      "H.265": "video.h265"
+      "HEVC": "video.h265"
+      "VC-1": "video.vc1"
+      "MPEG-2": "video.mpeg2"
+      "MPEG-4 Part 2": "video.xvid"
+      "Xvid": "video.xvid"
+      "DivX": "video.xvid"
+      "VP8": "video.vp8"
+      "VP9": "video.vp9"
+      "ProRes": "video.prores"
+      "AV1": "video.av1"
+      "H.266 / VVC": "video.other"
+      "Other": "video.other"
+
+    resolution:
+      "8K": "resolution.r4320p"
+      "4K": "resolution.r2160p"
+      "2160p": "resolution.r2160p"
+      "1080p": "resolution.r1080p"
+      "1080i": "resolution.r1080i"
+      "720p": "resolution.r720p"
+      "SD": "resolution.sd"
+
+    team:
+      "HDS": "team.hds"
+      "CHD": "team.chd"
+      "MySiLU": "team.mysilu"
+      "WiKi": "team.wiki"
+      "Other": "team.other"
+
+mappings:
+  # type 分类: 401=电影 402=电视剧 403=综艺 404=纪录片 405=动画 406=音乐短片(MV) 407=体育 408=音乐 409=其他
+  type:
+    "category.movie": "401"
+    "category.tv_series": "402"
+    "category.tv_shows": "403"
+    "category.documentaries": "404"
+    "category.animation": "405"
+    "category.cartoon": "405"
+    "category.mv": "406"
+    "category.sports": "407"
+    "category.music": "408"
+    "category.audio": "408"
+    "category.audiobook": "408"
+    "category.other": "409"
+    "default": "409"
+
+  # medium_sel[4] 媒介: 1=Blu-ray 2=HD DVD 3=Remux 4=MiniBD 5=HDTV 6=DVDR 7=Encode
+  #                    8=CD 9=Track 10=WEB-DL 11=WEBRip 12=BDRip
+  medium:
+    "medium.bluray": "1"
+    "medium.uhd_bluray": "1"
+    "medium.bluray_diy": "1"
+    "medium.uhd_diy": "1"
+    "medium.hddvd": "2"
+    "medium.remux": "3"
+    "medium.minibd": "4"
+    "medium.hdtv": "5"
+    "medium.dvd": "6"
+    "medium.dvdr": "6"
+    "medium.encode": "7"
+    "medium.cd": "8"
+    "medium.track": "9"
+    "medium.webdl": "10"
+    "medium.webrip": "11"
+    "medium.bdrip": "12"
+    "medium.other": "7"
+    "default": "1"
+
+  # codec_sel[4] 视频编码: 1=H.264/AVC 2=VC-1 3=MPEG-4 Part 2 4=MPEG-2 5=Other
+  #                      6=H.265/HEVC 7=VP8 8=VP9 9=ProRes 10=H.266/VVC
+  video_codec:
+    "video.h264": "1"
+    "video.x264": "1"
+    "video.vc1": "2"
+    "video.mpeg4": "3"
+    "video.xvid": "3"
+    "video.divx": "3"
+    "video.mpeg2": "4"
+    "video.h265": "6"
+    "video.x265": "6"
+    "video.hevc": "6"
+    "video.vp8": "7"
+    "video.vp9": "8"
+    "video.prores": "9"
+    "video.av1": "5"
+    "video.other": "5"
+    "default": "5"
+
+  # standard_sel[4] 分辨率: 5=2160p 1=1080p 2=1080i 3=720p 4=SD
+  resolution:
+    "resolution.r4320p": "5"
+    "resolution.r2160p": "5"
+    "resolution.r1440p": "5"
+    "resolution.r1080p": "1"
+    "resolution.r1080i": "2"
+    "resolution.r720p": "3"
+    "resolution.sd": "4"
+    "resolution.other": "4"
+    "default": "4"
+
+  # team_sel[4] 制作组: 1=HDS 2=CHD 3=MySiLU 4=WiKi 5=Other
+  team:
+    "team.hds": "1"
+    "team.chd": "2"
+    "team.mysilu": "3"
+    "team.wiki": "4"
+    "team.other": "5"
+    "default": "5"
+
+  # tags[4][] 标签: 1=中英双语字幕 2=原盘BDMV 4=DIY 5=国语 6=粤语 7=3D 8=mUHD
+  #                9=UHD Blu-ray 10=Remux 12=WEB-DL 13=CC 14=特效字幕 15=合集 16=原盘ISO
+  tag:
+    "tag.中字": "1"
+    "tag.DIY": "4"
+    "tag.国语": "5"
+    "tag.粤语": "6"
+    "tag.3d": "7"
+    "tag.Remux": "10"
+    "tag.WEB-DL": "12"
+    "tag.cc": "13"
+    "tag.特效": "14"
+    "tag.合集": "15"
+    "default": null

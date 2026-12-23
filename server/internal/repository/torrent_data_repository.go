@@ -628,6 +628,64 @@ func (r *TorrentDataRepository) SizeByHashes(hashes []string) (map[string]int64,
 	return result, nil
 }
 
+// OfficialSitesByHashes 按 hash 批量读取官种站（official_site），供发种日志导出「是否是官种」列使用。
+// 参数/返回：hashes 为种子 infohash（大小写与首尾空格不敏感、自动去重）；返回 hash(小写) → 官种站昵称 与 error。
+// 失败场景：数据库查询失败返回 error；hashes 为空时返回空映射且不执行 SQL。
+// 副作用：只读 torrents / seed_parameters；不过滤 is_hidden（历史种子同样需要判定）。
+//
+// 口径：先查 torrents.official_site，未命中的再回退 seed_parameters.official_site（历史记录只回填了后者时兜底）。
+// 只保留非空官种站：空值表示制作组未登记为任何站点的官组，即非官种。
+func (r *TorrentDataRepository) OfficialSitesByHashes(hashes []string) (map[string]string, error) {
+	result := map[string]string{}
+	if r == nil || r.store == nil || r.store.DB == nil {
+		return result, errors.New("torrent data repo is nil")
+	}
+	cleaned := compactLowerStrings(hashes)
+	if len(cleaned) == 0 {
+		return result, nil
+	}
+
+	type officialRow struct {
+		Hash         string `gorm:"column:hash"`
+		OfficialSite string `gorm:"column:official_site"`
+	}
+	collect := func(table string) error {
+		rows := make([]officialRow, 0, len(cleaned))
+		sql := "SELECT LOWER(TRIM(hash)) AS hash, official_site FROM " + table + " WHERE LOWER(TRIM(hash)) IN ? AND official_site IS NOT NULL AND TRIM(official_site) != ''"
+		if err := r.store.DB.Raw(sql, cleaned).Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			key := strings.ToLower(strings.TrimSpace(row.Hash))
+			if key == "" {
+				continue
+			}
+			if strings.TrimSpace(result[key]) != "" {
+				continue
+			}
+			result[key] = strings.TrimSpace(row.OfficialSite)
+		}
+		return nil
+	}
+	if err := collect("torrents"); err != nil {
+		return nil, err
+	}
+	// seed_parameters 兜底：只补 torrents 里没命中的 hash。
+	missing := make([]string, 0, len(cleaned))
+	for _, hash := range cleaned {
+		if strings.TrimSpace(result[hash]) == "" {
+			missing = append(missing, hash)
+		}
+	}
+	if len(missing) > 0 {
+		if err := collect("seed_parameters"); err != nil {
+			return nil, err
+		}
+	}
+	return result, nil
+}
+
+// UploadTotalsByHash 按 hash 汇总上传量（字节），用于「一种多站」等页面展示种子总上传量。
 func (r *TorrentDataRepository) UploadTotalsByHash() (map[string]int64, error) {
 	rows := make([]TorrentUploadTotal, 0)
 	if err := r.store.DB.Raw("SELECT hash, SUM(uploaded) AS total_uploaded FROM torrent_upload_stats WHERE (is_hidden = 0 OR is_hidden IS NULL) GROUP BY hash").Scan(&rows).Error; err != nil {
@@ -798,6 +856,13 @@ func (r *TorrentDataRepository) SeedParameterSourceStatusByNames() (map[string]S
 	return result, nil
 }
 
+// SeedParameterWarning 是发布前提醒的一条告警（与前端 buildCrossSeedWarnings 及 seed_parameters.warnings_json 同构）。
+type SeedParameterWarning struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Message string `json:"message"`
+}
+
 // SeedParameterBasics 描述某个种子名对应的类型/媒介/地区标准值与标签。
 type SeedParameterBasics struct {
 	HasRecord bool
@@ -807,16 +872,20 @@ type SeedParameterBasics struct {
 	// Tags 是该种子名下所有站点发布参数里出现过的标签并集（去重保序），用于「一种多站」按标签筛选。
 	// 与类型/媒介/地区「择优取一行」不同：同一种子在不同站点可能带不同标签，取并集才不会漏筛。
 	Tags []string
+	// Warnings 是该种子名下所有站点发布参数告警的去重并集（扫描/编辑保存时已落库在 seed_parameters）。
+	Warnings []SeedParameterWarning
 }
 
 type nameSeedParameterBasics struct {
-	Name       string  `gorm:"column:name"`
-	Type       *string `gorm:"column:type"`
-	Medium     *string `gorm:"column:medium"`
-	Source     *string `gorm:"column:source"`
-	Tags       *string `gorm:"column:tags"`
-	IsReviewed int     `gorm:"column:is_reviewed"`
-	UpdatedAt  *string `gorm:"column:updated_at"`
+	Name         string  `gorm:"column:name"`
+	Type         *string `gorm:"column:type"`
+	Medium       *string `gorm:"column:medium"`
+	Source       *string `gorm:"column:source"`
+	Tags         *string `gorm:"column:tags"`
+	WarningCount *int    `gorm:"column:warning_count"`
+	WarningsJSON *string `gorm:"column:warnings_json"`
+	IsReviewed   int     `gorm:"column:is_reviewed"`
+	UpdatedAt    *string `gorm:"column:updated_at"`
 }
 
 // SeedParameterBasicsByNames 汇总每个种子名的类型/媒介/地区标准值与标签，供「一种多站」列表展示与筛选。
@@ -827,6 +896,8 @@ func (r *TorrentDataRepository) SeedParameterBasicsByNames() (map[string]SeedPar
 	rows := make([]nameSeedParameterBasics, 0)
 	query := `
 		SELECT name, type, medium, source, tags,
+		       COALESCE(warning_count, 0) AS warning_count,
+		       COALESCE(warnings_json, '') AS warnings_json,
 		       CASE WHEN is_reviewed THEN 1 ELSE 0 END AS is_reviewed,
 		       updated_at
 		FROM seed_parameters
@@ -846,6 +917,7 @@ func (r *TorrentDataRepository) SeedParameterBasicsByNames() (map[string]SeedPar
 		merged := result[name]
 		merged.HasRecord = true
 		merged.Tags = appendUniqueTags(merged.Tags, parseSeedParameterTags(row.Tags)...)
+		merged.Warnings = appendUniqueWarnings(merged.Warnings, parseSeedParameterWarnings(row.WarningsJSON)...)
 		if previous, exists := picked[name]; exists && !preferSeedParameterBasics(row, previous) {
 			result[name] = merged
 			continue
@@ -879,6 +951,52 @@ func parseSeedParameterTags(raw *string) []string {
 		}
 	}
 	return result
+}
+
+// parseSeedParameterWarnings 解析 seed_parameters.warnings_json（JSON 数组字符串，如 [{"key":"...","label":"...","message":"..."}]）。
+// 参数/返回：raw 为数据库列值；空值或非法 JSON 返回 nil，元素保留 key/label/message（去空白）。
+// 失败场景：JSON 解析失败时返回 nil（按无告警处理，不影响列表其它字段）。
+// 副作用：无。
+func parseSeedParameterWarnings(raw *string) []SeedParameterWarning {
+	text := strings.TrimSpace(derefString(raw))
+	if text == "" {
+		return nil
+	}
+	var warnings []SeedParameterWarning
+	if err := json.Unmarshal([]byte(text), &warnings); err != nil {
+		return nil
+	}
+	result := make([]SeedParameterWarning, 0, len(warnings))
+	for _, warning := range warnings {
+		warning.Key = strings.TrimSpace(warning.Key)
+		warning.Label = strings.TrimSpace(warning.Label)
+		warning.Message = strings.TrimSpace(warning.Message)
+		if warning.Key == "" && warning.Message == "" {
+			continue
+		}
+		result = append(result, warning)
+	}
+	return result
+}
+
+// appendUniqueWarnings 合并告警并按 key+message 去重，保留首次出现顺序。
+func appendUniqueWarnings(existing []SeedParameterWarning, incoming ...SeedParameterWarning) []SeedParameterWarning {
+	if len(incoming) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(incoming))
+	for _, warning := range existing {
+		seen[warning.Key+"\x00"+warning.Message] = struct{}{}
+	}
+	for _, warning := range incoming {
+		identity := warning.Key + "\x00" + warning.Message
+		if _, ok := seen[identity]; ok {
+			continue
+		}
+		seen[identity] = struct{}{}
+		existing = append(existing, warning)
+	}
+	return existing
 }
 
 // appendUniqueTags 追加标签并去重，保留首次出现顺序。

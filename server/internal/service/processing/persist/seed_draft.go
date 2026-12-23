@@ -94,7 +94,7 @@ func (d *SeedDraft) ApplyReviewExtract(review parser.ReviewExtractedData, detail
 	}
 
 	if strings.TrimSpace(review.Title) != "" {
-		d.Title = strings.TrimSpace(review.Title)
+		d.Title = processingmedia.NormalizeBitDepthToken(strings.TrimSpace(review.Title))
 	}
 
 	d.Statement = strings.TrimSpace(review.Statement)
@@ -536,6 +536,8 @@ func (d *SeedDraft) ToSeedParameterRecord() map[string]any {
 		"title_components":          string(encodedComponents),
 		"removed_ardtudeclarations": string(encodedRemoved),
 		"is_reviewed":               d.IsReviewed,
+		"warning_count":             0,
+		"warnings_json":             "",
 		"mediainfo_status":          strings.TrimSpace(d.MediainfoStatus),
 		"bdinfo_task_id":            d.BDInfoTaskID,
 		"bdinfo_started_at":         d.BDInfoStartedAt,

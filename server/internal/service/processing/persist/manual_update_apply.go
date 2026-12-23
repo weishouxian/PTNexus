@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/pt-nexus/server/internal/platform/logx"
+	crossseed "github.com/pt-nexus/server/internal/service/crossseed"
 	processingack "github.com/pt-nexus/server/internal/service/processing/acknowledgment"
 	processingtitle "github.com/pt-nexus/server/internal/service/processing/title"
 )
@@ -72,6 +73,10 @@ func ApplyManualUpdateFromPayload(
 		standardized["official_site"] = officialSite
 	}
 	applyManualUpdateTeamAcknowledgment(repo, record)
+	// 编辑保存时同步重算「发布前提醒」：还有问题就把新告警落库，修完没问题则自动清空（取消警告）。
+	warnings := crossseed.BuildWarningsFromSeedRecord(record)
+	record["warning_count"] = len(warnings)
+	record["warnings_json"] = crossseed.EncodeWarnings(warnings)
 	if err := upsertManualSeedParameter(repo, record); err != nil {
 		return map[string]any{"success": false, "message": "更新失败: " + err.Error()}, 500
 	}

@@ -54,6 +54,8 @@ func FinalizeFetchedSeed(input FinalizeFetchedSeedInput) (FinalizeFetchedSeedRes
 	if draft == nil {
 		return FinalizeFetchedSeedResult{}, errors.New("seed draft is nil")
 	}
+	// 标题里的色深统一成标准写法（10bits -> 10bit），后续组件解析与落库标题都以此为准。
+	draft.Title = processingmedia.NormalizeBitDepthToken(draft.Title)
 
 	formatIsMediainfo, formatIsBDInfo, formatReason := processingmedia.ValidateMediaInfoFormat(draft.Mediainfo)
 	mediainfoValid := formatIsMediainfo || formatIsBDInfo

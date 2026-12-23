@@ -84,8 +84,14 @@ func Publish(input publisher.PublishInput) (publisher.PublishResult, error) {
 		return publishsites.PublishTCCF(input)
 	case "hxpt":
 		return publishsites.PublishHXPT(input)
+	case "pthive":
+		return publishsites.PublishPTHive(input)
+	case "discfan":
+		return publishsites.PublishDiscFan(input)
 	case "colapt", "cola":
 		return publishsites.PublishColapt(input)
+	case "yzyy":
+		return publishsites.PublishYzYY(input)
 	default:
 		return publisher.PublishPublic(input)
 	}

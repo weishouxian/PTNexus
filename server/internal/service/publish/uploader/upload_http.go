@@ -138,6 +138,19 @@ func AsRejectedError(err error) (string, bool) {
 // HTTP 401/403 视为“站点拒绝/无权访问”，提示统一收敛为「检查 Cookie 是否失效或是否有发种权限」，不再倾倒整页 HTML。
 // 副作用：发起 HTTP 请求并读取响应正文。
 func TryUploadTorrent(uploadURL, baseURL, cookie, fileField string, torrentFile []byte, fileName string, formFields map[string]string) (string, bool, string, error) {
+	return tryUploadTorrent(uploadURL, baseURL, cookie, fileField, torrentFile, fileName, formFields, nil)
+}
+
+// TryUploadTorrentMulti 与 TryUploadTorrent 相同，但额外支持「同一字段名多值」提交（如 PHP 的 tags[5][] 复选框数组）。
+// 参数/返回：formFields 为单值字段；multiFields 的 key 为表单字段名（可带 []）、value 为按顺序提交的多个值；
+// 返回与 TryUploadTorrent 一致。
+// 失败场景与 TryUploadTorrent 一致。
+// 副作用：发起 HTTP 请求并读取响应正文。
+func TryUploadTorrentMulti(uploadURL, baseURL, cookie, fileField string, torrentFile []byte, fileName string, formFields map[string]string, multiFields map[string][]string) (string, bool, string, error) {
+	return tryUploadTorrent(uploadURL, baseURL, cookie, fileField, torrentFile, fileName, formFields, multiFields)
+}
+
+func tryUploadTorrent(uploadURL, baseURL, cookie, fileField string, torrentFile []byte, fileName string, formFields map[string]string, multiFields map[string][]string) (string, bool, string, error) {
 	detailLines := []string{
 		fmt.Sprintf("正在上传种子文件..."),
 		fmt.Sprintf("上传端点: %s (文件字段: %s)", strings.TrimSpace(uploadURL), strings.TrimSpace(fileField)),
@@ -156,6 +169,18 @@ func TryUploadTorrent(uploadURL, baseURL, cookie, fileField string, torrentFile 
 			continue
 		}
 		_ = writer.WriteField(key, value)
+	}
+	for key, values := range multiFields {
+		trimmedKey := strings.TrimSpace(key)
+		if trimmedKey == "" {
+			continue
+		}
+		for _, value := range values {
+			if strings.TrimSpace(value) == "" {
+				continue
+			}
+			_ = writer.WriteField(trimmedKey, value)
+		}
 	}
 	part, createFileErr := writer.CreateFormFile(fileField, fileName)
 	if createFileErr != nil {

@@ -1,5 +1,5 @@
-# 好多油（HDU, pt.upxin.net）发种映射配置
-# 抓取来源: https://pt.upxin.net/upload.php（2026-12-13，登录态实测）
+# 好多油（HDU, pt.hdupt.com）发种映射配置
+# 抓取来源: https://pt.hdupt.com/upload.php（2026-12-13，登录态实测）
 # 表单: action=takeupload.php method=post enctype=multipart/form-data，文件字段 file
 # 关键差异:
 #   - 六个维度 select 无 [N] 后缀（medium_sel/codec_sel/audiocodec_sel/standard_sel/processing_sel/team_sel）

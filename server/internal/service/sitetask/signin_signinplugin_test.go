@@ -40,6 +40,13 @@ func TestIsSigninPluginPage(t *testing.T) {
 	if isSigninPluginPage("https://demo.test/attendance.php", nexusPHPSuccessPage) {
 		t.Fatal("attendance.php 不该被插件链路抢走")
 	}
+	// 带图形验证码的 attendance.php（樱花）：页面有 imagehash，但没有 plugin_sign-in 的任何痕迹。
+	if isSigninPluginPage("https://pt.yinghuapt.top/attendance.php", nexusPHPCaptchaFormPage("hash-abc")) {
+		t.Fatal("带图形验证码的 attendance.php 不该被插件链路抢走")
+	}
+	if !isNexusPHPAttendancePage("https://pt.yinghuapt.top/attendance.php", nexusPHPCaptchaFormPage("hash-abc")) {
+		t.Fatal("带图形验证码的 attendance.php 必须走 NexusPHP 链路")
+	}
 }
 
 // TestParseSigninPluginLanding 验证首页按钮状态的两种识别。

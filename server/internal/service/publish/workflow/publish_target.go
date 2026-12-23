@@ -23,7 +23,7 @@ import (
 var (
 	publishTitleExcludedComponentKeys = []string{"色深", "剧集状态", "帧率"}
 
-	publishTitleBitDepthPattern  = regexp.MustCompile(`(?i)\b(?:8|10|12|16|24)bit\b`)
+	publishTitleBitDepthPattern  = regexp.MustCompile(`(?i)\b(?:8|10|12|16|24)\s*bits?\b`)
 	publishTitleStatusPattern    = regexp.MustCompile(`(?i)\bComplete\b`)
 	publishTitleFrameRatePattern = regexp.MustCompile(`(?i)\b\d{2,3}(?:\.\d+)?\s*FPS\b`)
 
@@ -183,11 +183,14 @@ func applySiteAudioTrackPolicy(targetInfo map[string]any, uploadData map[string]
 		uploadData["standardized_params"] = map[string]any{"audio_codec": selected.CodecKey}
 	}
 
-	// 同步改标题里的音频编码 token（仅本次发种标题，不动库内）。
-	newTitle := processingmedia.ReplaceTitleAudioCodecToken(title, selected.CodecKey)
-	if newTitle == "" {
+	// 同步改标题里的整段音频规格（编码 + 声道 + Atmos）与标题组件/各标题缓存字段，
+	// 保证发布到站点的标题与重选后的 audio_codec 保持一致（不动库内 seed_parameters）。
+	audioDisplay := processingtitle.AudioTrackDisplay(selected)
+	newTitle := processingmedia.ReplaceTitleAudioDisplayToken(title, audioDisplay)
+	if strings.TrimSpace(newTitle) == "" {
 		newTitle = title
 	}
+	syncPublishTitleAfterAudioPolicy(uploadData, newTitle, audioDisplay, selected.CodecKey)
 
 	appendLog(fmt.Sprintf("多音轨策略(%s)：%s → %s（音轨 %d/%d，%d kbps）",
 		audioTrackPolicyLabel(policy),
@@ -197,7 +200,102 @@ func applySiteAudioTrackPolicy(targetInfo map[string]any, uploadData map[string]
 		len(tracks),
 		int(selected.BitRateKbps),
 	))
+	if newTitle != title {
+		appendLog(fmt.Sprintf("发布标题已同步音频规格：%s", newTitle))
+	}
 	return newTitle, mediainfo
+}
+
+// syncPublishTitleAfterAudioPolicy 把多音轨策略重选后的标题与音频规格同步到发布数据的各个标题入口。
+// 参数/返回：uploadData 为发布字段（原地更新）；newTitle 为已替换音频规格的标题；audioDisplay 为选中音轨展示串；
+// audioCodec 为选中音轨的标准编码键。无返回值。
+// 失败场景：uploadData 为空或字段缺失时跳过对应项。
+// 副作用：更新 uploadData 的 title/title_components/raw_params_for_preview/complete_publish_params/final_publish_parameters 中对应字段。
+//
+// 背景：不同站点发布器读取标题的位置不同（公共发布器用 input.Title，部分站点从 uploadData["title"] 或
+// title_components 重建，发种日志则从 final_publish_parameters/raw_params_for_preview 取标题），
+// 只改入参 title 会出现站点标题已换、日志或组件仍是旧音频编码的不一致。
+func syncPublishTitleAfterAudioPolicy(uploadData map[string]any, newTitle, audioDisplay, audioCodec string) {
+	if uploadData == nil {
+		return
+	}
+	if trimmed := strings.TrimSpace(newTitle); trimmed != "" {
+		uploadData["title"] = trimmed
+		setMapStringField(uploadData["raw_params_for_preview"], "final_main_title", trimmed)
+		setMapStringField(uploadData["complete_publish_params"], "final_main_title", trimmed)
+		setMapStringField(uploadData["final_publish_parameters"], "主标题 (预览)", trimmed)
+		setMapStringField(uploadData["final_publish_parameters"], "final_main_title", trimmed)
+	}
+	if strings.TrimSpace(audioCodec) != "" {
+		setMapStringField(uploadData["raw_params_for_preview"], "audio_codec", audioCodec)
+		if complete, ok := uploadData["complete_publish_params"].(map[string]any); ok && complete != nil {
+			setMapStringField(complete["standardized_params"], "audio_codec", audioCodec)
+		}
+	}
+
+	rawComponents, exists := uploadData["title_components"]
+	if !exists || rawComponents == nil {
+		return
+	}
+	components := parsePublishTitleComponents(rawComponents)
+	if len(components) == 0 {
+		return
+	}
+	updated, changed := replaceTitleAudioComponentValue(components, audioDisplay)
+	if !changed {
+		return
+	}
+	if _, wasString := rawComponents.(string); wasString {
+		if encoded, err := json.Marshal(updated); err == nil {
+			uploadData["title_components"] = string(encoded)
+		}
+		return
+	}
+	uploadData["title_components"] = updated
+}
+
+// replaceTitleAudioComponentValue 复制标题组件并把「音频编码」组件值替换为指定音轨展示串。
+// 参数/返回：components 为标题组件列表；audioDisplay 为新展示串；返回新组件列表与是否命中「音频编码」组件。
+// 失败场景：未命中组件或入参为空时原样返回、changed=false；不修改入参组件。
+// 副作用：无。
+func replaceTitleAudioComponentValue(components []any, audioDisplay string) ([]any, bool) {
+	display := strings.TrimSpace(audioDisplay)
+	if len(components) == 0 || display == "" {
+		return components, false
+	}
+	updated := make([]any, len(components))
+	found := false
+	for idx, item := range components {
+		component, ok := item.(map[string]any)
+		if !ok || component == nil {
+			updated[idx] = item
+			continue
+		}
+		cloned := make(map[string]any, len(component)+1)
+		for key, value := range component {
+			cloned[key] = value
+		}
+		if strings.TrimSpace(toStringAny(cloned["key"], "")) == "音频编码" {
+			found = true
+			if strings.TrimSpace(toStringAny(cloned["value"], "")) != display {
+				cloned["value"] = display
+			}
+		}
+		updated[idx] = cloned
+	}
+	return updated, found
+}
+
+// setMapStringField 在 map 字段已存在时原地更新其字符串值；map 不存在或键缺失时不做新增。
+func setMapStringField(raw any, key, value string) {
+	target, ok := raw.(map[string]any)
+	if !ok || target == nil {
+		return
+	}
+	if _, exists := target[key]; !exists {
+		return
+	}
+	target[key] = value
 }
 
 // audioTrackPolicyLabel 返回策略的中文标签（用于日志）。
@@ -229,6 +327,8 @@ func resolvePublishMainTitle(siteCode string, uploadData map[string]any, torrent
 	if baseTitle == "" {
 		baseTitle = strings.TrimSpace(toStringAny(uploadData["name"], filepath.Base(torrentPath)))
 	}
+	// 站点侧统一规范化色深写法：10bits / 10 bits -> 10bit。
+	baseTitle = processingmedia.NormalizeBitDepthToken(baseTitle)
 	if !strings.EqualFold(strings.TrimSpace(siteCode), "qingwapt") {
 		return baseTitle
 	}

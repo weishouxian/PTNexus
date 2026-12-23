@@ -42,8 +42,10 @@ type subtitleStreamCandidate struct {
 	IsSupported   bool
 }
 
-// ShouldUseScreenshotPreview 判断当前视频是否需要进入候选截图选择流程。
-// 参数/返回：input 为截图上下文；返回 true 表示字幕未被明确识别为中文，应展示候选截图。
+// ShouldUseScreenshotPreview 判断当前视频是否需要进入候选截图选择/待人工确认流程。
+// 参数/返回：input 为截图上下文；返回 true 表示存在可用但未确认的字幕流，需人工确认时间点。
+// 口径：中文字幕已确认 → 直接智能选点出图；完全没有字幕流（如 YouTube/HDSWEB 源）→ 直接按无字幕出图并置 none，
+// 因为没有字幕时间点可确认，置 pending 只会让每个无字幕种子反复要求「确认截图」。
 // 失败场景：探测字幕流过程中发生错误时返回 false 与错误，由调用方决定是否回退直出。
 // 副作用：会读取视频文件；启用盒子代理时会向代理发起字幕流探测请求。
 func ShouldUseScreenshotPreview(input ScreenshotGenerateInput) (bool, error) {
@@ -51,7 +53,18 @@ func ShouldUseScreenshotPreview(input ScreenshotGenerateInput) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return inspection.SubtitleState != ScreenshotSubtitleStateConfirmedChinese, nil
+	return screenshotReviewNeededForSubtitleState(inspection.SubtitleState), nil
+}
+
+// screenshotReviewNeededForSubtitleState 依据字幕流状态判定是否需要人工确认/候选截图。
+// 仅「可用但未确认」需要人工确认；已确认中文或无可用字幕轨均直接出图。
+func screenshotReviewNeededForSubtitleState(state ScreenshotSubtitleState) bool {
+	switch state {
+	case ScreenshotSubtitleStateConfirmedChinese, ScreenshotSubtitleStateNoUsableSubtitle:
+		return false
+	default:
+		return true
+	}
 }
 
 // resolveMediaTextFromScreenshotInput 从截图输入里取出 MediaInfo/BDInfo 文本。

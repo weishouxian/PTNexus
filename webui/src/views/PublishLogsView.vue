@@ -38,6 +38,17 @@
         @keyup.enter="applyFilters"
       />
 
+      <el-date-picker
+        v-model="timeRange"
+        type="datetimerange"
+        range-separator="至"
+        start-placeholder="开始时间"
+        end-placeholder="结束时间"
+        value-format="YYYY-MM-DD HH:mm:ss"
+        style="width: 360px; margin-right: 15px"
+        @change="applyFilters"
+      />
+
       <el-select
         v-model="sceneFilter"
         placeholder="场景"
@@ -48,19 +59,6 @@
         <el-option label="一站多种" value="multi_torrent" />
         <el-option label="自动发种" value="auto_seed" />
         <el-option label="定时发种" value="scheduled_seeding" />
-      </el-select>
-
-      <el-select
-        v-model="triggerFilter"
-        placeholder="触发（如：批量转种-1）"
-        clearable
-        filterable
-        allow-create
-        default-first-option
-        style="width: 180px; margin-right: 15px"
-      >
-        <el-option label="手动" value="manual" />
-        <el-option label="队列" value="queue" />
       </el-select>
 
       <el-input
@@ -101,6 +99,14 @@
       </el-select>
 
       <el-input
+        v-model="sourceSiteFilter"
+        placeholder="源站点"
+        clearable
+        style="width: 140px; margin-right: 15px"
+        @keyup.enter="applyFilters"
+      />
+
+      <el-input
         v-model="targetSiteFilter"
         placeholder="目标站点"
         clearable
@@ -110,15 +116,24 @@
 
       <el-button type="primary" plain @click="applyFilters">查询</el-button>
       <el-button type="danger" plain style="margin-left: 8px" @click="clearFilters">清空</el-button>
+      <el-button
+        type="success"
+        plain
+        style="margin-left: 8px"
+        :loading="exportingLogs"
+        @click="exportLogs"
+      >
+        导出 CSV
+      </el-button>
       </MobileFilterCollapse>
       <el-button
         type="danger"
         plain
         style="margin-left: 8px"
-        :disabled="selectedRows.length === 0"
-        @click="batchDeleteSelected"
+        :loading="clearingLogs"
+        @click="clearAllLogs"
       >
-        批量删除{{ selectedRows.length > 0 ? ` (${selectedRows.length})` : '' }}
+        清空日志
       </el-button>
       <el-button
         type="warning"
@@ -519,12 +534,15 @@ const paginationLayout = computed(() =>
 
 const searchQuery = ref('')
 const statusFilter = ref('')
-const triggerFilter = ref('')
 const sceneFilter = ref('')
 const queueGroupFilter = ref('')
+const sourceSiteFilter = ref('')
 const targetSiteFilter = ref('')
 /** 加种补偿筛选：pending（failed+retrying）/ ok,shared / abandoned / ignored */
 const autoAddStatusFilter = ref('')
+/** 时间范围（加入时间 created_at），[开始, 结束]，格式 YYYY-MM-DD HH:mm:ss；空数组表示不限 */
+const timeRange = ref<string[]>([])
+const exportingLogs = ref(false)
 
 /** 加种补偿计数（顶部卡片）：只统计「站点已发布」的记录，与后端 CountAutoAddStatus 口径一致。 */
 type AutoAddStats = {
@@ -586,16 +604,37 @@ const readStringSetting = (value: unknown) => {
   return String(value)
 }
 
+const readTimeRangeFromFilters = (filters: Record<string, unknown>) => {
+  const start = readStringSetting(filters.start_time).trim()
+  const end = readStringSetting(filters.end_time).trim()
+  return start && end ? [start, end] : []
+}
+
+/** 当前筛选条件（列表查询与导出共用，保证导出范围与页面筛选一致；不含分页） */
+const buildFilterParams = () => ({
+  search: searchQuery.value.trim(),
+  status: statusFilter.value,
+  scene: sceneFilter.value,
+  queue_group_id: queueGroupFilter.value.trim(),
+  source_site: sourceSiteFilter.value.trim(),
+  target_site: targetSiteFilter.value.trim(),
+  auto_add_status: autoAddStatusFilter.value.trim(),
+  start_time: (timeRange.value?.[0] || '').trim(),
+  end_time: (timeRange.value?.[1] || '').trim(),
+})
+
 const buildUiSettings = () => ({
   page_size: pageSize.value,
   search_query: searchQuery.value,
   active_filters: {
     status: statusFilter.value,
-    trigger: triggerFilter.value,
     scene: sceneFilter.value,
     queue_group_id: queueGroupFilter.value,
+    source_site: sourceSiteFilter.value,
     target_site: targetSiteFilter.value,
     auto_add_status: autoAddStatusFilter.value,
+    start_time: (timeRange.value?.[0] || '').trim(),
+    end_time: (timeRange.value?.[1] || '').trim(),
   },
 })
 
@@ -610,11 +649,12 @@ const loadUiSettings = async () => {
     const activeFilters = settings?.active_filters
     if (isRecord(activeFilters)) {
       statusFilter.value = readStringSetting(activeFilters.status)
-      triggerFilter.value = readStringSetting(activeFilters.trigger)
       sceneFilter.value = readStringSetting(activeFilters.scene)
       queueGroupFilter.value = readStringSetting(activeFilters.queue_group_id)
+      sourceSiteFilter.value = readStringSetting(activeFilters.source_site)
       targetSiteFilter.value = readStringSetting(activeFilters.target_site)
       autoAddStatusFilter.value = readStringSetting(activeFilters.auto_add_status)
+      timeRange.value = readTimeRangeFromFilters(activeFilters)
     }
   } catch (e) {
     console.error('加载发布日志 UI 设置时出错:', e)
@@ -702,7 +742,7 @@ const formatDateTimeTwoLines = (raw: string) => {
 /** 卡片里时间压成一行，表格用的两行版在窄屏会把卡片撑高 */
 const formatDateTimeOneLine = (raw: string) => formatDateTimeTwoLines(raw).replace(/\n/g, ' ')
 
-/** 卡片勾选与表格 selection 共用 selectedRows，批量删除按钮不用区分来源 */
+/** 卡片勾选与表格 selection 共用 selectedRows，批量补偿/忽略按勾选执行 */
 const isCardSelected = (row: PublishLogRow) =>
   selectedRows.value.some((item) => String(item.id) === String(row.id))
 
@@ -824,13 +864,7 @@ const fetchLogs = async (options: { silent?: boolean } = {}) => {
       params: {
         page: currentPage.value,
         page_size: pageSize.value,
-        search: searchQuery.value.trim(),
-        status: statusFilter.value,
-        trigger: triggerFilter.value,
-        scene: sceneFilter.value,
-        queue_group_id: queueGroupFilter.value.trim(),
-        target_site: targetSiteFilter.value.trim(),
-        auto_add_status: autoAddStatusFilter.value.trim(),
+        ...buildFilterParams(),
       },
     })
 
@@ -897,14 +931,77 @@ const applyFilters = async () => {
   void saveUiSettings()
 }
 
+/** 按当前筛选条件导出 CSV：列固定为 时间/源站/是否是官种/源站种子地址/目标站/目标站地址/状态 */
+const exportLogs = async () => {
+  if (exportingLogs.value) return
+  exportingLogs.value = true
+  try {
+    const response = await axios.get('/api/publish_logs/export', {
+      params: buildFilterParams(),
+      responseType: 'blob',
+      timeout: 120000,
+    })
+
+    const blob = new Blob([response.data], { type: 'text/csv;charset=utf-8' })
+    const contentDisposition = String(response.headers['content-disposition'] || '')
+    const utf8Match = contentDisposition.match(/filename\*=UTF-8''([^;]+)/i)
+    let fileName = 'publish-logs.csv'
+    if (utf8Match?.[1]) {
+      try {
+        fileName = decodeURIComponent(utf8Match[1])
+      } catch {
+        fileName = 'publish-logs.csv'
+      }
+    } else {
+      const plainMatch = contentDisposition.match(/filename="?([^";]+)"?/i)
+      if (plainMatch?.[1]) fileName = plainMatch[1]
+    }
+
+    const fileUrl = window.URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = fileUrl
+    link.download = fileName
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    window.URL.revokeObjectURL(fileUrl)
+
+    const exportedCount = Number(response.headers['x-export-count'] || 0)
+    ElMessage.success(exportedCount > 0 ? `已导出 ${exportedCount} 条发种日志` : '导出成功')
+  } catch (e: unknown) {
+    let message = '导出发种日志失败'
+    if (axios.isAxiosError(e)) {
+      const data = e.response?.data
+      if (data instanceof Blob) {
+        try {
+          const text = await data.text()
+          const parsed = JSON.parse(text) as { message?: string }
+          if (parsed?.message) message = parsed.message
+        } catch {
+          // 非 JSON 错误体，沿用默认文案
+        }
+      } else {
+        message =
+          (data as { message?: string } | undefined)?.message || e.message || '导出发种日志失败'
+      }
+    } else if (e instanceof Error) {
+      message = e.message
+    }
+    ElMessage.error(message)
+  } finally {
+    exportingLogs.value = false
+  }
+}
+
 const clearFilters = async () => {
   searchQuery.value = ''
   statusFilter.value = ''
-  triggerFilter.value = ''
   sceneFilter.value = ''
   queueGroupFilter.value = ''
+  sourceSiteFilter.value = ''
   targetSiteFilter.value = ''
   autoAddStatusFilter.value = ''
+  timeRange.value = []
   currentPage.value = 1
   if (Object.keys(route.query || {}).length > 0) {
     await router.replace({ path: '/publish-logs', query: {} })
@@ -1108,35 +1205,32 @@ const handleSelectionChange = (rows: PublishLogRow[]) => {
   selectedRows.value = rows
 }
 
-const batchDeleteSelected = async () => {
-  if (selectedRows.value.length === 0) return
+const clearingLogs = ref(false)
 
-  const ids = selectedRows.value.map((r) => Number(r.id)).filter((id) => id > 0)
-  if (ids.length === 0) return
-
-  const queuedCount = selectedRows.value.filter(
-    (r) => String(r.status).trim() === 'queued' && Number(r.queue_task_id || 0) > 0,
-  ).length
-  const confirmMsg =
-    queuedCount > 0
-      ? `确认删除选中的 ${ids.length} 条日志？其中 ${queuedCount} 条关联的队列任务也会被取消。`
-      : `确认删除选中的 ${ids.length} 条日志？`
+// 清空日志：仅保留「待发布」「待补偿」，其余日志全部删除。
+const clearAllLogs = async () => {
+  if (clearingLogs.value) return
 
   try {
-    await ElMessageBox.confirm(confirmMsg, '批量删除日志', {
-      confirmButtonText: '确定',
-      cancelButtonText: '取消',
-      type: 'warning',
-    })
+    await ElMessageBox.confirm(
+      '确认清空发种日志？将删除除「待发布」「待补偿」之外的全部日志，此操作不可撤销。',
+      '清空日志',
+      {
+        confirmButtonText: '确定清空',
+        cancelButtonText: '取消',
+        type: 'warning',
+      },
+    )
 
-    const response = await axios.post('/api/publish_logs/delete', { ids })
+    clearingLogs.value = true
+    const response = await axios.post('/api/publish_logs/clear')
     if (!response.data?.success) {
-      throw new Error(response.data?.message || '删除失败')
+      throw new Error(response.data?.message || '清空失败')
     }
 
-    ElMessage.success(response.data?.message || '删除成功')
+    ElMessage.success(response.data?.message || '日志已清空')
     selectedRows.value = []
-    tableRef.value?.clearSelection()
+    tableRef.value?.clearSelection?.()
     await fetchLogs()
   } catch (error: unknown) {
     if (error === 'cancel' || error === 'close') return
@@ -1146,8 +1240,10 @@ const batchDeleteSelected = async () => {
         error.message)
       : error instanceof Error
         ? error.message
-        : '删除失败'
+        : '清空日志失败'
     ElMessage.error(message)
+  } finally {
+    clearingLogs.value = false
   }
 }
 
@@ -1233,17 +1329,13 @@ const readQuery = (key: string) => {
 const applyRouteFilters = () => {
   let changed = false
 
-  const queryTrigger = readQuery('trigger').trim()
   const queryScene = readQuery('scene').trim()
   const queryStatus = readQuery('status').trim()
   const querySearch = readQuery('search').trim()
   const queryTargetSite = readQuery('target_site').trim()
+  const querySourceSite = readQuery('source_site').trim()
   const queryQueueGroupID = readQuery('queue_group_id').trim()
 
-  if (queryTrigger && triggerFilter.value !== queryTrigger) {
-    triggerFilter.value = queryTrigger
-    changed = true
-  }
   if (queryScene && sceneFilter.value !== queryScene) {
     sceneFilter.value = queryScene
     changed = true
@@ -1254,6 +1346,10 @@ const applyRouteFilters = () => {
   }
   if (querySearch && searchQuery.value !== querySearch) {
     searchQuery.value = querySearch
+    changed = true
+  }
+  if (querySourceSite && sourceSiteFilter.value !== querySourceSite) {
+    sourceSiteFilter.value = querySourceSite
     changed = true
   }
   if (queryTargetSite && targetSiteFilter.value !== queryTargetSite) {

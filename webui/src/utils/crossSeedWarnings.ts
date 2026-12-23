@@ -11,7 +11,10 @@
  *   5. 来源 (source)、年份为空；
  *   6. 豆瓣链接为空；
  *   7. 海报链接（海报与声明 Tab）里没有任何图片地址；
- *   8. 视频截图数量不足（默认要求至少 3 张）。
+ *   8. 视频截图数量不足（默认要求至少 3 张）；
+ *   9. 简介正文不是标准格式（缺 ◎片名 / ◎产地 / ◎简介，例如源站只给了「【简介】+ 一段剧情」）；
+ *  10. MediaInfo / BDInfo 为空或格式异常（与下一步门禁共用 mediaTextValidation 判定）；
+ *  11. 分辨率里的 p 大小写写成了大写（1080P / 2160P / 1080I 等，应为小写 p/i）。
  *
  * 编码/分辨率/媒介的不同写法按站点习惯做了归一：
  *   HEVC ≡ H.265、AVC ≡ H.264、4K ≡ 2160p、2K ≡ 1440p、8K ≡ 4320p，
@@ -20,6 +23,7 @@
  */
 
 import { findChineseChars } from './titleCharset'
+import { isValidMediaText } from './mediaTextValidation'
 
 export interface CrossSeedWarnInput {
   originalTitle?: string
@@ -28,6 +32,10 @@ export interface CrossSeedWarnInput {
   poster?: string
   /** 视频截图 Tab 的截图字段（BBCode 或按行/逗号分隔的链接）。 */
   screenshots?: string
+  /** 简介详情 Tab 的正文文本。 */
+  introBody?: string
+  /** 媒体信息 Tab 的 MediaInfo / BDInfo 文本。 */
+  mediainfo?: string
   titleComponents: ReadonlyArray<{ key: string; value: string }>
   standardized: {
     type?: string
@@ -81,7 +89,7 @@ export function stripStandardPrefix(value: string): string {
 function compact(value: string): string {
   return (value || '')
     .toLowerCase()
-    .replace(/[\s._\-/\\()（）]/g, '')
+    .replace(/[\s._\-/\\()（）：:]/g, '')
 }
 
 const VIDEO_CODEC_ALIASES: Record<string, string> = {
@@ -297,6 +305,16 @@ function hasEpisodeTag(tags: string[] | undefined): boolean {
 export const MIN_SCREENSHOT_COUNT = 3
 
 /**
+ * 找出分辨率 token 中把 p/i 写成大写的情况（1080P、2160P、1080I 等）。
+ * 标题解析会保留原始大小写 token，大写会原样带进发布标题，因此单独做大小写提醒。
+ * 参数：text 为标题组件「分辨率」值（或原始标题）；返回命中的 token，未命中返回空串。
+ */
+export function findUppercaseResolutionToken(text: string): string {
+  const match = (text || '').match(/\b(?:4320|2160|1440|1080|720|576|480)[PI]\b/)
+  return match ? match[0] : ''
+}
+
+/**
  * 从海报/截图字段里数出图片地址数量。
  * 与编辑页 `parseImageUrls` 同口径：优先认 `[img]http...[/img]`，没有则按行/逗号切分纯链接。
  */
@@ -315,6 +333,72 @@ export function countImageUrls(value: string | string[] | null | undefined): num
     .split(/[\n,]+/)
     .map((item) => item.trim())
     .filter((item) => /^https?:\/\//i.test(item)).length
+}
+
+/** 简介正文完整性检查结果。 */
+export interface IntroBodyCompleteness {
+  isComplete: boolean
+  missingFields: string[]
+  foundFields: string[]
+}
+
+/**
+ * 检查简介正文是否具备标准资料块（◎片名 / ◎产地 / ◎简介）。
+ * 与 publishFlow 的下一步门禁同口径：发布流程会把不完整的正文拦在「下一步」。
+ */
+export function checkIntroBodyCompleteness(bodyText: string | undefined): IntroBodyCompleteness {
+  if (!bodyText || bodyText.trim() === '') {
+    return { isComplete: false, missingFields: ['所有字段'], foundFields: [] }
+  }
+
+  const requiredPatterns: Record<string, RegExp[]> = {
+    片名: [
+      /[◎❁]\s*片\s*名/i,
+      /[◎❁]\s*译\s*名/i,
+      /[◎❁]\s*标\s*题/i,
+      /片名\s*[:：]/i,
+      /译名\s*[:：]/i,
+      /Title\s*[:：]/i,
+    ],
+    产地: [
+      /[◎❁]\s*产\s*地/i,
+      /[◎❁]\s*国\s*家/i,
+      /[◎❁]\s*地\s*区/i,
+      /制片国家\/地区\s*[:：]/i,
+      /制片国家\s*[:：]/i,
+      /国家\s*[:：]/i,
+      /产地\s*[:：]/i,
+      /Country\s*[:：]/i,
+    ],
+    简介: [
+      /[◎❁]\s*简\s*介/i,
+      /[◎❁]\s*剧\s*情/i,
+      /[◎❁]\s*内\s*容/i,
+      /简介\s*[:：]/i,
+      /剧情\s*[:：]/i,
+      /内容简介\s*[:：]/i,
+      /Plot\s*[:：]/i,
+      /Synopsis\s*[:：]/i,
+    ],
+  }
+
+  const foundFields: string[] = []
+  const missingFields: string[] = []
+
+  for (const [fieldName, patterns] of Object.entries(requiredPatterns)) {
+    if (patterns.some((pattern) => pattern.test(bodyText))) {
+      foundFields.push(fieldName)
+    } else {
+      missingFields.push(fieldName)
+    }
+  }
+
+  const criticalFields = ['片名', '产地', '简介']
+  return {
+    isComplete: criticalFields.every((field) => foundFields.includes(field)),
+    missingFields,
+    foundFields,
+  }
 }
 
 /** 计算编辑页顶部要展示的提醒列表（空数组表示没有发现问题）。 */
@@ -475,6 +559,46 @@ export function buildCrossSeedWarnings(input: CrossSeedWarnInput): CrossSeedWarn
       key: 'screenshots-not-enough',
       label: '截图数量不足',
       message: `当前只有 ${screenshotCount} 张视频截图，少于建议的 ${MIN_SCREENSHOT_COUNT} 张，请补足后再发。`,
+    })
+  }
+
+  // 9. 简介正文格式校验（标准资料块缺失，如源站给的是「【简介】+ 一段剧情」）
+  const introCompleteness = checkIntroBodyCompleteness(input.introBody)
+  if (!introCompleteness.isComplete) {
+    const missing = introCompleteness.missingFields.join('、')
+    warnings.push({
+      key: 'intro-body-format-invalid',
+      label: '简介格式异常',
+      message: (input.introBody || '').trim()
+        ? `简介正文不是标准格式，缺少「${missing}」字段（正常应为 ◎片名 / ◎产地 / ◎简介 的资料块，源站原始正文可能是【简介】之类的非标准格式）。请点「重新获取」或手动改写后再发。`
+        : '简介正文为空，请点「重新获取」或手动补充标准资料块（◎片名 / ◎产地 / ◎简介）。',
+    })
+  }
+
+  // 9.5 MediaInfo / BDInfo 为空或格式异常（与下一步门禁共用 mediaTextValidation 判定）
+  if (!isValidMediaText(input.mediainfo || '')) {
+    warnings.push({
+      key: 'mediainfo-format-invalid',
+      label: 'MediaInfo 格式异常',
+      message: (input.mediainfo || '').trim()
+        ? 'MediaInfo 信息不是标准格式（应为含 General / Video / Audio 等字段的 MediaInfo 文本，或含 DISC INFO / PLAYLIST REPORT 的 BDInfo 文本），请点「刷新媒体信息」重新获取或修正后再发。'
+        : 'MediaInfo 信息为空，请点「刷新媒体信息」或手动补充后再发。',
+    })
+  }
+
+  // 10. 分辨率里的 p 大小写（1080P -> 应为 1080p；标题组件缺失时退回检查原始标题）
+  const resolutionComponent = componentValue('分辨率')
+  const resolutionCaseSource = resolutionComponent || (input.originalTitle || '')
+  const uppercaseResolution = findUppercaseResolutionToken(resolutionCaseSource)
+  if (uppercaseResolution) {
+    const lowercaseResolution =
+      uppercaseResolution.slice(0, -1) + uppercaseResolution.slice(-1).toLowerCase()
+    warnings.push({
+      key: 'resolution-case-invalid',
+      label: '分辨率大小写有误',
+      message: `${
+        resolutionComponent ? '标题组件「分辨率」' : '原始/待解析标题'
+      }写成了「${uppercaseResolution}」，分辨率里的 p 应为小写（${lowercaseResolution}），请修改后再发。`,
     })
   }
 

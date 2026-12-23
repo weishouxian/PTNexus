@@ -4,6 +4,8 @@ import { ElMessageBox } from 'element-plus'
 import { ElNotification } from '@/utils/uiNotify'
 import { openSSE, type EventSourceLike } from '@/desktop/sse'
 import { findChineseChars } from '@/utils/titleCharset'
+import { checkIntroBodyCompleteness } from '@/utils/crossSeedWarnings'
+import { isValidMediaText } from '@/utils/mediaTextValidation'
 import { buildPreviewTitleWithAudio } from './audioTitlePreview'
 
 import type {
@@ -1302,19 +1304,9 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
       return true
     }
 
-    // 6. 检查 Mediainfo 是否为空或格式无效
+    // 6. 检查 Mediainfo 是否为空或格式无效（与发布前提醒共用同一套判定）
     const mediaInfoText = torrentData.value.mediainfo || ''
-    const hasInvalidMediaInfo = !mediaInfoText || mediaInfoText.trim() === ''
-
-    if (!hasInvalidMediaInfo) {
-      // 如果有内容，进一步检查格式有效性
-      const isStandardMediainfo = _isValidMediainfo(mediaInfoText)
-      const isBDInfo = _isValidBDInfo(mediaInfoText)
-      if (!isStandardMediainfo && !isBDInfo) {
-        return true
-      }
-    } else {
-      // 如果为空，也禁用
+    if (!isValidMediaText(mediaInfoText)) {
       return true
     }
 
@@ -1426,7 +1418,7 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
 
     // 5. 检查 MediaInfo/BDInfo 格式有效性
     const mediaInfoText = torrentData.value.mediainfo || ''
-    if (!_isValidMediainfo(mediaInfoText) && !_isValidBDInfo(mediaInfoText)) {
+    if (!isValidMediaText(mediaInfoText)) {
       return 'MediaInfo 或 BDInfo 格式无效'
     }
 
@@ -1437,221 +1429,9 @@ export function createPublishFlow(deps: PublishFlowDeps): PublishFlowApi {
     return '准备就绪'
   })
 
-  const _isMediaTextSectionHeaderLike = (line: string): boolean => {
-    const trimmed = line.trim()
-    if (!trimmed) return false
-    return (
-      /^(General|Video|Audio|Text|Menu|Chapters)(\s*#\d+)?$/i.test(trimmed) ||
-      /^(DISC INFO|PLAYLIST REPORT|QUICK SUMMARY|VIDEO:|AUDIO:|SUBTITLES:|FILES:|CHAPTERS:|DISC SIZE)$/i.test(
-        trimmed,
-      )
-    )
-  }
-
-  const _sanitizeMediaTextForValidation = (text: string): string => {
-    const normalized = (text || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim()
-    if (!normalized) return ''
-
-    const lines = normalized.split('\n')
-    const sanitized: string[] = []
-    let skipContinuation = false
-
-    for (const line of lines) {
-      const trimmed = line.trim()
-
-      if (skipContinuation) {
-        if (!trimmed) {
-          continue
-        }
-        if (_isMediaTextSectionHeaderLike(line)) {
-          skipContinuation = false
-        } else if (/^[\t ]/.test(line)) {
-          continue
-        } else {
-          skipContinuation = false
-        }
-      }
-
-      if (/^\s*Description\s*:/i.test(line)) {
-        const idx = line.indexOf(':')
-        sanitized.push(idx >= 0 ? line.slice(0, idx + 1) : line.trimEnd())
-        skipContinuation = true
-        continue
-      }
-
-      sanitized.push(line)
-    }
-
-    return sanitized.join('\n').trim()
-  }
-
-  // 辅助函数：检查是否为有效的 MediaInfo 格式
-  // 辅助函数：检查是否包含禁止模式
-  const _hasForbiddenPatterns = (text: string): boolean => {
-    const forbiddenPatterns = [
-      // BBCode 标签
-      { pattern: /a^/, description: 'BBCode粗体标签' },
-      { pattern: /a^/, description: 'BBCode颜色标签' },
-      { pattern: /a^/, description: 'BBCode大小标签' },
-      { pattern: /a^/, description: 'BBCode结束标签' },
-
-      // 特殊符号
-      { pattern: /★{2,}/, description: '连续的星星符号' },
-      { pattern: /。{3,}/, description: '连续的中文句号' },
-      { pattern: /…{2,}/, description: '连续的省略号' },
-      { pattern: /……{2,}/, description: '连续的中文省略号' },
-    ]
-
-    for (const { pattern, description } of forbiddenPatterns) {
-      if (pattern.test(text)) {
-        console.log(`检测到禁止模式: ${description}`)
-        return true
-      }
-    }
-    return false
-  }
-
-  // 辅助函数：检查是否为有效的 MediaInfo 格式
-  const _isValidMediainfo = (text: string): boolean => {
-    const standardMediainfoKeywords = [
-      'General',
-      'Video',
-      'Audio',
-      'Complete name',
-      'File size',
-      'Duration',
-      'Width',
-      'Height',
-    ]
-
-    const sanitizedText = _sanitizeMediaTextForValidation(text)
-    const matches = standardMediainfoKeywords.filter((keyword) => sanitizedText.includes(keyword))
-    if (matches.length < 3) {
-      return false
-    }
-
-    // 关键字验证通过后，检查禁止模式
-    if (_hasForbiddenPatterns(sanitizedText)) {
-      return false
-    }
-
-    return true
-  }
-
-  // 辅助函数：检查是否为有效的 BDInfo 格式
-  const _isValidBDInfo = (text: string): boolean => {
-    const bdInfoRequiredKeywords = ['DISC INFO', 'PLAYLIST REPORT']
-    const bdInfoOptionalKeywords = [
-      'VIDEO:',
-      'AUDIO:',
-      'SUBTITLES:',
-      'FILES:',
-      'Disc Label',
-      'Disc Size',
-      'BDInfo:',
-      'Protection:',
-      'Codec',
-      'Bitrate',
-      'Language',
-      'Description',
-    ]
-
-    const sanitizedText = _sanitizeMediaTextForValidation(text)
-    const requiredMatches = bdInfoRequiredKeywords.filter((keyword) =>
-      sanitizedText.includes(keyword),
-    ).length
-    const optionalMatches = bdInfoOptionalKeywords.filter((keyword) =>
-      sanitizedText.includes(keyword),
-    ).length
-
-    // 必须所有必要关键字都存在，或者至少有1个必要关键字且2个以上可选关键字
-    const hasRequiredKeywords =
-      requiredMatches === bdInfoRequiredKeywords.length ||
-      (requiredMatches >= 1 && optionalMatches >= 2)
-
-    if (!hasRequiredKeywords) {
-      return false
-    }
-
-    // 关键字验证通过后，检查禁止模式
-    if (_hasForbiddenPatterns(sanitizedText)) {
-      return false
-    }
-
-    return true
-  }
-
   // 辅助函数：检查简介正文完整性 (对应 Python check_intro_completeness)
-  const checkIntroCompleteness = (
-    bodyText: string,
-  ): {
-    isComplete: boolean
-    missingFields: string[]
-    foundFields: string[]
-  } => {
-    if (!bodyText || bodyText.trim() === '') {
-      return { isComplete: false, missingFields: ['所有字段'], foundFields: [] }
-    }
-
-    const requiredPatterns = {
-      片名: [
-        /[◎❁]\s*片\s*名/i,
-        /[◎❁]\s*译\s*名/i,
-        /[◎❁]\s*标\s*题/i,
-        /片名\s*[:：]/i,
-        /译名\s*[:：]/i,
-        /Title\s*[:：]/i,
-      ],
-      产地: [
-        /[◎❁]\s*产\s*地/i,
-        /[◎❁]\s*国\s*家/i,
-        /[◎❁]\s*地\s*区/i,
-        /制片国家\/地区\s*[:：]/i,
-        /制片国家\s*[:：]/i,
-        /国家\s*[:：]/i,
-        /产地\s*[:：]/i,
-        /Country\s*[:：]/i,
-      ],
-      简介: [
-        /[◎❁]\s*简\s*介/i,
-        /[◎❁]\s*剧\s*情/i,
-        /[◎❁]\s*内\s*容/i,
-        /简介\s*[:：]/i,
-        /剧情\s*[:：]/i,
-        /内容简介\s*[:：]/i,
-        /Plot\s*[:：]/i,
-        /Synopsis\s*[:：]/i,
-      ],
-    }
-
-    const foundFields: string[] = []
-    const missingFields: string[] = []
-
-    for (const [fieldName, patterns] of Object.entries(requiredPatterns)) {
-      let fieldFound = false
-      for (const pattern of patterns) {
-        if (pattern.test(bodyText)) {
-          fieldFound = true
-          break
-        }
-      }
-
-      if (fieldFound) {
-        foundFields.push(fieldName)
-      } else {
-        missingFields.push(fieldName)
-      }
-    }
-
-    const criticalFields = ['片名', '产地', '简介']
-    const isComplete = criticalFields.every((field) => foundFields.includes(field))
-
-    return {
-      isComplete,
-      missingFields,
-      foundFields,
-    }
-  }
+  // 与编辑页「发布前提醒」的简介格式提醒共用同一套判定，避免两处口径漂移。
+  const checkIntroCompleteness = (bodyText: string) => checkIntroBodyCompleteness(bodyText)
 
   const showSiteLog = (siteName: string, logs: string | undefined) => {
     let siteLogContent = `--- Log for ${siteName} ---\n${logs || 'No logs available.'}`

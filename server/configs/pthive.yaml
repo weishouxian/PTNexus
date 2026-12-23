@@ -1,0 +1,133 @@
+site_name: "PT Hive"
+
+# PT Hive (pthive.site) 视频区发种映射配置
+#   实测来源：2026-12-19 登录态抓取的 https://pthive.site/upload.php?section=5
+#   表单：action=/takeupload.php method=post enctype=multipart/form-data，文件字段 file
+#   隐藏字段：tc_csrf（运行时由上传页自动提取，yaml 无需配置）
+#
+# 说明：PT Hive 是深度定制版 NexusPHP，分「音乐区」(upload.php) 与「视频区」(upload.php?section=5)。
+#   本适配器对接的是视频区：没有 medium_sel/codec_sel 以外的标准分类结构，而是「分类 type + 艺术家 artists[]
+#   + 作品名称 video_title + MediaInfo(technical_info) + 截图 shot_urls」的专属表单，因此走专属适配器
+#   sites/pthive.go（engine.go 注册 case "pthive"），本文件只维护该适配器的字典。
+#
+# 视频区分类 type：420 MV / 421 现场 Live / 422 音乐会 / 427 演唱会 / 423 音乐节 /
+#                 424 纪录片 / 425 音乐剧 / 426 其他视频
+# 必填字段：file、name、type、artists[]（至少一个）、video_title、technical_info(MediaInfo)、descr
+# 选填字段：small_descr、video_year / video_year_unknown、cover_url、medium_sel[5]、codec_sel[5]、
+#           standard_sel[5]、audiocodec_sel[5]、video_channels、video_hdr、video_subs、video_duration、
+#           shot_urls、preview_url、tags[5][]
+
+upload_file_field: "file"
+upload_page_path: "/upload.php?section=5"
+upload_submit_path: "/takeupload.php"
+
+# 分类：PTNexus 标准 type → 站点 type
+category:
+  "category.mv": "420"
+  "category.music": "420"
+  "category.audio": "420"
+  "category.documentaries": "424"
+  "category.documentary": "424"
+  "category.movie": "426"
+  "category.tv_series": "426"
+  "category.tv_shows": "426"
+  "category.animation": "426"
+  "category.sports": "426"
+  "category.other": "426"
+  "default": "426"
+
+# 标题关键词细化分类：视频区把现场 / 音乐会 / 演唱会 / 音乐节 / 音乐剧 / 纪录片拆成了独立分类，
+# 标准 type 粒度不够，按标题关键词优先判定（按声明顺序命中即止）。
+# 英文关键词按「非字母数字边界」匹配，避免 Live 命中 Oliver 这类误伤。
+category_keywords:
+  - value: "425"
+    keywords: ["音乐剧", "Musical"]
+  - value: "423"
+    keywords: ["音乐节", "音乐祭", "Festival"]
+  - value: "427"
+    keywords: ["演唱会", "Concert"]
+  - value: "422"
+    keywords: ["音乐会", "Philharmonic", "Symphony", "Recital"]
+  - value: "421"
+    keywords: ["现场", "Live"]
+  - value: "424"
+    keywords: ["纪录片", "Documentary"]
+
+# 片源 medium_sel[5]：17 Encode / 16 DVD / 15 HDTV / 14 WEBRip / 13 WEB-DL / 12 Remux / 11 Blu-ray
+medium:
+  "medium.bluray": "11"
+  "medium.uhd_bluray": "11"
+  "medium.uhd_diy": "11"
+  "medium.remux": "12"
+  "medium.webdl": "13"
+  "medium.webrip": "14"
+  "medium.hdtv": "15"
+  "medium.tv": "15"
+  "medium.uhdtv": "15"
+  "medium.dvd": "16"
+  "medium.dvdr": "16"
+  "medium.encode": "17"
+  "medium.bdrip": "17"
+  "medium.other": "17"
+
+# 编码 codec_sel[5]：7 H.264 / 8 H.265 / 9 AV1 / 10 VC-1 / 11 MPEG-2 / 12 XviD
+video_codec:
+  "video.h264": "7"
+  "video.x264": "7"
+  "video.h265": "8"
+  "video.x265": "8"
+  "video.av1": "9"
+  "video.vc1": "10"
+  "video.mpeg2": "11"
+  "video.xvid": "12"
+
+# 分辨率 standard_sel[5]：13 480p / 14 720p / 15 1080i / 16 1080p / 17 2160p
+resolution:
+  "resolution.r480p": "13"
+  "resolution.sd": "13"
+  "resolution.r720p": "14"
+  "resolution.r1080i": "15"
+  "resolution.r1080p": "16"
+  "resolution.r2160p": "17"
+
+# 音轨 audiocodec_sel[5]：8 AAC / 9 AC3 / 10 E-AC3 / 11 DTS / 12 DTS-HD MA / 13 TrueHD / 14 Atmos / 15 FLAC / 16 LPCM
+audio_codec:
+  "audio.aac": "8"
+  "audio.ac3": "9"
+  "audio.ddp": "10"
+  "audio.eac3": "10"
+  "audio.dts": "11"
+  "audio.dts_hd": "11"
+  "audio.dts_hd_ma": "12"
+  "audio.dtsx": "12"
+  "audio.truehd": "13"
+  "audio.truehd_atmos": "14"
+  "audio.ddp_atmos": "14"
+  "audio.atmos": "14"
+  "audio.flac": "15"
+  "audio.lpcm": "16"
+  "audio.pcm": "16"
+
+# 标签 tags[5][]（同一字段多值提交）：
+#   1 禁转 / 2 首发 / 3 官方 / 5 国语 / 14 无损 / 15 24bit / 16 Hi-Res / 17 AI 生成 / 18 CD 抓轨 / 19 现场 / 20 原声带
+# 键带不带 tag. 前缀都能匹配（适配器会归一化后比对）。
+tags:
+  "tag.禁转": "1"
+  "tag.独占": "1"
+  "tag.首发": "2"
+  "tag.官方": "3"
+  "tag.国语": "5"
+  "tag.无损": "14"
+  "tag.24bit": "15"
+  "tag.Hi-Res": "16"
+  "tag.AI生成": "17"
+  "tag.CD抓轨": "18"
+  "tag.LIVE现场": "19"
+  "tag.现场": "19"
+  "tag.原声带": "20"
+  "tag.原声": "20"
+
+defaults:
+  category: "426"
+  artist: "群星"
+  video_subs: "none"

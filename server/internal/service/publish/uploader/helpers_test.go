@@ -87,6 +87,75 @@ func TestBuildUploadDescriptionKeepsMediaInfoAndScreenshots(t *testing.T) {
 	}
 }
 
+// TestBuildUploadDescriptionPTHiveInlinesMediaInfo 回归：PT Hive 简介(descr) 需包含 MediaInfo
+// （站点规则要求简介里给出格式/时长/编码等文件细节），且顺序为 正文 -> MediaInfo -> 截图。
+func TestBuildUploadDescriptionPTHiveInlinesMediaInfo(t *testing.T) {
+	uploadData := map[string]any{
+		"statement":   "[quote]官组作品[/quote]",
+		"body":        "影片介绍正文",
+		"mediainfo":   "General\nDuration : 2 h 5 min",
+		"screenshots": "[img]https://img3.pixhost.to/images/1_s1.png[/img]",
+	}
+
+	desc := BuildUploadDescription("pthive", uploadData)
+
+	bodyIdx := strings.Index(desc, "影片介绍正文")
+	miIdx := strings.Index(desc, "[quote]General\nDuration : 2 h 5 min[/quote]")
+	shotIdx := strings.Index(desc, "1_s1.png")
+	if miIdx < 0 {
+		t.Fatalf("pthive 简介缺少 [quote] 包裹的 MediaInfo: %q", desc)
+	}
+	if !(bodyIdx < miIdx && miIdx < shotIdx) {
+		t.Errorf("顺序错误: body=%d mediainfo=%d screenshot=%d", bodyIdx, miIdx, shotIdx)
+	}
+}
+
+// TestBuildUploadDescriptionSBPTInlinesMediaInfo 回归：SBPT 无 technical_info 字段且简介要求给出
+// 格式/时长/编码等文件细节，MediaInfo 需用 [quote] 内联，顺序为 正文 -> MediaInfo -> 截图。
+func TestBuildUploadDescriptionSBPTInlinesMediaInfo(t *testing.T) {
+	uploadData := map[string]any{
+		"statement":   "[quote]官组作品[/quote]",
+		"body":        "影片介绍正文",
+		"mediainfo":   "General\nDuration : 1 h 52 min",
+		"screenshots": "[img]https://img3.pixhost.to/images/1_s1.png[/img]",
+	}
+
+	desc := BuildUploadDescription("sbpt", uploadData)
+
+	bodyIdx := strings.Index(desc, "影片介绍正文")
+	miIdx := strings.Index(desc, "[quote]General\nDuration : 1 h 52 min[/quote]")
+	shotIdx := strings.Index(desc, "1_s1.png")
+	if miIdx < 0 {
+		t.Fatalf("sbpt 简介缺少 [quote] 包裹的 MediaInfo: %q", desc)
+	}
+	if !(bodyIdx < miIdx && miIdx < shotIdx) {
+		t.Errorf("顺序错误: body=%d mediainfo=%d screenshot=%d", bodyIdx, miIdx, shotIdx)
+	}
+}
+
+// TestBuildUploadDescriptionItzMXInlinesMediaInfo 回归：itzmx 无 technical_info 字段且简介要求
+// 写出格式/时长/编码等文件细节，MediaInfo 需用 [quote] 内联，顺序为 正文 -> MediaInfo -> 截图。
+func TestBuildUploadDescriptionItzMXInlinesMediaInfo(t *testing.T) {
+	uploadData := map[string]any{
+		"statement":   "[quote]官组作品[/quote]",
+		"body":        "影片介绍正文",
+		"mediainfo":   "General\nDuration : 1 h 45 min",
+		"screenshots": "[img]https://img3.pixhost.to/images/1_s1.png[/img]",
+	}
+
+	desc := BuildUploadDescription("itzmx", uploadData)
+
+	bodyIdx := strings.Index(desc, "影片介绍正文")
+	miIdx := strings.Index(desc, "[quote]General\nDuration : 1 h 45 min[/quote]")
+	shotIdx := strings.Index(desc, "1_s1.png")
+	if miIdx < 0 {
+		t.Fatalf("itzmx 简介缺少 [quote] 包裹的 MediaInfo: %q", desc)
+	}
+	if !(bodyIdx < miIdx && miIdx < shotIdx) {
+		t.Errorf("顺序错误: body=%d mediainfo=%d screenshot=%d", bodyIdx, miIdx, shotIdx)
+	}
+}
+
 // TestBuildUploadDescriptionPTerClubKeepsMediaInfo 同口径覆盖 pterclub 分支（mediainfo/bdinfo 用 [hide] 包裹）。
 func TestBuildUploadDescriptionPTerClubKeepsMediaInfo(t *testing.T) {
 	uploadData := map[string]any{
@@ -154,6 +223,12 @@ func TestExtractExistingDetailURL(t *testing.T) {
 			baseURL: "https://example.org",
 			text:    `<div>Torrent already exists! 98765</div>`,
 			want:    "https://example.org/details.php?id=98765",
+		},
+		{
+			name:    "青蛙：已存在提示后跟着页脚年份，不能误取页脚 2024",
+			baseURL: "https://www.qingwapt.com",
+			text:    `<h1>上传失败！</h1><p>该种子已存在！</p><div align="center">(c)  <a href="https://www.qingwapt.com">青蛙</a> 2024-2026 Powered by NexusPHP</div>`,
+			want:    "",
 		},
 		{
 			name:    "已存在但无 ID",

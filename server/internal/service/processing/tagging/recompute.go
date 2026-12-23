@@ -118,20 +118,33 @@ func ShouldAddDiscDIYRawTag(medium, mediaText, releaseName string) (bool, string
 	return processingmedia.IsDIYDiscByBDInfo(mediaText, releaseName)
 }
 
-// ReconcileMediumTagsWithStandardMedium 以最终标准媒介为准校正媒介类标签：剔除已失效的 Remux 标签。
+// ReconcileMediumTagsWithStandardMedium 以最终标准媒介为准校正媒介类标签：
+// 剔除已失效的 Remux 标签；WEB-DL / HDTV 等非原盘媒介剔除源站误标的 DIY 标签。
 // 参数/返回：tags 为已映射的标准标签（tag.*）；medium 为当前标准媒介；返回校正后的标签列表。
-// 失败场景：媒介为空或仍含 Remux 时原样返回，不做删减。
+// 失败场景：没有需要剔除的标签时原样返回，不做删减。
 // 副作用：无。
 //
-// 背景：标题写 “…BluRay.Remux…” 但本体是 ISO/BDMV 原盘的转种很常见，媒介已被碟结构纠偏
-// 收敛为 medium.bluray，而标签是从标题组件推的，仍留着 tag.Remux，发到站点会同时勾上原盘与 Remux。
+// 背景：
+//  1. 标题写 “…BluRay.Remux…” 但本体是 ISO/BDMV 原盘的转种很常见，媒介已被碟结构纠偏
+//     收敛为 medium.bluray，而标签是从标题组件推的，仍留着 tag.Remux，发到站点会同时勾上原盘与 Remux。
+//  2. DIY 语义只属于蓝光原盘（自制/精简原盘）。HDSky 等源站 uploader 会给 WEB-DL/HDTV
+//     种子手动勾上 DIY optiontag，抓取后原样映射成 tag.DIY；非原盘媒介不可能 DIY，按媒介剔除。
 func ReconcileMediumTagsWithStandardMedium(tags []string, medium string) []string {
-	if len(tags) == 0 || !processingmedia.ShouldDropRemuxTag(medium) {
+	if len(tags) == 0 {
+		return tags
+	}
+	dropRemux := processingmedia.ShouldDropRemuxTag(medium)
+	dropDIY := processingmedia.ShouldDropDIYTag(medium)
+	if !dropRemux && !dropDIY {
 		return tags
 	}
 	result := make([]string, 0, len(tags))
 	for _, tag := range tags {
-		if strings.EqualFold(strings.TrimSpace(tag), "tag.Remux") {
+		trimmed := strings.TrimSpace(tag)
+		if dropRemux && strings.EqualFold(trimmed, "tag.Remux") {
+			continue
+		}
+		if dropDIY && strings.EqualFold(trimmed, "tag.DIY") {
 			continue
 		}
 		result = append(result, tag)

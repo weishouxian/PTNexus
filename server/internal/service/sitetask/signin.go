@@ -2,6 +2,7 @@ package sitetask
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -176,7 +177,33 @@ func signinSnapshotFor(cap repository.SiteSigninCap, state repository.SiteTaskSt
 	return normalizeSigninSnapshot(snapshot)
 }
 
-// normalizeSigninSnapshot 统一口径：空值归 none/unknown，能力为 none 时强制清掉当日状态。
+// signinStatusToday 按「今天」（Asia/Shanghai）校正落库的签到状态。
+//
+// 为什么必须有：site_signin_caps.status 只在执行签到那一刻写（签成 → signed），0 点不会自动归零。
+// 前一天签成后，次日凌晨页面仍会拿到 signed → 显示「今日已签到」、前端藏掉「签到」按钮，
+// 只能等当天的计划时间（默认 08:00 起）跑完才恢复。这里按 last_sign_at 是否落在今天降回 unsigned。
+func signinStatusToday(status, lastSignAt string, now time.Time) string {
+	trimmed := strings.TrimSpace(status)
+	if trimmed != signinStatusSigned {
+		return trimmed
+	}
+	at, ok := parseTaskTime(lastSignAt)
+	if !ok {
+		return signinStatusUnsigned
+	}
+	location := taskLocation()
+	return statusForSigninDay(at.In(location).Format("2006-01-02"), now.In(location).Format("2006-01-02"))
+}
+
+func statusForSigninDay(signedDay, today string) string {
+	if signedDay != "" && signedDay == today {
+		return signinStatusSigned
+	}
+	return signinStatusUnsigned
+}
+
+// normalizeSigninSnapshot 统一口径：空值归 none/unknown，能力为 none 时强制清掉当日状态；
+// 能力为 attendance 时按 last_sign_at 校正「今天」的签到状态（跨过 0 点旧 signed 自动失效）。
 //
 // 为什么要清：站点被移出签到清单后，残留的 signed 会让页面出现「无签到 / 今日已签到」
 // 这种自相矛盾的组合。所有读取路径都必须过这一层，避免某处漏判。
@@ -191,6 +218,8 @@ func normalizeSigninSnapshot(snapshot SigninSnapshot) SigninSnapshot {
 	}
 	if support == signinSupportNone {
 		status = signinStatusUnknown
+	} else {
+		status = signinStatusToday(status, snapshot.LastSignAt, time.Now())
 	}
 	snapshot.Support = support
 	snapshot.Status = status
@@ -771,6 +800,11 @@ func (s *Service) signinOnce(ctx context.Context, target siteTarget, base string
 			s.saveSigninState(target, probe, "", "fail")
 			return "fail", err.Error()
 		}
+		// 配了状态接口的站（Sunny 这类自研 REST）：先读状态、再提交、再回读，
+		// 响应里的 code/msg 只当提示，签没签上以状态接口为准。
+		if verifyURL := strings.TrimSpace(spec.VerifyURL); verifyURL != "" {
+			return s.signinByAPIStatus(ctx, target, probe, action, verifyURL)
+		}
 		return s.finishSignin(ctx, target, probe, action)
 	}
 	// 1.5) 签名接口（TTG 这类）：参数由签到页现生成，先取页面再提交。
@@ -829,6 +863,102 @@ func (s *Service) finishSignin(ctx context.Context, target siteTarget, probe sig
 	s.saveSigninState(target, result, formatTaskTime(time.Now()), "success")
 	logx.Infof(logModule, "签到成功 site=%s url=%s", target.Nickname, probe.PageURL)
 	return "success", "签到成功"
+}
+
+// signinByAPIStatus 执行「有状态接口可回读」的 API 型签到，返回（状态, 说明）。
+//
+// 为什么要回读：这类站点（Sunny 这类自研 REST）既没有签到页可复查，响应也只有 code/msg，
+// 光看文案分不清「真签上了」和「操作成功但业务没落库」。流程与 TTG 的签名签到同构：
+//  1. 先读状态：今天已签 → skip（不再发提交请求，避免重复打卡）；
+//  2. 提交签到；
+//  3. 再读状态：已签 → success；仍未签 → fail（绝不把「响应说成功」当成签到成功）。
+//
+// 参数/返回：action 为已构建的提交动作，verifyURL 为状态接口绝对地址。
+// 失败场景：状态接口不可用 / 提交报错 / 提交后仍未签——都记 fail 并写明原因。
+// 副作用：向站点发起 2~3 次请求，写签到状态。
+func (s *Service) signinByAPIStatus(ctx context.Context, target siteTarget, probe signinProbe, action *signinAction, verifyURL string) (string, string) {
+	fail := func(message string) (string, string) {
+		probe.Status = signinStatusUnsigned
+		probe.Message = truncateRunes(message, 200)
+		s.saveSigninState(target, probe, "", "fail")
+		return "fail", message
+	}
+	signed, err := readSpecSigninStatus(ctx, action, verifyURL)
+	if err != nil {
+		return fail("读取签到状态失败：" + err.Error())
+	}
+	if signed {
+		probe.Status = signinStatusSigned
+		probe.Message = "今日已签到"
+		s.saveSigninState(target, probe, "", "skip")
+		return "skip", "今日已签到"
+	}
+	result, err := executeSigninAction(ctx, target.Cookie, probe.PageURL, action)
+	if err != nil {
+		return fail(err.Error())
+	}
+	// 提交后回读：站点的响应文案只是提示，签没签上以状态接口为准。
+	signed, err = readSpecSigninStatus(ctx, action, verifyURL)
+	if err != nil {
+		return fail("提交后复查签到状态失败：" + err.Error())
+	}
+	if !signed {
+		return fail("提交后站点状态仍显示今天未签到（响应：" + truncateRunes(result.Message, 120) + "）")
+	}
+	result.Path = probe.Path
+	result.PageURL = probe.PageURL
+	result.Status = signinStatusSigned
+	result.Message = firstNonEmptyText(result.Message, "签到成功")
+	s.saveSigninState(target, result, formatTaskTime(time.Now()), "success")
+	logx.Infof(logModule, "签到成功（状态接口确认） site=%s url=%s", target.Nickname, action.url)
+	return "success", "签到成功"
+}
+
+// readSpecSigninStatus 读状态接口，回答「今天到底签没签」。
+//
+// 参数/返回：action 提供鉴权与来源头（JWT 站点只发 Authorization），verifyURL 为状态接口地址；
+// 返回是否已签与错误。
+// 失败场景：HTTP 非 2xx、返回非 JSON、JSON 里没有可判定的签到字段。
+// 副作用：向站点发起 1 次 GET。
+func readSpecSigninStatus(ctx context.Context, action *signinAction, verifyURL string) (bool, error) {
+	if err := ensureSameHost(action.url, verifyURL); err != nil {
+		return false, err
+	}
+	headers := map[string]string{"Accept": "*/*"}
+	// 鉴权头照搬提交动作：JWT 站点靠 Authorization，普通站点靠 Cookie（omitCookie 时不带）。
+	if value := strings.TrimSpace(action.headers["Authorization"]); value != "" {
+		headers["Authorization"] = value
+	}
+	for _, key := range []string{"Origin", "Referer"} {
+		if value := strings.TrimSpace(action.headers[key]); value != "" {
+			headers[key] = value
+		}
+	}
+	body, status, err := doTaskRequest(ctx, http.MethodGet, verifyURL, headers, "")
+	if err != nil {
+		return false, err
+	}
+	if status < 200 || status >= 300 {
+		return false, fmt.Errorf("状态接口返回 HTTP %d：%s", status, snippet(string(body)))
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return false, fmt.Errorf("状态接口返回非 JSON：%s", snippet(string(body)))
+	}
+	// 字段可能在 data 里也可能在顶层：先看 data，再看顶层。
+	candidates := make([]map[string]any, 0, 2)
+	if data, ok := payload["data"].(map[string]any); ok {
+		candidates = append(candidates, data)
+	}
+	candidates = append(candidates, payload)
+	for _, candidate := range candidates {
+		for _, key := range []string{"checked_in", "signed", "checked", "is_signed", "has_signed"} {
+			if value, ok := candidate[key].(bool); ok {
+				return value, nil
+			}
+		}
+	}
+	return false, fmt.Errorf("状态接口没有可判定的签到字段：%s", snippet(string(body)))
 }
 
 // loadSigninPage 打开签到页并解析出「今天签没签 + 怎么签」。
@@ -931,39 +1061,86 @@ func resolveSigninHeaderValue(value string, target siteTarget) string {
 	return strings.ReplaceAll(value, "${token}", resolveSigninToken(target.Cookie))
 }
 
-// resolveSigninToken 从站点凭据里取 JWT。
+// resolveSigninToken 从站点凭据里取真正能过 API 鉴权的令牌。
 //
-// 支持三种填法（都能直接塞进站点 Cookie 字段）：
+// 支持四种填法（都能直接塞进站点 Cookie 字段）：
 //   - 直接填 JWT（eyJ 开头）；
 //   - 填 "Authorization: Bearer xxx"；
-//   - 填 Cookie 串，取 token / access_token / auth / jwt 字段的值。
+//   - 填 Cookie 串，取 token / access_token / auth / jwt / AuthSession 等字段的值；
+//   - 值本身是 JWT 但键名不认识 —— 按「长得像 JWT」兜底（Cookie 名不该让整站签不了）。
+//
+// 取到候选值后再统一解一层：Sunny 的 AuthSession 是外层会话 JWT，payload 里才装着
+// API 真正要的 accessToken（见 normalizeSigninToken）。
 func resolveSigninToken(credential string) string {
 	raw := strings.TrimSpace(credential)
 	if raw == "" {
 		return ""
 	}
-	lower := strings.ToLower(raw)
-	if idx := strings.Index(lower, "bearer "); idx >= 0 {
-		return strings.TrimSpace(raw[idx+len("bearer "):])
+	if idx := strings.Index(strings.ToLower(raw), "bearer "); idx >= 0 {
+		return normalizeSigninToken(strings.TrimSpace(raw[idx+len("bearer "):]))
 	}
+	// 裸 JWT：外层 AuthSession 也是这个形状，统一交给 normalize 决定要不要再解一层。
 	if strings.HasPrefix(raw, "eyJ") && strings.Count(raw, ".") == 2 {
-		return raw
+		return normalizeSigninToken(raw)
 	}
 	for _, pair := range strings.Split(raw, ";") {
 		parts := strings.SplitN(strings.TrimSpace(pair), "=", 2)
 		if len(parts) != 2 {
 			continue
 		}
+		value := strings.TrimSpace(parts[1])
+		if decoded, err := url.QueryUnescape(value); err == nil {
+			value = decoded
+		}
 		switch strings.ToLower(strings.TrimSpace(parts[0])) {
-		case "token", "access_token", "accesstoken", "auth", "jwt", "authorization":
-			value := strings.TrimSpace(parts[1])
-			if decoded, err := url.QueryUnescape(value); err == nil {
-				return decoded
+		case "token", "access_token", "accesstoken", "auth", "jwt", "authorization",
+			// Sunny 这类站把会话放在 AuthSession 里，站点 Cookie 字段原样存的就是
+			// "AuthSession=eyJ…"。
+			"authsession", "session", "sessionid", "sid":
+			if value != "" {
+				return normalizeSigninToken(value)
 			}
-			return value
+		}
+		if strings.HasPrefix(value, "eyJ") && strings.Count(value, ".") == 2 {
+			return normalizeSigninToken(value)
 		}
 	}
 	return ""
+}
+
+// normalizeSigninToken 把「会话 JWT」解成「能直接发出去的业务令牌」。
+//
+// 为什么需要：Sunny 的 AuthSession 是个 HS256 JWT，payload 里才装着 accessToken，
+// 拿外层会话 JWT 当 Bearer 一律 401 {"code":401000,"msg":"用户未登录"}。
+// 这里只解 payload 取字段，不校验签名 —— 真假由站点接口判定。
+// 解不出来（不是三段 JWT / payload 里没有 accessToken）时原样返回。
+func normalizeSigninToken(token string) string {
+	value := strings.TrimSpace(token)
+	segments := strings.Split(value, ".")
+	if len(segments) != 3 {
+		return value
+	}
+	payload, ok := decodeSigninJWTPayload(segments[1])
+	if !ok {
+		return value
+	}
+	if inner, ok := payload["accessToken"].(string); ok && strings.TrimSpace(inner) != "" {
+		return strings.TrimSpace(inner)
+	}
+	return value
+}
+
+// decodeSigninJWTPayload 解出 JWT 的 payload 段（base64url，不校验签名）。
+func decodeSigninJWTPayload(segment string) (map[string]any, bool) {
+	decoded, err := base64.RawURLEncoding.DecodeString(strings.TrimRight(strings.TrimSpace(segment), "="))
+	if err != nil {
+		return nil, false
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(decoded, &payload); err != nil {
+		return nil, false
+	}
+	return payload, true
 }
 
 // runSigninPlans 执行一批签到计划（同一站点通常只有一条）。

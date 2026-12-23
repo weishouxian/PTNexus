@@ -2,15 +2,17 @@ package migrate
 
 import (
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/pt-nexus/server/internal/repository"
 )
 
 // PublishLogs 分页查询发种日志（供前端"发种日志"页面使用）。
-// 参数/返回：通过 querystring 提供 page/page_size/search/status/trigger/scene/queue_group_id/target_site 等；返回列表数据与分页信息。
+// 参数/返回：通过 querystring 提供 page/page_size/search/status/trigger/scene/queue_group_id/target_site/start_time/end_time 等；返回列表数据与分页信息。
 // 失败场景：日志仓储未初始化或查询失败时返回 5xx。
 // 副作用：无（只读）。
 func (h *Handler) PublishLogs(c *gin.Context) {
@@ -20,9 +22,45 @@ func (h *Handler) PublishLogs(c *gin.Context) {
 		pageSize = 200
 	}
 
-	query := repository.PublishLogQuery{
-		Page:         page,
-		PageSize:     pageSize,
+	query := parsePublishLogQuery(c)
+	query.Page = page
+	query.PageSize = pageSize
+
+	result, status := h.service.ListPublishLogs(query)
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, result)
+}
+
+// PublishLogExport 按当前筛选条件导出发种日志为 CSV 文件。
+// 参数/返回：querystring 与列表接口一致（忽略 page/page_size）；成功时返回 CSV 附件，失败时返回 JSON 错误。
+// 失败场景：服务层错误返回对应状态码与错误消息。
+// 副作用：无（只读）。
+func (h *Handler) PublishLogExport(c *gin.Context) {
+	query := parsePublishLogQuery(c)
+
+	file, message, status := h.service.ExportPublishLogs(query)
+	if status != http.StatusOK || file == nil {
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		c.JSON(status, gin.H{"success": false, "message": message})
+		return
+	}
+
+	c.Header("Content-Type", "text/csv; charset=utf-8")
+	c.Header("Content-Disposition", `attachment; filename="`+file.FileName+`"; filename*=UTF-8''`+url.QueryEscape(file.FileName))
+	c.Header("X-Export-Count", strconv.Itoa(file.Count))
+	c.Data(http.StatusOK, "text/csv; charset=utf-8", file.Content)
+}
+
+// parsePublishLogQuery 从 querystring 解析发种日志筛选条件（列表与导出共用，保证两处口径一致）。
+// 参数/返回：返回 PublishLogQuery（不含分页字段）；start_time/end_time 会按 2006-01-02 15:04:05 规范化。
+// 失败场景：无（非法时间按未传处理，由服务层忽略该侧条件）。
+// 副作用：无。
+func parsePublishLogQuery(c *gin.Context) repository.PublishLogQuery {
+	return repository.PublishLogQuery{
 		Search:       strings.TrimSpace(c.Query("search")),
 		Status:       strings.TrimSpace(c.Query("status")),
 		Trigger:      strings.TrimSpace(c.Query("trigger")),
@@ -31,15 +69,38 @@ func (h *Handler) PublishLogs(c *gin.Context) {
 		TargetSite:   strings.TrimSpace(c.Query("target_site")),
 		SourceSite:   strings.TrimSpace(c.Query("source_site")),
 		TorrentID:    strings.TrimSpace(c.Query("torrent_id")),
+		StartTime:    normalizePublishLogTimeFilter(c.Query("start_time"), false),
+		EndTime:      normalizePublishLogTimeFilter(c.Query("end_time"), true),
 
 		AutoAddStatuses: parseAutoAddStatusFilter(c.Query("auto_add_status")),
 	}
+}
 
-	result, status := h.service.ListPublishLogs(query)
-	if status == 0 {
-		status = http.StatusOK
+// normalizePublishLogTimeFilter 把时间筛选参数规范化为 YYYY-MM-DD HH:MM:SS。
+// 参数/返回：raw 为前端传入的时间字符串；isEnd 为 true 表示结束时间；返回规范化的时间串，无法解析时返回空串（不筛选）。
+// 失败场景：无（解析失败按空串处理）。
+// 副作用：无。
+//
+// 支持三种输入：YYYY-MM-DD（按天补齐 00:00:00 / 23:59:59）、YYYY-MM-DD HH:MM:SS、RFC3339。
+func normalizePublishLogTimeFilter(raw string, isEnd bool) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
 	}
-	c.JSON(status, result)
+	layouts := []string{"2006-01-02 15:04:05", time.RFC3339, "2006-01-02T15:04:05", "2006-01-02"}
+	for _, layout := range layouts {
+		parsed, err := time.ParseInLocation(layout, trimmed, time.Local)
+		if err != nil {
+			continue
+		}
+		if layout == "2006-01-02" {
+			if isEnd {
+				parsed = parsed.Add(24*time.Hour - time.Second)
+			}
+		}
+		return parsed.Format("2006-01-02 15:04:05")
+	}
+	return ""
 }
 
 // GetPublishLogByQueueTask 按队列任务 ID 查询其实际发种日志（供下载器发布进度页内联展示，不再跳转发种日志菜单）。
@@ -75,6 +136,18 @@ func (h *Handler) BatchDeletePublishLogs(c *gin.Context) {
 	}
 
 	result, status := h.service.BatchDeletePublishLogs(body.IDs)
+	if status == 0 {
+		status = http.StatusOK
+	}
+	c.JSON(status, result)
+}
+
+// ClearPublishLogs 清空发种日志：删除除「待发布」「待补偿」之外的全部日志记录。
+// 参数/返回：无请求体；返回删除结果与状态码。
+// 失败场景：服务层错误返回 5xx。
+// 副作用：删除终态日志记录；待发布的队列任务不受影响。
+func (h *Handler) ClearPublishLogs(c *gin.Context) {
+	result, status := h.service.ClearPublishLogs()
 	if status == 0 {
 		status = http.StatusOK
 	}

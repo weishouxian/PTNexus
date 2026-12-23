@@ -1,6 +1,9 @@
 package fetch
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // FetchBinaryWithCookie 使用 Cookie 抓取二进制内容（导出包装，供跨包反查复用）。
 // 参数/返回：targetURL 为目标地址，referer 为引用页，cookie 为站点登录态，timeout 为请求超时；返回响应字节。
@@ -16,6 +19,17 @@ func FetchBinaryWithCookie(targetURL, referer, cookie string, timeout time.Durat
 // 副作用：无。
 func BuildDirectDownloadURL(baseURL, siteCode, detailURL, torrentID, passkey string) string {
 	return buildDirectDownloadURL(baseURL, siteCode, detailURL, torrentID, passkey)
+}
+
+// BuildDetailURL 根据站点根地址与种子 ID/详情链接构造站点详情页地址（导出包装）。
+// 参数/返回：baseURL 为站点根地址，siteCode 为站点代码，torrentID 为种子 ID 或已有详情链接；返回详情页地址，无法构造时返回空串。
+// 失败场景：不适用（失败以空串表示）。
+// 副作用：无。
+func BuildDetailURL(baseURL, siteCode, torrentID string) string {
+	if strings.TrimSpace(baseURL) == "" {
+		return ""
+	}
+	return buildDetailURL(baseURL, siteCode, torrentID)
 }
 
 // ExtractDownloadCandidatesFromDetail 从详情页 HTML 中提取下载链接候选（导出包装）。

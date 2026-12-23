@@ -1,0 +1,84 @@
+site_name: "蝶粉"
+
+# DiscFan (discfan.net) 发种映射配置
+#   实测来源：2026-12-19 登录态抓取的 https://discfan.net/upload.php
+#   表单：action=/takeupload.php method=post enctype=multipart/form-data，文件字段 file
+#   隐藏字段：无（不需要 CSRF 隐藏字段）
+#
+# 站点定位与筛选口径（用户指定，适配器 sites/discfan.go 强制校验）：
+#   只发布「电影」且地区为中国（中国大陆 / 中国香港 / 中国台湾 / 中国澳门）且上映满 5 年的资源；
+#   分类 type 直接按地区落 401 中国大陆 / 404 中国香港 / 405 中国台湾（澳门无独立分类，归 401）。
+#
+# 表单字段（2026-12-19 抓取）：
+#   必填：file 种子文件、descr 简介、type 类型
+#   选填：name 标题、small_descr 副标题、url IMDb链接、pt_gen 豆瓣链接、nfo NFO文件、price 价格、
+#         technical_info MediaInfo/BDInfo（独立 textarea，不并入简介）、source_sel[4] 品质、
+#         tags[4][] 标签、uplver 匿名发布
+#
+# 分类 type：401 电影-中国大陆 / 404 电影-中国香港 / 405 电影-中国台湾 / 402 电影-泰国 /
+#            403 电影-日本 / 406 电影-韩国 / 410 电影-世界 / 411 剧集 / 414 音乐 / 413 纪录 /
+#            416 综艺 / 417 体育 / 419 动漫
+# 品质 source_sel[4]：1 HDTV / 2 4K UltraHD / 3 Blu-ray Disc / 4 DVD / 5 SDTV / 6 VCD /
+#                     7 LD / 8 VHS / 9 Web-DL / 10 Rip / 11 Book / 131 Remux
+# 标签 tags[4][]：1 禁转 / 2 首发 / 9 自购 / 4 DIY / 8 粤语 / 5 国语 / 6 中字 / 10 DoVi / 7 HDR
+
+upload_file_field: "file"
+
+form_fields:
+  category: "type"
+  medium: "source_sel[4]"
+  name: "name"
+  small_descr: "small_descr"
+  description: "descr"
+  imdb_url: "url"                 # IMDb 链接文本框
+  douban_url: "pt_gen"            # PT-Gen 外链（豆瓣链接填这里，避免生成站点不存在的 dburl）
+  pt_gen: "pt_gen"
+  technical_info: "technical_info" # MediaInfo/BDInfo 独立字段
+  "tags[4][]": "tags[4][]"
+
+mappings:
+  # type 仅作兜底：实际分类由适配器按地区在 AdjustFormFields 中覆盖
+  type:
+    "category.movie": "401"
+    "category.movie_3d": "401"
+    "category.movies": "401"
+    "default": "401"
+
+  # source_sel[4] 品质（站点没有标准 medium_sel；未命中不提交）
+  medium:
+    "medium.remux": "131"
+    "medium.uhd_bluray": "2"
+    "medium.uhd_diy": "2"
+    "medium.bluray": "3"
+    "medium.bluray_diy": "3"
+    "medium.hddvd": "3"
+    "medium.dvd": "4"
+    "medium.dvdr": "4"
+    "medium.vcd": "6"
+    "medium.webdl": "9"
+    "medium.webrip": "10"
+    "medium.bdrip": "10"
+    "medium.encode": "10"
+    "medium.tvrip": "10"
+    "medium.hdtv": "1"
+    "medium.tv": "1"
+    "medium.uhdtv": "1"
+    "medium.other": "10"
+
+  # tags[4][] 标签
+  tag:
+    "tag.禁转": "1"
+    "tag.独占": "1"
+    "tag.首发": "2"
+    "tag.自购": "9"
+    "tag.DIY": "4"
+    "tag.粤语": "8"
+    "tag.国语": "5"
+    "tag.中字": "6"
+    "tag.杜比": "10"
+    "tag.DoVi": "10"
+    "tag.DV": "10"
+    "tag.HDR": "7"
+    "tag.HDR10": "7"
+    "tag.HDR10+": "7"
+    "tag.HLG": "7"

@@ -12,7 +12,7 @@ func (s *SettingsService) GetCrossSeedSettings() map[string]any {
 	defaults := map[string]any{
 		"image_hoster":                     "pixhost",
 		"screenshot_count":                 3,
-		"pixhost_domain":                   "img2.pixhost.cc",
+		"pixhost_domain":                   "img3.pixhost.to",
 		"agsv_email":                       "",
 		"agsv_password":                    "",
 		"default_downloader":               "",
@@ -69,7 +69,7 @@ func (s *SettingsService) SaveCrossSeedSettings(newSettings map[string]any) erro
 func normalizePixhostDomainSetting(value any) string {
 	domain := strings.TrimSpace(toString(value, ""))
 	if domain == "" {
-		return "img2.pixhost.cc"
+		return "img3.pixhost.to"
 	}
 	domain = strings.TrimPrefix(domain, "http://")
 	domain = strings.TrimPrefix(domain, "https://")
@@ -78,13 +78,13 @@ func normalizePixhostDomainSetting(value any) string {
 	}
 	domain = strings.ToLower(strings.Trim(domain, ". "))
 	if domain == "" {
-		return "img2.pixhost.cc"
+		return "img3.pixhost.to"
 	}
 	if strings.HasPrefix(domain, "api.") {
-		domain = "img2." + strings.TrimPrefix(domain, "api.")
+		domain = "img3." + strings.TrimPrefix(domain, "api.")
 	}
 	if domain == "pixhost.to" || domain == "pixhost.cc" {
-		domain = "img2." + domain
+		domain = "img3." + domain
 	}
 	return domain
 }

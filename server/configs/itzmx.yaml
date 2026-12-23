@@ -1,0 +1,99 @@
+site_name: "PT分享站 (itzmx)"
+
+# itzmx (pt.itzmx.com) 发种映射配置
+# 抓取来源: https://pt.itzmx.com/upload.php (2026-12-20)
+# 表单: action=takeupload.php method=post enctype=multipart/form-data
+# 文件字段: file
+# 关键差异: 精简版 NexusPHP 表单，只有 type / standard_sel / team_sel 三个下拉，
+#           无 medium_sel / codec_sel / audiocodec_sel / source_sel / processing_sel，
+#           无 IMDb/豆瓣链接输入框、无 tags[]、无 technical_info 字段；
+#           简介(descr) 要求写出格式/时长/编码等信息，MediaInfo 内联进 descr（走 [quote] 包裹）。
+# 匿名: NexusPHP 标准 uplver（由 anonymous.go 默认兜底，无需配置）
+
+upload_file_field: "file"
+
+form_fields:
+  category: "type"
+  resolution: "standard_sel"
+  team: "team_sel"
+  name: "name"
+  small_descr: "small_descr"
+  description: "descr"
+
+source_parsers:
+  source_params:
+    type:
+      source_key: "类型"
+    resolution:
+      source_key: "分辨率"
+    team:
+      source_key: "制作组"
+
+  standard_keys:
+    type:
+      "Movies": "category.movie"
+      "电影": "category.movie"
+      "Blu-Ray原盘": "category.blu_ray"
+      "蓝光": "category.blu_ray"
+      "TV-Episode": "category.tv_series"
+      "TV-Pack": "category.tv_series"
+      "TV-Show": "category.tv_series"
+      "电视剧": "category.tv_series"
+      "Animation": "category.animation"
+      "动漫": "category.animation"
+      "动画": "category.animation"
+      "Cartoon/少儿动画": "category.cartoon"
+      "Music": "category.music"
+      "音乐": "category.music"
+      "Music Videos": "category.mv"
+      "Software": "category.software"
+      "软件": "category.software"
+      "Games": "category.game"
+      "游戏": "category.game"
+      "Other": "category.other"
+
+    resolution:
+      "8K": "resolution.r4320p"
+      "4K": "resolution.r2160p"
+      "2160p": "resolution.r2160p"
+      "1080p": "resolution.r1080p"
+      "1080i": "resolution.r1080i"
+      "720p": "resolution.r720p"
+      "SD": "resolution.sd"
+
+    team:
+      "Other": "team.other"
+
+mappings:
+  # type 分类: 401=电影 402=电视剧 405=动画 404=漫画 408=音乐 414=蓝光 410=软件 411=游戏
+  type:
+    "category.movie": "401"
+    "category.blu_ray": "414"
+    "category.tv_series": "402"
+    "category.tv_pack": "402"
+    "category.animation": "405"
+    "category.cartoon": "405"
+    "category.music": "408"
+    "category.mv": "408"
+    "category.audio": "408"
+    "category.software": "410"
+    "category.os": "410"
+    "category.game": "411"
+    "default": "401"
+
+  # standard_sel 分辨率: 1=1080p 2=720p 3=2160p
+  resolution:
+    "resolution.r4320p": "3"
+    "resolution.r2160p": "3"
+    "resolution.r1440p": "3"
+    "resolution.r1080p": "1"
+    "resolution.r1080i": "1"
+    "resolution.r720p": "2"
+    "resolution.sd": "2"
+    "resolution.other": "1"
+    "default": "1"
+
+  # team_sel 制作组: 1=Other（站点仅有 Other 一项，任意制作组都落到 Other）
+  team:
+    "team.other": "1"
+    "default": "1"

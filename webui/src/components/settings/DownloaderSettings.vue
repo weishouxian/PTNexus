@@ -3,10 +3,6 @@
     <el-button type="primary" size="large" @click="addDownloader" :icon="Plus">
       添加下载器
     </el-button>
-    <el-button type="success" size="large" @click="saveSettings" :loading="isSaving">
-      <el-icon><Select /></el-icon>
-      保存所有设置
-    </el-button>
   </div>
   <div class="settings-view" v-loading="isLoading">
     <div class="downloader-grid">
@@ -236,16 +232,22 @@
             ></el-input>
           </el-form-item>
           <el-form-item label="用户名">
+            <!-- 刻意不用 user/username 作为 name，避免浏览器把这里当成登录表单自动填充 -->
             <el-input
               v-model="downloader.username"
+              name="ptn-downloader-account"
+              autocomplete="off"
               placeholder="登录用户名"
               @input="resetConnectionStatus(downloader.id)"
             ></el-input>
           </el-form-item>
           <el-form-item label="密码">
+            <!-- 用非标准 name + new-password，阻止浏览器自动填充已保存的登录密码 -->
             <el-input
               v-model="downloader.password"
+              name="ptn-downloader-credential"
               type="password"
+              autocomplete="new-password"
               show-password
               placeholder="登录密码（未修改则留空）"
               @input="resetConnectionStatus(downloader.id)"
@@ -312,6 +314,18 @@
             </div>
           </el-form-item>
         </el-form>
+        <div class="downloader-card-actions">
+          <el-button
+            type="primary"
+            :icon="Check"
+            :loading="savingDownloaderId === downloader.id"
+            :disabled="isSaving"
+            @click="saveDownloader(downloader)"
+          >
+            保存本下载器
+          </el-button>
+          <span class="downloader-card-actions-hint">只提交这台下载器的修改</span>
+        </div>
       </el-card>
     </div>
   </div>
@@ -363,7 +377,7 @@
 import { ref, reactive, onMounted } from 'vue'
 import axios from 'axios'
 import { ElMessageBox } from 'element-plus'
-import { Plus, Delete, Select, Link, FolderOpened, Refresh } from '@element-plus/icons-vue'
+import { Plus, Delete, Link, FolderOpened, Refresh, Check } from '@element-plus/icons-vue'
 import { useTorrentsViewState } from '@/stores/torrentsViewState'
 import { ElMessage } from '@/utils/uiNotify'
 
@@ -435,6 +449,8 @@ const settings = ref<SettingsState>({
 })
 const isLoading = ref(true)
 const isSaving = ref(false)
+// 正在单独保存的下载器 ID：用于只让该卡片的保存按钮转圈。
+const savingDownloaderId = ref<string | null>(null)
 const testingConnectionId = ref<string | null>(null)
 const connectionTestResults = ref<Record<string, ConnectionTestStatus | undefined>>({})
 const API_BASE_URL = '/api'
@@ -599,20 +615,32 @@ const fetchSettings = async () => {
   }
 }
 
-const saveSettings = async () => {
-  isSaving.value = true
+// 单独保存一台下载器：只提交这一台的字段，不影响页面上其它卡片未保存的修改。
+const saveDownloader = async (downloader: DownloaderConfig) => {
+  if (savingDownloaderId.value) return
+  savingDownloaderId.value = downloader.id
   try {
-    await axios.post(`${API_BASE_URL}/settings`, settings.value)
-    ElMessage.success('设置已成功保存并应用！')
-    // 关键：删除/停用下载器后，TorrentsView 的下载器筛选列表使用缓存，
-    // 不强制刷新会导致“已删除下载器仍可筛选”的错觉。
+    const response = await axios.post<{ downloader?: Record<string, unknown> }>(
+      `${API_BASE_URL}/settings/downloader`,
+      downloader,
+    )
+    // 后端返回的是打码后的配置；password 仍保留用户刚输入的值（已落库，无需回填）。
+    const saved = response.data?.downloader
+    if (saved) {
+      Object.assign(downloader, saved, { password: downloader.password })
+    }
+    ElMessage.success(`「${downloader.name || '新下载器'}」已保存`)
+    // 名称/启停/颜色会进入全局下载器筛选列表，单独保存后要同步刷新。
     await torrentsViewState.fetchDownloadersList(true)
-    fetchSettings()
   } catch (error) {
-    ElMessage.error('保存设置失败！')
+    const message =
+      axios.isAxiosError(error) && typeof error.response?.data?.error === 'string'
+        ? error.response.data.error
+        : '保存下载器失败！'
+    ElMessage.error(message)
     console.error(error)
   } finally {
-    isSaving.value = false
+    savingDownloaderId.value = null
   }
 }
 
@@ -647,18 +675,26 @@ const confirmDeleteDownloader = (downloaderId: string) => {
     cancelButtonText: '取消',
     type: 'warning',
   })
-    .then(() => {
-      deleteDownloader(downloaderId)
-      ElMessage({
-        type: 'success',
-        message: '下载器已删除（尚未保存）。',
-      })
-    })
+    .then(() => deleteDownloader(downloaderId))
     .catch(() => {})
 }
 
-const deleteDownloader = (downloaderId: string) => {
-  settings.value.downloaders = settings.value.downloaders.filter((d) => d.id !== downloaderId)
+// 删除立即落库：单台保存后没有「整页保存」兜底，删除必须同步到后端。
+const deleteDownloader = async (downloaderId: string) => {
+  const target = settings.value.downloaders.find((item) => item.id === downloaderId)
+  try {
+    await axios.post(`${API_BASE_URL}/settings/downloader/delete`, { id: downloaderId })
+    settings.value.downloaders = settings.value.downloaders.filter((d) => d.id !== downloaderId)
+    ElMessage.success(`「${target?.name || '下载器'}」已删除`)
+    await torrentsViewState.fetchDownloadersList(true)
+  } catch (error) {
+    const message =
+      axios.isAxiosError(error) && typeof error.response?.data?.error === 'string'
+        ? error.response.data.error
+        : '删除下载器失败！'
+    ElMessage.error(message)
+    console.error(error)
+  }
 }
 
 const resetConnectionStatus = (downloaderId: string) => {
@@ -744,15 +780,18 @@ const savePathMappings = async () => {
   }
   currentDownloader.value.path_mappings = validMappings
 
-  // 立即保存到配置文件
+  // 立即保存到配置文件：只提交当前下载器，不连带提交其它卡片的改动。
   isSaving.value = true
   try {
-    await axios.post(`${API_BASE_URL}/settings`, settings.value)
+    await axios.post(`${API_BASE_URL}/settings/downloader`, currentDownloader.value)
     pathMappingDialogVisible.value = false
     ElMessage.success('路径映射已保存！')
-    fetchSettings()
   } catch (error) {
-    ElMessage.error('保存路径映射失败！')
+    const message =
+      axios.isAxiosError(error) && typeof error.response?.data?.error === 'string'
+        ? error.response.data.error
+        : '保存路径映射失败！'
+    ElMessage.error(message)
     console.error(error)
   } finally {
     isSaving.value = false
@@ -1041,6 +1080,23 @@ const savePathMappings = async () => {
 .switch-form-item {
   margin-bottom: 0;
   margin-left: 8px;
+}
+
+/* 卡片底部操作行：单台保存 */
+.downloader-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--el-border-color-lighter);
+  flex-wrap: wrap;
+}
+
+.downloader-card-actions-hint {
+  color: #909399;
+  font-size: 12px;
+  line-height: 1.4;
 }
 
 /* 路径映射对话框样式 */

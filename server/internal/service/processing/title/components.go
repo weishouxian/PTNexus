@@ -42,6 +42,7 @@ func BuildTitleComponentsForStorage(
 	if isMediainfo || isBDInfo {
 		normalizedTitle = processingmedia.NormalizeBlurayTokenByMediaType(trimmedTitle, isMediainfo, isBDInfo)
 	}
+	normalizedTitle = processingmedia.NormalizeBitDepthToken(normalizedTitle)
 
 	components := []map[string]any{}
 	if buildSimpleComponents != nil {

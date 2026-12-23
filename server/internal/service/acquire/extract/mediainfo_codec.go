@@ -314,6 +314,8 @@ var (
 func parseBDInfoAudioTracks(bdinfo string) []AudioTrack {
 	normalized := strings.ReplaceAll(bdinfo, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	// 源站 BDInfo 可能丢失行尾换行把下一条音轨粘在上一行末尾，先拆回独立行再逐行解析。
+	normalized = NormalizeBDInfoGluedRows(normalized)
 	lines := strings.Split(normalized, "\n")
 
 	start := -1

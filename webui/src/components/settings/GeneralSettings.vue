@@ -1295,7 +1295,7 @@ const savingCrossSeed = ref(false)
 const settingsForm = reactive<CrossSeedSettings>({
   image_hoster: 'pixhost',
   screenshot_count: 3,
-  pixhost_domain: 'img2.pixhost.cc',
+  pixhost_domain: 'img3.pixhost.to',
   agsv_email: '',
   agsv_password: '',
   default_downloader: '',

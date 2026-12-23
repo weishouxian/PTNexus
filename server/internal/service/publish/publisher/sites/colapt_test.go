@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pt-nexus/server/internal/service/publish/publisher"
+	publishuploader "github.com/pt-nexus/server/internal/service/publish/uploader"
 )
 
 // colaptTestInput 构造一份最小可用的发布输入（媒体信息里带一条 DTS-HD MA 音轨，用于验证声道拼接）。
@@ -217,6 +218,49 @@ func TestPublishColaptMediaNotFoundFallback(t *testing.T) {
 	}
 	if !strings.Contains(result.AttemptDetailLog, "未上架") && !strings.Contains(result.AttemptDetailLog, "审核") {
 		t.Errorf("非 published 阶段应提示审核，日志:\n%s", result.AttemptDetailLog)
+	}
+}
+
+// TestPublishColaptSubmitNotFoundAsRejected 验证提交返回 404 not_found（Title not found）时
+// 包装成确定性拒绝（RejectedError）：不再降级重提，上层按 non_retryable 直接判失败。
+func TestPublishColaptSubmitNotFoundAsRejected(t *testing.T) {
+	submitCount := 0
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/automation/torrents":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"id":7,"info_hash":"x","revision":1,"status":"pending","publication_stage":"draft"}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/media":
+			_, _ = w.Write([]byte(`{"items":[]}`))
+		case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/metadata"):
+			_, _ = w.Write([]byte(`{"id":7,"revision":2}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/automation/torrents/7":
+			_, _ = w.Write([]byte(`{"id":7,"revision":2,"status":"pending","publication_stage":"draft"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/submit"):
+			submitCount++
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":{"code":"not_found","message":"Title not found; check the ID or choose again."}}`))
+		default:
+			t.Errorf("未预期的请求: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	_, err := PublishColapt(colaptTestInput(srv.URL, writeColaptTestTorrent(t)))
+	if err == nil {
+		t.Fatal("提交返回 404 not_found 应报错")
+	}
+	reason, isRejected := publishuploader.AsRejectedError(err)
+	if !isRejected {
+		t.Fatalf("404 not_found 应包装为 RejectedError（不重试），实际=%T: %v", err, err)
+	}
+	if !strings.Contains(reason, "Title not found") {
+		t.Errorf("拒绝原因应保留站点原文，实际=%q", reason)
+	}
+	if submitCount != 1 {
+		t.Errorf("not_found 不应再降级重提，实际提交次数=%d", submitCount)
 	}
 }
 

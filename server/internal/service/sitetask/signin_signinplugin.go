@@ -70,25 +70,26 @@ func parseSigninPluginLanding(page string) signinPluginLanding {
 // isSigninPluginPage 判断一帧页面是不是 plugin_sign-in 签到（插件页本身或带签到按钮的首页）。
 //
 // 判据优先级：
-//  1. 页面含 imagehash → 就是插件表单页（strongest）；
-//  2. 入口 URL 本身就是 plugin_sign-in.php；
+//  1. 入口 URL 本身就是 plugin_sign-in.php；
+//  2. 页面里明确出现 plugin_sign-in.php（插件表单 action / 脚本里拼的地址）；
 //  3. 首页里出现了签到按钮或「查看簽到記錄」。
+//
+// ⚠️ 不能拿「页面含 imagehash」当判据：imagehash 是所有 NexusPHP 图形验证码签到表单的
+// 通用字段，带验证码的 attendance.php（樱花 2026-12-19 实测）会被误判成插件签到，
+// 结果按 AJAX/JSON 提交普通表单，站点明明签上了却因为响应是 HTML 而报「无法确认」。
 //
 // 注意第 3 条要有：首页 HTML 里并不会出现 plugin_sign-in.php 字样（iframe 地址拼在
 // base.js 的 signin() 里），只有按钮与记录链接，所以不能只靠「页面含文件名」。
 func isSigninPluginPage(pageURL, page string) bool {
 	lower := strings.ToLower(page)
-	if strings.Contains(lower, "imagehash") {
-		return true
-	}
 	if strings.Contains(strings.ToLower(pageURL), signinPluginPath) {
 		return true
 	}
-	if !strings.Contains(lower, signinPluginPath) {
-		landing := parseSigninPluginLanding(page)
-		return landing.HasButton || landing.Signed
+	if strings.Contains(lower, signinPluginPath) {
+		return true
 	}
-	return true
+	landing := parseSigninPluginLanding(page)
+	return landing.HasButton || landing.Signed
 }
 
 // signinSigninPlugin 执行一轮 plugin_sign-in 签到，返回（状态, 说明）。

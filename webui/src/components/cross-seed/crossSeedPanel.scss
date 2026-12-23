@@ -181,11 +181,15 @@
     margin-right: 4px;
   }
 
-  /* 1. 主面板容器：使用 Flexbox 布局 */
+  /* 1. 主面板容器：使用 Flexbox 布局
+     高度由外层卡片剩余空间决定（flex: 1 + min-height: 0），
+     不再写死 calc(90vh - 50px)：手机端卡片高度是 100dvh，vh 与 dvh 不一致时
+     面板会比卡片高，底部按钮栏被 .cross-seed-content 的 overflow: hidden 裁掉。 */
   & {
     display: flex;
     flex-direction: column;
-    height: calc(90vh - 50px);
+    flex: 1 1 auto;
+    min-height: 0;
   }
 
   /* 2. 顶部Header：固定高度 */
@@ -204,6 +208,7 @@
   /* 3. 中间内容区：自适应高度，启用滚动 */
   .panel-content {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     padding: 24px;
@@ -2349,5 +2354,43 @@
     display: flex;
     justify-content: flex-end;
     gap: 10px;
+  }
+}
+
+/* 手机端底部操作栏：写在最外层，避免嵌进 .screenshot-preview-dialog 作用域；
+   同时放在文件末尾，确保覆盖前面 .button-group / .check-hint / .validation-hint 的定位与宽度规则。 */
+@media (max-width: 768px) {
+  .cross-seed-panel {
+    .panel-content {
+      padding: 12px;
+    }
+
+    .panel-footer {
+      height: auto;
+      min-height: 52px;
+      padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px));
+      box-sizing: border-box;
+    }
+
+    .button-group {
+      flex-wrap: wrap;
+      width: 100% !important;
+      margin: 0;
+      gap: 8px;
+    }
+
+    .button-group .el-button {
+      margin-left: 0;
+    }
+
+    .check-hint,
+    .validation-hint {
+      position: static !important;
+      transform: none !important;
+      flex-basis: 100%;
+      justify-content: center;
+      margin: 0;
+      white-space: normal;
+    }
   }
 }

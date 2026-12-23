@@ -40,6 +40,11 @@ type signinTargetSpec struct {
 	SignURL string
 	// SignFields 是「表单字段名 → 页面提取正则（第 1 个捕获组）」，仅 SignURL 非空时使用。
 	SignFields map[string]string
+	// VerifyURL 非空表示「提交后用这个 GET 接口回读真实签到状态」。
+	// 自研 REST 站点（Sunny 这类）既没有签到页可复查，成功响应也只有 code/msg，
+	// 单靠文案判不出「真签上了还是只是操作成功」，只能以状态接口的 checked_in 为准。
+	// 响应 JSON 里 checked_in / signed / checked / is_signed / has_signed 任一为 true 即视为今天已签。
+	VerifyURL string
 	// SignedMarkRegex 匹配页面里表示「今天已签到」的状态块（第 1 个捕获组是块内 HTML），
 	// 命中且块内含已签到文案时直接跳过，不再提交，避免重复打卡。
 	SignedMarkRegex string
@@ -85,6 +90,9 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 	"gamegamept": {URL: "https://www.gamegamept.com/attendance.php"},
 	"pthome":     {URL: "https://www.pthome.net/attendance.php"},
 	"ptfans":     {URL: "https://ptfans.cc/attendance.php"},
+	// 樱花：标准 NexusPHP 图片验证码签到（form POST attendance.php + imagehash / imagestring），
+	// 验证码图片走 image.php?action=regimage&imagehash=…，交给 NexusPHP 专用链路还原。
+	"yinghua": {URL: "https://pt.yinghuapt.top/attendance.php"},
 	// 52pt 的签到页不是 attendance.php，而是这个固定入口。
 	"52pt": {URL: "https://52pt.site/bakatestfinal.php"},
 	// 星陨阁：站点代码是 xingyunge，域名是 xingyungept.org。
@@ -120,17 +128,21 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 		},
 		Note: "AJAX 签到接口",
 	},
-	// sunnypt：自研 API，鉴权是 Bearer JWT（把登录后的 JWT 填到站点 Cookie 字段）。
+	// sunnypt：自研 API，鉴权是 Bearer JWT（站点 Cookie 字段填登录后的 JWT，
+	// 直接填 AuthSession= 整串也认，见 resolveSigninToken）。
+	// 签到响应只有 code/msg（已签时 400001「今天已经签到过了」），成功与否以状态接口为准：
+	// 先 GET /attendance/status 判已签则跳过，提交后再 GET 一次确认 checked_in=true。
 	"sunny": {
 		URL:                 "https://api.sunnypt.top/api/v1/attendance/check-in",
 		Method:              http.MethodPost,
 		TokenFromCredential: true,
+		VerifyURL:           "https://api.sunnypt.top/api/v1/attendance/status",
 		Headers: map[string]string{
 			"Accept":  "*/*",
 			"Origin":  "https://sunnypt.top",
 			"Referer": "https://sunnypt.top/",
 		},
-		Note: "API 签到：站点 Cookie 填登录 JWT",
+		Note: "API 签到：Cookie 填登录 JWT（AuthSession 整串也认），签完按 /attendance/status 回读确认",
 	},
 
 	// ── 签名接口型（先取页面里的签名参数，再 POST 接口）──

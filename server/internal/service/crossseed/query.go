@@ -224,6 +224,13 @@ func (s *CrossSeedService) QueryData(params CrossSeedQueryParams) (map[string]an
 		args = append(args, reviewArgs...)
 	}
 
+	switch strings.ToLower(strings.TrimSpace(params.HasWarning)) {
+	case "1", "true":
+		whereConditions = append(whereConditions, "COALESCE(sp.warning_count, 0) > 0")
+	case "0", "false":
+		whereConditions = append(whereConditions, "COALESCE(sp.warning_count, 0) = 0")
+	}
+
 	whereClause := ""
 	if len(whereConditions) > 0 {
 		whereClause = "WHERE " + strings.Join(whereConditions, " AND ")
@@ -258,6 +265,8 @@ func (s *CrossSeedService) QueryData(params CrossSeedQueryParams) (map[string]an
 		       sp.title, sp.subtitle, sp.type, sp.medium, sp.video_codec,
 		       sp.audio_codec, sp.resolution, sp.team, sp.source, sp.tags,
 		       sp.title_components, sp.screenshot_review_status,
+		       COALESCE(sp.warning_count, 0) AS warning_count,
+		       COALESCE(sp.warnings_json, '') AS warnings_json,
 		       %s,
 		       sp.is_reviewed, sp.publish_at,
 		       %s AS last_publish_at,
@@ -284,6 +293,12 @@ func (s *CrossSeedService) QueryData(params CrossSeedQueryParams) (map[string]an
 
 		titleComponents := parseAnyArray(item["title_components"])
 		item["unrecognized"] = extractUnrecognized(titleComponents)
+
+		// 发布前提醒（扫描后落库；编辑保存时会重算，无告警时自动清空）
+		warnings := ParseWarningsJSON(warningString(item["warnings_json"]))
+		item["warnings"] = warnings
+		item["warning_count"] = len(warnings)
+		delete(item, "warnings_json")
 	}
 
 	// Compute seed_site_count: number of distinct sites currently seeding each torrent.

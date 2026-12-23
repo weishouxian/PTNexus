@@ -18,7 +18,9 @@ var (
 	rePublishURLExistingTable = regexp.MustCompile(`(?is)<table[^>]*class=["'][^"']*torrent-exists-tbl[^"']*["'][^>]*>.*?<a[^>]*href=["']([^"']*(?:details\.php\?[^"']*id=\d+|offers\.php\?[^"']*id=\d+|torrent/[0-9a-fA-F\-]{36})[^"']*)["']`)
 	// audiences（人人）等站点只把种子 ID 写在提示文本里（「上传失败！该种子已存在！752873」），页面没有任何 <a href>，
 	// 需要按 ID 兜底拼详情页，否则上层拿不到 url，自动加下载器会退化成「缺少必要参数」。
-	reExistingTorrentID = regexp.MustCompile(`(?i)(?:该?种子已存在|已经上传|already\s*exists)[^0-9]{0,32}(\d{1,9})`)
+	// 关键词与 ID 之间只允许空白与标点：像青蛙站错误页会把页脚「(c) 青蛙 2024-2026」放在提示后面，
+	// 若允许任意 32 个非数字字符，会把页脚年份 2024 误当成已存在种子的 ID。
+	reExistingTorrentID = regexp.MustCompile(`(?i)(?:该?种子已存在|已经上传|already\s*exists)[^0-9\p{L}]{0,12}(\d{1,9})(?:\D|$)`)
 )
 
 // yemapt 声明转换相关正则：将 BBCode 声明（[quote][b][color][size]...[/quote]）转为 Markdown 块引用+加粗。
@@ -233,7 +235,7 @@ func pickDescriptionSection(uploadData map[string]any, intro map[string]any, key
 // true 将MediaInfo加入到简介中
 func shouldInlineMediainfo(siteCode string) bool {
 	switch strings.ToLower(strings.TrimSpace(siteCode)) {
-	case "audiences", "btschool", "carpt", "dragonhd", "kufei", "lemon", "oshen", "ptskit", "sewerpt", "ttg", "upxin", "zmpt", "xdypt", "pthome", "chdbits", "52pt", "soulvoice", "torrentccf", "yinghua":
+	case "audiences", "btschool", "carpt", "dragonhd", "kufei", "lemon", "oshen", "ptskit", "sewerpt", "ttg", "upxin", "zmpt", "xdypt", "pthome", "chdbits", "52pt", "soulvoice", "torrentccf", "yinghua", "pthive", "sbpt", "itzmx":
 		return true
 	default:
 		return false

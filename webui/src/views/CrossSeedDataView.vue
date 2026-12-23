@@ -523,6 +523,7 @@ import { useGlobalDownloaderStore } from '@/stores/globalDownloader'
 import type { Downloader } from '@/types'
 import '@/assets/styles/glass-morphism.scss'
 import { ElMessage } from '@/utils/uiNotify'
+import { useEscapeClose } from '@/utils/useEscapeClose'
 
 /**
  * Interface for the source site information used during cross-seeding.
@@ -1280,7 +1281,7 @@ const loadUiSettings = async () => {
       Object.assign(activeFilters.value, settings.active_filters)
     }
     if (Array.isArray(settings.visible_columns)) {
-      visibleColumns.value = settings.visible_columns
+      visibleColumns.value = settings.visible_columns as string[]
     }
   } catch (e) {
     console.error('加载UI设置时出错:', e)
@@ -1568,7 +1569,15 @@ const handleDelete = async (row: SeedParameter) => {
 const closeCrossSeedDialog = () => {
   prefetchedDbSeedInfo.value = undefined
   crossSeedStore.reset()
+  // 编辑可能已保存并重算告警（修完问题时警告自动取消），关闭后刷新列表同步显示
+  fetchData()
 }
+
+// 转种弹窗是自定义遮罩层（非 el-dialog），这里补上 Esc 关闭
+useEscapeClose(
+  () => crossSeedDialogVisible.value,
+  () => closeCrossSeedDialog(),
+)
 
 // 处理转种完成
 const handleCrossSeedComplete = () => {
@@ -2107,6 +2116,7 @@ onUnmounted(() => {
 :deep(.cross-seed-card .el-card__body) {
   padding: 10px;
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -2119,6 +2129,7 @@ onUnmounted(() => {
 
 .cross-seed-content {
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;

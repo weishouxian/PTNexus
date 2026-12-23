@@ -247,6 +247,16 @@
               编辑
             </el-button>
             <el-button
+              v-if="site.site === 'novahd'"
+              size="small"
+              type="success"
+              plain
+              :icon="Upload"
+              @click="openNovaHDImport"
+            >
+              导入
+            </el-button>
+            <el-button
               v-if="site.dupe_supported"
               size="small"
               type="warning"
@@ -569,13 +579,22 @@
         <!-- 手机端三个操作只留图标（120px），否则操作列独占 260px、把左侧信息全挤没 -->
         <el-table-column
           label="操作"
-          :width="isMobile ? 120 : 260"
+          :width="isMobile ? 120 : 320"
           align="center"
           fixed="right"
         >
           <template #default="scope">
             <el-button type="primary" :icon="Edit" link @click="handleOpenDialog(scope.row)">
               <span class="op-label">编辑</span>
+            </el-button>
+            <el-button
+              v-if="scope.row.site === 'novahd'"
+              type="success"
+              :icon="Upload"
+              link
+              @click.stop="openNovaHDImport"
+            >
+              <span class="op-label">导入</span>
             </el-button>
             <el-button
               v-if="scope.row.dupe_supported"
@@ -1153,6 +1172,73 @@
           <el-button @click="batchTagDialogVisible = false">取消</el-button>
           <el-button type="primary" :loading="isBatchTagSaving" @click="handleBatchTagSubmit">
             确定
+          </el-button>
+        </span>
+      </template>
+    </el-dialog>
+
+    <!-- NovaHD 外转链接导入：仅 NovaHD 站点提供 -->
+    <el-dialog
+      v-model="novahdImportVisible"
+      title="NovaHD 外转链接导入"
+      width="760px"
+      :close-on-click-modal="false"
+      class="novahd-import-dialog"
+    >
+      <div class="form-tip" style="margin-bottom: 12px">
+        先下载模板填写「种子地址、种子名称、目标站地址」，再上传 .xlsx 文件。导入时会从种子地址自动识别种子ID（如 https://站点/details.php?id=123），并逐条调用 NovaHD 外转登记接口（trainee-apply.php）。
+      </div>
+      <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 12px">
+        <el-button :icon="Download" :loading="isNovaHDTemplateLoading" @click="downloadNovaHDTemplate">
+          下载模板
+        </el-button>
+        <input
+          ref="novaHDFileInput"
+          type="file"
+          accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+          class="hidden-file-input"
+          @change="handleNovaHDFileChange"
+        />
+        <el-button type="primary" plain :icon="Upload" @click="triggerNovaHDImport">选择文件</el-button>
+        <span style="color: var(--el-text-color-secondary); font-size: 13px">
+          {{ novaHDImportFile ? novaHDImportFile.name : '未选择文件' }}
+        </span>
+      </div>
+      <div v-if="novaHDImportResult" style="margin-bottom: 10px; font-size: 13px">
+        共 {{ novaHDImportResult.total }} 条：成功
+        <span style="color: var(--el-color-success)">{{ novaHDImportResult.ok }}</span>，失败
+        <span style="color: var(--el-color-danger)">{{ novaHDImportResult.failed }}</span>
+      </div>
+      <el-table
+        v-if="novaHDImportResult?.items?.length"
+        :data="novaHDImportResult.items"
+        size="small"
+        max-height="320"
+      >
+        <el-table-column prop="row" label="行" width="52" align="center" />
+        <el-table-column prop="torrent_url" label="种子地址" min-width="170" show-overflow-tooltip />
+        <el-table-column prop="torrent_id" label="种子ID" width="90" />
+        <el-table-column prop="torrent_name" label="种子名称" min-width="150" show-overflow-tooltip />
+        <el-table-column prop="target_link" label="目标站地址" min-width="170" show-overflow-tooltip />
+        <el-table-column label="结果" width="72" align="center">
+          <template #default="{ row }">
+            <el-tag :type="row.success ? 'success' : 'danger'" size="small">
+              {{ row.success ? '成功' : '失败' }}
+            </el-tag>
+          </template>
+        </el-table-column>
+        <el-table-column prop="message" label="说明" min-width="150" show-overflow-tooltip />
+      </el-table>
+      <template #footer>
+        <span class="dialog-footer">
+          <el-button @click="novahdImportVisible = false">关闭</el-button>
+          <el-button
+            type="primary"
+            :loading="isNovaHDImporting"
+            :disabled="!novaHDImportFile"
+            @click="submitNovaHDImport"
+          >
+            开始导入
           </el-button>
         </span>
       </template>
@@ -2343,6 +2429,127 @@ const handleSaveAndSync = async () => {
   }
 }
 
+// --- NovaHD 外转链接导入（仅 NovaHD 站点） ---
+type NovaHDImportItem = {
+  row: number
+  torrent_url: string
+  torrent_id: string
+  torrent_name: string
+  target_link: string
+  success: boolean
+  message: string
+}
+
+type NovaHDImportResult = {
+  total: number
+  ok: number
+  failed: number
+  items: NovaHDImportItem[]
+}
+
+const novahdImportVisible = ref(false)
+const isNovaHDTemplateLoading = ref(false)
+const isNovaHDImporting = ref(false)
+const novaHDFileInput = ref<HTMLInputElement | null>(null)
+const novaHDImportFile = ref<File | null>(null)
+const novaHDImportResult = ref<NovaHDImportResult | null>(null)
+
+const openNovaHDImport = () => {
+  novaHDImportFile.value = null
+  novaHDImportResult.value = null
+  novahdImportVisible.value = true
+}
+
+const triggerNovaHDImport = () => {
+  const input = novaHDFileInput.value
+  if (!input) return
+  input.value = ''
+  input.click()
+}
+
+const handleNovaHDFileChange = (event: Event) => {
+  const input = event.target as HTMLInputElement
+  const file = input.files && input.files[0]
+  if (!file) return
+  if (!/\.xlsx$/i.test(file.name)) {
+    ElMessage.warning('请上传 .xlsx 格式的 Excel 文件')
+    return
+  }
+  novaHDImportFile.value = file
+  novaHDImportResult.value = null
+}
+
+const downloadNovaHDTemplate = async () => {
+  isNovaHDTemplateLoading.value = true
+  try {
+    const response = await axios.get(`${API_BASE_URL}/sites/novahd/import_template`, {
+      responseType: 'blob',
+    })
+    const blob = new Blob([response.data], {
+      type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    })
+    const url = window.URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = 'novahd-import-template.xlsx'
+    document.body.appendChild(link)
+    link.click()
+    document.body.removeChild(link)
+    window.URL.revokeObjectURL(url)
+  } catch {
+    ElMessage.error('下载模板失败')
+  } finally {
+    isNovaHDTemplateLoading.value = false
+  }
+}
+
+const submitNovaHDImport = async () => {
+  const file = novaHDImportFile.value
+  if (!file) {
+    ElMessage.warning('请先选择要导入的 Excel 文件')
+    return
+  }
+  isNovaHDImporting.value = true
+  novaHDImportResult.value = null
+  try {
+    const form = new FormData()
+    form.append('file', file)
+    // 逐条提交，条数多时耗时较长，关闭前端超时
+    const response = await axios.post(`${API_BASE_URL}/sites/novahd/import_links`, form, {
+      timeout: 0,
+    })
+    const data = (response.data || {}) as Partial<NovaHDImportResult> & {
+      success?: boolean
+      message?: string
+    }
+    if (data.success === false && !Array.isArray(data.items)) {
+      ElMessage.error(String(data.message || '导入失败'))
+      return
+    }
+    const result: NovaHDImportResult = {
+      total: Number(data.total) || 0,
+      ok: Number(data.ok) || 0,
+      failed: Number(data.failed) || 0,
+      items: Array.isArray(data.items) ? data.items : [],
+    }
+    novaHDImportResult.value = result
+    if (result.failed > 0) {
+      ElMessage.warning(`导入完成：成功 ${result.ok} 条，失败 ${result.failed} 条`)
+    } else {
+      ElMessage.success(`导入完成：成功 ${result.ok} 条`)
+    }
+  } catch (error) {
+    const serverMessage = axios.isAxiosError(error)
+      ? (error.response?.data as { message?: string } | undefined)?.message || error.message
+      : error instanceof Error
+        ? error.message
+        : '导入失败'
+    ElMessage.error(serverMessage)
+  } finally {
+    isNovaHDImporting.value = false
+  }
+}
+
 const handleOpenDialog = (site: SiteConfig) => {
   siteForm.value = normalizeSiteForm(site)
   resetCookieCheck()
@@ -3300,7 +3507,8 @@ const handleDelete = (site: SiteConfig) => {
 
 @media (max-width: 768px) {
   .site-edit-dialog,
-  .cookie-cloud-dialog {
+  .cookie-cloud-dialog,
+  .novahd-import-dialog {
     width: calc(100vw - 16px) !important;
     max-width: calc(100vw - 16px) !important;
   }

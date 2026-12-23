@@ -93,6 +93,23 @@
               <el-button type="primary" @click="openFilterDialog" plain class="filter-trigger">
                 筛选
               </el-button>
+              <!-- 一键扫描问题资源：按编辑页「发布前提醒」口径扫描全部资源并落库告警状态 -->
+              <el-button
+                type="warning"
+                plain
+                class="filter-trigger"
+                :loading="scanningWarnings"
+                @click="handleScanWarnings"
+              >
+                一键扫描问题资源
+              </el-button>
+              <el-checkbox
+                v-model="warningOnly"
+                @change="handleWarningOnlyChange"
+                style="margin: 0 8px 0 4px"
+              >
+                只看有警告
+              </el-checkbox>
               <!-- 清空筛选项：一键清掉弹窗里的站点/路径/状态/标签/做种数/最后发种时间等全部条件 -->
               <el-button
                 v-if="activeFilterCount > 0"
@@ -467,6 +484,30 @@
               >
             </template>
             <span v-else class="tags-cell-empty">-</span>
+          </div>
+
+          <div v-else-if="col.prop === 'warnings'" class="warning-cell">
+            <el-tooltip
+              v-if="getRowWarnings(scope.row).length > 0"
+              placement="top"
+              :teleported="true"
+            >
+              <template #content>
+                <div class="row-warning-tooltip">
+                  <div
+                    v-for="warning in getRowWarnings(scope.row)"
+                    :key="warning.key"
+                    class="row-warning-tooltip__item"
+                  >
+                    <strong>{{ warning.label }}</strong>：{{ warning.message }}
+                  </div>
+                </div>
+              </template>
+              <el-tag type="warning" size="small" class="warning-tag">
+                {{ getRowWarnings(scope.row).length }} 项警告
+              </el-tag>
+            </el-tooltip>
+            <span v-else class="warning-empty">-</span>
           </div>
 
           <span
@@ -1410,6 +1451,7 @@ import type { ISourceInfo, Torrent, SiteData, Downloader, PublishSiteStatus, Pub
 import { resolveSourceTorrentId } from '@/utils/sourceTorrentId'
 import { sortSitesByManagedOrder } from '@/utils/siteOrder'
 import { ElMessage, ElNotification } from '@/utils/uiNotify'
+import { useEscapeClose } from '@/utils/useEscapeClose'
 
 const emits = defineEmits(['ready'])
 
@@ -1824,6 +1866,54 @@ watch(
   },
 )
 
+// 发布前提醒：告警扫描与「只看有警告」筛选
+const scanningWarnings = ref(false)
+const warningOnly = ref(false)
+const getRowWarnings = (row: Torrent) => (Array.isArray(row.warnings) ? row.warnings : [])
+
+const handleScanWarnings = async () => {
+  if (scanningWarnings.value) return
+  scanningWarnings.value = true
+  try {
+    const response = await axios.post('/api/cross-seed-data/scan_warnings')
+    const result = response.data
+    if (result?.success) {
+      const warned = Number(result.warning_resources || 0)
+      const totalWarnings = Number(result.total_warnings || 0)
+      const scanned = Number(result.scanned || 0)
+      if (warned > 0) {
+        warningOnly.value = true
+        ElMessage.success(
+          `扫描完成：共 ${scanned} 条资源，发现 ${warned} 条有警告（共 ${totalWarnings} 项），已筛选显示`,
+        )
+      } else {
+        warningOnly.value = false
+        ElMessage.success(`扫描完成：共 ${scanned} 条资源，未发现警告`)
+      }
+      currentPage.value = 1
+      await fetchData()
+    } else {
+      ElMessage.error(result?.error || result?.message || '扫描失败')
+    }
+  } catch (e: unknown) {
+    const message = axios.isAxiosError(e)
+      ? ((e.response?.data as { error?: string; message?: string } | undefined)?.error ||
+        (e.response?.data as { message?: string } | undefined)?.message ||
+        e.message)
+      : e instanceof Error
+        ? e.message
+        : '网络错误'
+    ElMessage.error(message)
+  } finally {
+    scanningWarnings.value = false
+  }
+}
+
+const handleWarningOnlyChange = () => {
+  currentPage.value = 1
+  fetchData()
+}
+
 const buildFilterQueryParams = () => {
   const lastPublish = resolveLastPublishRange()
   return {
@@ -1845,6 +1935,8 @@ const buildFilterQueryParams = () => {
     // 剧集坐标筛选：删种保护的「查看该资源全部种子」跳转带过来的条件。
     series_key: seriesFilter.value?.key ?? '',
     series_season: seriesFilter.value?.season ? String(seriesFilter.value.season) : '',
+    // 发布前提醒：只看有告警的种子。
+    has_warning: warningOnly.value ? '1' : '',
   }
 }
 
@@ -2205,6 +2297,8 @@ const progressColors = [
 // 列定义与可见性
 const torrentsColumns: ColumnDef[] = [
   { prop: 'source_data_status', label: '源站数据状态' },
+  // 警告 = 发布前提醒（编辑页顶部）扫描结果，由 seed_parameters 告警列聚合，默认显示。
+  { prop: 'warnings', label: '警告' },
   { prop: 'type', label: '类型' },
   { prop: 'medium', label: '媒介' },
   { prop: 'source', label: '地区' },
@@ -2234,8 +2328,9 @@ const defaultTorrentsVisibleColumns = torrentsColumns
 // 列结构版本：v2 起新增「类型 / 媒介 / 地区」列，老设置升级时补一次默认可见，之后完全由用户控制。
 // v3 起新增「发布」列（各目标站点发布成功/失败/已存在汇总）。
 // v4 起新增「添加时间」列（种子首次收录时间，可排序）。
+// v5 起新增「警告」列（发布前提醒扫描结果）。
 // 注：「标签」列默认隐藏，因此刻意不升版本号、也不进老设置的补列列表，只出现在列设置里。
-const TORRENTS_COLUMNS_VERSION = 4
+const TORRENTS_COLUMNS_VERSION = 5
 const visibleColumns = ref<string[]>([...defaultTorrentsVisibleColumns])
 
 // 可显隐/可排序的列按用户设定顺序返回（隐藏的列不渲染）。
@@ -2258,6 +2353,8 @@ const columnRenderMeta = (prop: string): ColumnRenderMeta => {
   switch (prop) {
     case 'source_data_status':
       return { width: 120, align: 'center', headerAlign: 'center' }
+    case 'warnings':
+      return { width: 110, align: 'center', headerAlign: 'center' }
     case 'type':
       return { width: 100, align: 'center', headerAlign: 'center' }
     case 'medium':
@@ -2416,7 +2513,7 @@ const loadUiSettings = async (forceRefresh = false) => {
       const savedColumns = [...settings.visible_columns]
       // 老设置（没有列结构版本号）补上新增的类型/媒介/地区列；保存过新版本的设置不再强制注入。
       if ((settings.columns_version ?? 1) < TORRENTS_COLUMNS_VERSION) {
-        for (const column of ['type', 'medium', 'source', 'publish_status', 'first_seen']) {
+        for (const column of ['type', 'medium', 'source', 'publish_status', 'first_seen', 'warnings']) {
           if (!savedColumns.includes(column)) {
             savedColumns.push(column)
           }
@@ -3410,7 +3507,15 @@ const isSourceSiteSelectable = (siteName: string): boolean => {
 
 const closeCrossSeedDialog = () => {
   crossSeedStore.reset()
+  // 编辑可能已保存并重算告警（修完问题时警告自动取消），关闭后刷新列表同步显示。
+  fetchData()
 }
+
+// 转种弹窗是自定义遮罩层（非 el-dialog），这里补上 Esc 关闭
+useEscapeClose(
+  () => crossSeedDialogVisible.value,
+  () => closeCrossSeedDialog(),
+)
 
 // 处理站点点击事件
 const handleSiteClick = (torrentName: string, site: OtherSite) => {
@@ -5050,6 +5155,32 @@ watch(visibleColumns, () => {
   color: #c0c4cc;
 }
 
+/* 列表「警告」列：发布前提醒告警数量标签 + 悬停明细 */
+.warning-cell {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  height: 100%;
+}
+
+.warning-tag {
+  cursor: default;
+}
+
+.warning-empty {
+  color: #909399;
+}
+
+.row-warning-tooltip {
+  max-width: 420px;
+  line-height: 1.6;
+  white-space: normal;
+}
+
+.row-warning-tooltip__item + .row-warning-tooltip__item {
+  margin-top: 4px;
+}
+
 /* 筛选弹窗的「标签」候选区：标签可能很多，固定高度内部滚动，避免弹窗被撑高 */
 .tag-checkbox-container {
   max-height: 140px;
@@ -5348,6 +5479,7 @@ watch(visibleColumns, () => {
 :deep(.cross-seed-card .el-card__body) {
   padding: 10px;
   flex: 1;
+  min-height: 0;
   display: flex;
   flex-direction: column;
 }
@@ -5360,6 +5492,7 @@ watch(visibleColumns, () => {
 
 .cross-seed-content {
   flex: 1;
+  min-height: 0;
   overflow: hidden;
   display: flex;
   flex-direction: column;

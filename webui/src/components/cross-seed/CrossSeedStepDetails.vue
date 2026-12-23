@@ -3,7 +3,7 @@
     <el-tabs v-model="activeTab" type="border-card" class="details-tabs">
       <el-tab-pane label="主要信息" name="main">
         <div class="main-info-container">
-          <!-- 发布前提醒：季集/类型冲突、标题中文、缺完结、参数与标题组件不一致、来源/年份/豆瓣为空 -->
+          <!-- 发布前提醒：季集/类型冲突、标题中文、缺完结、参数与标题组件不一致、来源/年份/豆瓣为空、简介格式异常、MediaInfo 格式异常 -->
           <el-alert
             v-if="detailWarnings.length > 0"
             type="warning"
@@ -723,6 +723,8 @@ const detailWarnings = computed(() =>
     doubanLink: torrentData.value.douban_link,
     poster: torrentData.value.intro?.poster,
     screenshots: torrentData.value.intro?.screenshots,
+    introBody: torrentData.value.intro?.body,
+    mediainfo: torrentData.value.mediainfo,
     titleComponents: torrentData.value.title_components || [],
     standardized: torrentData.value.standardized_params,
     reverseMappings: reverseMappings.value,

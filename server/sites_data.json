@@ -293,7 +293,7 @@
   {
     "site": "upxin",
     "nickname": "好多油",
-    "base_url": "pt.upxin.net",
+    "base_url": "pt.hdupt.com",
     "special_tracker_domain": null,
     "group": "-HDU",
     "description": "HDU",
@@ -316,7 +316,7 @@
     "special_tracker_domain": null,
     "group": "-discfan,-DiscFan",
     "description": "DiscFan",
-    "migration": 0,
+    "migration": 2,
     "speed_limit": 50
   },
   {
@@ -1196,7 +1196,7 @@
     "base_url": "pt.itzmx.com",
     "special_tracker_domain": null,
     "group": null,
-    "migration": 0,
+    "migration": 2,
     "speed_limit": 50
   },
   {
@@ -1234,7 +1234,7 @@
     "base_url": "sbpt.link",
     "special_tracker_domain": null,
     "group": null,
-    "migration": 0,
+    "migration": 2,
     "speed_limit": 50
   },
   {
@@ -1377,6 +1377,26 @@
     "group": "-ZHENGLIFAN@Musopia",
     "description": "Musopia",
     "migration": 0,
+    "speed_limit": 50
+  },
+  {
+    "site": "pthive",
+    "nickname": "PT Hive",
+    "base_url": "pthive.site",
+    "special_tracker_domain": null,
+    "group": null,
+    "description": "PT Hive",
+    "migration": 2,
+    "speed_limit": 50
+  },
+  {
+    "site": "yzyy",
+    "nickname": "YzYY",
+    "base_url": "www.yzyy.org",
+    "special_tracker_domain": null,
+    "group": null,
+    "description": "YzYY",
+    "migration": 2,
     "speed_limit": 50
   }
 ]

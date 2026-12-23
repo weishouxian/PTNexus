@@ -132,12 +132,44 @@ func resolveToolCommandPath(name string) (string, error) {
 	return resolveCommandPath(name, toolEnvKey(name))
 }
 
-func extractMediaInfo(targetFile string) (string, error) {
-	if output, err := executeCommandWithTimeout(10*time.Minute, "mediainfo", "--Output=text", targetFile); err == nil && strings.TrimSpace(output) != "" {
-		return strings.TrimSpace(output), nil
+// applyUTF8LocaleEnv 强制子进程使用 UTF-8 locale。
+// mediainfo/libzen 在 POSIX/C locale 下无法打开含中文等非 ASCII 字符的路径
+// （表现为 exit 0 但 stdout 只有换行，--Output=JSON 里 media:null），
+// 而服务进程通常没有继承用户 shell 的 LANG/LC_ALL，需要显式补上。
+func applyUTF8LocaleEnv(cmd *exec.Cmd) {
+	if cmd == nil {
+		return
 	}
-	if output, err := executeCommandWithTimeout(10*time.Minute, "ffprobe", "-hide_banner", "-i", targetFile); err == nil && strings.TrimSpace(output) != "" {
-		return strings.TrimSpace(output), nil
+	env := os.Environ()
+	filtered := make([]string, 0, len(env)+2)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, "LANG=") || strings.HasPrefix(kv, "LC_ALL=") || strings.HasPrefix(kv, "LC_CTYPE=") {
+			continue
+		}
+		filtered = append(filtered, kv)
+	}
+	cmd.Env = append(filtered, "LANG=C.UTF-8", "LC_ALL=C.UTF-8")
+}
+
+func extractMediaInfo(targetFile string) (string, error) {
+	// mediainfo 26.x 起 --Output=text 会静默输出空内容（exit 0），默认输出才是纯文本；
+	// 先调用默认输出，再兼容旧版显式参数。
+	for _, args := range [][]string{
+		{targetFile},
+		{"--Output=text", targetFile},
+	} {
+		if output, err := executeCommandWithTimeout(10*time.Minute, "mediainfo", args...); err == nil && strings.TrimSpace(output) != "" {
+			return strings.TrimSpace(output), nil
+		}
+	}
+	// ffprobe -i 的人类可读信息写在 stderr，stdout 为空，必须同时读取 stderr。
+	if stdout, stderr, err := executeCommandWithTimeoutAndStderr(10*time.Minute, "ffprobe", "-hide_banner", "-i", targetFile); err == nil {
+		if output := strings.TrimSpace(stdout); output != "" {
+			return output, nil
+		}
+		if output := strings.TrimSpace(stderr); output != "" {
+			return output, nil
+		}
 	}
 	return "", fmt.Errorf("failed to extract media info; install mediainfo or ffprobe, or configure PTNEXUS_MEDIAINFO_PATH / PTNEXUS_FFPROBE_PATH")
 }
