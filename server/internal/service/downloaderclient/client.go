@@ -592,7 +592,10 @@ func (d Downloader) AddTorrentURLWithOptions(torrentURL, savePath string, option
 			values.Set("savepath", savePath)
 		}
 		values.Set("paused", strconv.FormatBool(options.Paused))
-		values.Set("skip_checking", strconv.FormatBool(resolveSkipChecking(options)))
+		skipChecking := resolveSkipChecking(options)
+		values.Set("skip_checking", strconv.FormatBool(skipChecking))
+		// qBittorrent 5.3+（Web API v2.16.0）移除了 skip_checking，改用 seedMode
+		values.Set("seedMode", strconv.FormatBool(skipChecking))
 		if len(options.Tags) > 0 {
 			values.Set("tags", strings.Join(compactStrings(options.Tags), ","))
 		}
@@ -682,7 +685,9 @@ func (d Downloader) addTorrentData(content []byte, fileName, savePath string, op
 			_ = writer.WriteField("savepath", savePath)
 		}
 		_ = writer.WriteField("paused", strconv.FormatBool(options.Paused))
-		_ = writer.WriteField("skip_checking", strconv.FormatBool(resolveSkipChecking(options)))
+		skipChecking2 := resolveSkipChecking(options)
+		_ = writer.WriteField("skip_checking", strconv.FormatBool(skipChecking2))
+		_ = writer.WriteField("seedMode", strconv.FormatBool(skipChecking2))
 		if len(options.Tags) > 0 {
 			_ = writer.WriteField("tags", strings.Join(compactStrings(options.Tags), ","))
 		}

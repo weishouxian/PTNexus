@@ -162,6 +162,7 @@ func addTorrentFileToQB(client *qbHTTPClient, content []byte, fileName string, r
 		}
 		_ = writer.WriteField("paused", strconv.FormatBool(req.Paused))
 		_ = writer.WriteField("skip_checking", strconv.FormatBool(req.SkipChecking))
+		_ = writer.WriteField("seedMode", strconv.FormatBool(req.SkipChecking))
 		if tags := strings.TrimSpace(req.Tags); tags != "" {
 			_ = writer.WriteField("tags", tags)
 		}
@@ -185,6 +186,7 @@ func applyAddTorrentForm(form url.Values, req AddTorrentRequest) {
 	}
 	form.Set("paused", strconv.FormatBool(req.Paused))
 	form.Set("skip_checking", strconv.FormatBool(req.SkipChecking))
+	form.Set("seedMode", strconv.FormatBool(req.SkipChecking))
 	if tags := strings.TrimSpace(req.Tags); tags != "" {
 		form.Set("tags", tags)
 	}

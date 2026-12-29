@@ -433,6 +433,9 @@ func (ctx ScreenshotUploadContext) NormalizeScreenshotURL(showURL string) string
 		return strings.TrimSpace(showURL)
 	}
 	finalURL := strings.TrimSpace(showURL)
+	if resolved, err := ResolvePixhostImageURLWithConfig(showURL, ctx.Pixhost); err == nil && strings.TrimSpace(resolved) != "" {
+		return strings.TrimSpace(resolved)
+	}
 	if direct := PixhostShowToDirectURLWithConfig(showURL, ctx.Pixhost); strings.TrimSpace(direct) != "" {
 		if normalized := NormalizePixhostDirectHostWithConfig(direct, ctx.Pixhost); strings.TrimSpace(normalized) != "" {
 			finalURL = normalized

@@ -244,7 +244,8 @@ func (c *qbHTTPClient) Login(username, password string) error {
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		return fmt.Errorf("qB login failed: HTTP %d %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
-	if !strings.Contains(strings.ToLower(string(body)), "ok") {
+	// 与 qBittorrent 5.x 兼容：登录成功返回 204 No Content（空 body）
+	if resp.StatusCode != http.StatusNoContent && !strings.Contains(strings.ToLower(string(body)), "ok") {
 		return fmt.Errorf("qB login failed: %s", strings.TrimSpace(string(body)))
 	}
 

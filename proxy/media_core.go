@@ -429,6 +429,17 @@ func takeScreenshot(videoPath, outputPath string, timePoint float64, subtitleSID
 // takeScreenshotDV captures a Dolby Vision source directly with ffmpeg's libplacebo filter and
 // writes a full-resolution PNG. mpv 0.35's default vo=gpu does not understand DV Profile 5's
 // IPTPQc2 color space and would produce wrong colors, so DV sources bypass mpv entirely.
+// screenshotSeekWindow 返回安全 seek 起点与 select 相对时间。
+// UHD-BD 的 HEVC 常为开放 GOP（CRA 关键帧），-ss 直接落到 CRA 之后时缺参考帧，
+// ffmpeg 会输出一张发灰的坏帧；提前 2 秒从更早的关键帧开始解码，再用 select 精确定位目标帧。
+func screenshotSeekWindow(t float64) (float64, float64) {
+	const back = 2.0
+	if t <= back {
+		return 0, t
+	}
+	return t - back, back
+}
+
 func takeScreenshotDV(videoPath, outputPath string, timePoint float64) error {
 	isProfile5 := detectDolbyVisionProfile5(videoPath)
 	candidates := buildToneMapFilterCandidates(true, dvImageToneMapChainOptions)
@@ -445,15 +456,16 @@ func takeScreenshotDV(videoPath, outputPath string, timePoint float64) error {
 		}}
 	}
 	_, output, err := runToneMapFilterAttempts(outputPath, candidates, func(candidate toneMapFilterCandidate) (string, error) {
+		seekStart, seekRel := screenshotSeekWindow(timePoint)
 		args := prependToneMapPreArgs(candidate, []string{
 			"-y", "-v", "error",
-			"-ss", fmt.Sprintf("%.3f", timePoint),
+			"-ss", fmt.Sprintf("%.3f", seekStart),
 			"-accurate_seek",
 			"-i", videoPath,
 			"-frames:v", "1",
 			"-an",
 			"-sn",
-			"-vf", candidate.Filter,
+			"-vf", fmt.Sprintf("select='gte(t,%.3f)',%s", seekRel, candidate.Filter),
 			"-compression_level", "4",
 			"-pred", "mixed",
 			outputPath,
@@ -821,16 +833,17 @@ func takePreviewScreenshot(videoPath, outputPath string, timePoint float64, isHD
 		}}
 	}
 	_, _, err := runToneMapFilterAttempts(outputPath, candidates, func(candidate toneMapFilterCandidate) (string, error) {
+		seekStart, seekRel := screenshotSeekWindow(timePoint)
 		args := prependToneMapPreArgs(candidate, []string{
 			"-y",
 			"-v", "error",
-			"-ss", fmt.Sprintf("%.3f", timePoint),
+			"-ss", fmt.Sprintf("%.3f", seekStart),
 			"-accurate_seek",
 			"-i", videoPath,
 			"-frames:v", "1",
 			"-an",
 			"-sn",
-			"-vf", candidate.Filter,
+			"-vf", fmt.Sprintf("select='gte(t,%.3f)',%s", seekRel, candidate.Filter),
 			"-q:v", "14",
 			outputPath,
 		})
@@ -1740,6 +1753,18 @@ func uploadToPixhostDirectStream(imagePath string, apiURL string) (string, int, 
 	if err := json.Unmarshal(respBody, &parsed); err != nil {
 		return "", resp.StatusCode, fmt.Errorf("failed to parse pixhost response: %w body=%s", err, compactResponseBody(string(respBody)))
 	}
+	// 优先用 th_url 推导直链：pixhost 会把图片落到不同镜像节点（t3.pixhost.cc → img3.pixhost.cc），
+	// 配置里写死的 img2 主机对其它节点会 302 到 removed.png。
+	thumbURL := strings.TrimSpace(toStringAny(parsed["th_url"], ""))
+	if thumbURL == "" {
+		if dataMap, ok := parsed["data"].(map[string]any); ok {
+			thumbURL = strings.TrimSpace(toStringAny(dataMap["th_url"], ""))
+		}
+	}
+	if direct := pixhostDirectURLFromThumb(thumbURL); direct != "" {
+		return direct, resp.StatusCode, nil
+	}
+
 	showURL := strings.TrimSpace(toStringAny(parsed["show_url"], ""))
 	if showURL == "" {
 		if dataMap, ok := parsed["data"].(map[string]any); ok {
@@ -1750,6 +1775,27 @@ func uploadToPixhostDirectStream(imagePath string, apiURL string) (string, int, 
 		return "", resp.StatusCode, fmt.Errorf("pixhost response did not include show_url")
 	}
 	return showURL, resp.StatusCode, nil
+}
+
+// pixhostDirectURLFromThumb 由缩略图地址（https://t3.pixhost.cc/thumbs/7976/x.png）
+// 推导出直链地址（https://img3.pixhost.cc/images/7976/x.png）。
+func pixhostDirectURLFromThumb(thURL string) string {
+	parsed, err := neturl.Parse(strings.TrimSpace(thURL))
+	if err != nil || parsed == nil || parsed.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(parsed.Host)
+	if !strings.HasPrefix(host, "t") || !strings.Contains(host, "pixhost.") {
+		return ""
+	}
+	directHost := "img" + strings.TrimPrefix(host, "t")
+	path := parsed.Path
+	if strings.HasPrefix(path, "/thumbs/") {
+		path = "/images/" + strings.TrimPrefix(path, "/thumbs/")
+	} else if !strings.HasPrefix(path, "/images/") {
+		return ""
+	}
+	return "https://" + directHost + path
 }
 
 func compactResponseBody(text string) string {

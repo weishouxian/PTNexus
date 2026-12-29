@@ -975,6 +975,17 @@ func compressPNGWithFFmpeg(ffmpegPath string, srcPNG string, dstPNG string, isHD
 // mpv 0.35 默认 vo=gpu 不识别 DV Profile 5 的 IPTPQc2 色彩空间，因此 DV 源跳过 mpv、
 // 由 ffmpeg 的 libplacebo 滤镜直接从源视频做 BT.2020/PQ → BT.709 转换，避免偏色。
 // 参数/返回：ffmpegPath 为 ffmpeg 路径；videoPath 为源视频；second 为截图时间点；dstPNG 为输出 PNG。
+// screenshotSeekWindow 返回安全 seek 起点与 select 相对时间。
+// UHD-BD 的 HEVC 常为开放 GOP（CRA 关键帧），-ss 直接落到 CRA 之后时缺参考帧，
+// ffmpeg 会输出一张发灰的坏帧；提前 2 秒从更早的关键帧开始解码，再用 select 精确定位目标帧。
+func screenshotSeekWindow(t float64) (float64, float64) {
+	const back = 2.0
+	if t <= back {
+		return 0, t
+	}
+	return t - back, back
+}
+
 func captureDVPNGWithFFmpeg(ffmpegPath string, videoPath string, second float64, dstPNG string) error {
 	if ffprobePath, resolveErr := resolveBinary("ffprobe", "PTNEXUS_FFPROBE_PATH"); resolveErr == nil &&
 		detectDolbyVisionProfile5(ffprobePath, videoPath) {
@@ -984,15 +995,16 @@ func captureDVPNGWithFFmpeg(ffmpegPath string, videoPath string, second float64,
 	}
 	candidates := buildToneMapFilterCandidates(true, pngToneMapChainOptions)
 	_, output, err := runToneMapFilterAttempts(dstPNG, candidates, func(candidate toneMapFilterCandidate) ([]byte, error) {
+		seekStart, seekRel := screenshotSeekWindow(second)
 		args := prependToneMapPreArgs(candidate, []string{
 			"-y", "-v", "error",
-			"-ss", fmt.Sprintf("%.3f", second),
+			"-ss", fmt.Sprintf("%.3f", seekStart),
 			"-accurate_seek",
 			"-i", videoPath,
 			"-frames:v", "1",
 			"-an",
 			"-sn",
-			"-vf", candidate.Filter,
+			"-vf", fmt.Sprintf("select='gte(t,%.3f)',%s", seekRel, candidate.Filter),
 			"-compression_level", "4",
 			"-pred", "mixed",
 			dstPNG,
