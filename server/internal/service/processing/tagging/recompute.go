@@ -43,6 +43,9 @@ func RecomputeStandardTags(
 	rawTagCandidates = append(rawTagCandidates, ExtractTagsFromDescriptionCategory(description)...)
 	rawTagCandidates = append(rawTagCandidates, ExtractTagsFromDescriptionScore(description)...)
 
+	// HDR / HDR10 / HDR10+ / 杜比 只认 MediaInfo（BDInfo）识别结果：先剔除非媒体线索带来的同类标签，再追加媒体文本产出。
+	rawTagCandidates = StripMediaDerivedHDRRawTags(rawTagCandidates, siteCode)
+
 	_, isBDInfo, _ := processingmedia.ValidateMediaInfoFormat(strings.TrimSpace(mediainfo))
 	rawTagCandidates = append(rawTagCandidates, ExtractRawTagsFromMediaText(mediainfo, isBDInfo)...)
 	// 音频编码标签（Atmos）与标准值同源补齐：标题漏写 Atmos 时靠 MediaInfo/BDInfo 兜底。

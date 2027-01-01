@@ -570,6 +570,69 @@ func buildInternalAPIKey() string {
 	return strings.TrimSpace(digest)
 }
 
+// validateBDInfoRemotePath 同步校验 BDInfo 路径，并返回实际要扫描的路径（单 ISO 目录会被解析到具体 ISO）。
+// 合法形态：
+//  1. 已存在的 .iso 文件；
+//  2. 目录自身直接带有效 BDMV（detectBlurayRoot）；
+//  3. 目录下直接且仅有一个 .iso 文件；
+//  4. 多盘目录：目录下只有若干蓝光根子目录，没有其它文件。
+//
+// 不合法（返回中文错误，HTTP 400）：不存在、非 ISO 文件、共享下载根（例如直接放了多个 ISO 的 /downloads）、空目录。
+// 要求「仅一个 ISO / 只有蓝光子目录」是为了避免旧控制端把共享下载根当候选时，代理扫到目录里别人的 ISO。
+func validateBDInfoRemotePath(remotePath string) (string, error) {
+	info, err := os.Stat(remotePath)
+	if os.IsNotExist(err) {
+		return "", fmt.Errorf("路径不存在: %s", remotePath)
+	}
+	if err != nil {
+		return "", fmt.Errorf("无法访问路径: %s (%v)", remotePath, err)
+	}
+	if !info.IsDir() {
+		if !isISOFileInput(remotePath) {
+			return "", fmt.Errorf("路径不是 ISO 或蓝光原盘目录: %s", remotePath)
+		}
+		return remotePath, nil
+	}
+	if _, ok := detectBlurayRoot(remotePath); ok {
+		return remotePath, nil
+	}
+
+	entries, err := os.ReadDir(remotePath)
+	if err != nil {
+		return "", fmt.Errorf("读取目录失败: %s (%v)", remotePath, err)
+	}
+	isoPath := ""
+	isoCount := 0
+	discDirCount := 0
+	onlyDiscDirs := true
+	for _, entry := range entries {
+		if entry.IsDir() {
+			if _, ok := detectBlurayRoot(filepath.Join(remotePath, entry.Name())); ok {
+				discDirCount++
+				continue
+			}
+			onlyDiscDirs = false
+			continue
+		}
+		if strings.EqualFold(filepath.Ext(entry.Name()), ".iso") {
+			isoCount++
+			isoPath = filepath.Join(remotePath, entry.Name())
+			continue
+		}
+		onlyDiscDirs = false
+	}
+	if isoCount == 1 {
+		return isoPath, nil
+	}
+	if isoCount > 1 {
+		return "", fmt.Errorf("目录包含多个 ISO 文件，无法确定 BDInfo 目标: %s", remotePath)
+	}
+	if onlyDiscDirs && discDirCount > 0 {
+		return remotePath, nil
+	}
+	return "", fmt.Errorf("路径不是有效的蓝光原盘目录或 ISO 文件: %s", remotePath)
+}
+
 // bdinfoHandler 处理BDInfo提取请求
 func bdinfoHandler(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -599,16 +662,17 @@ func bdinfoHandler(w http.ResponseWriter, r *http.Request) {
 
 	fmt.Printf("BDInfo请求: 开始处理路径 '%s', 任务ID: %s, 回调URL: %s\n", remotePath, taskID, callbackURL)
 
-	if _, err := os.Stat(remotePath); os.IsNotExist(err) {
-		fmt.Printf("BDInfo请求: 路径不存在 '%s'\n", remotePath)
+	resolvedPath, validateErr := validateBDInfoRemotePath(remotePath)
+	if validateErr != nil {
+		fmt.Printf("BDInfo请求: 路径校验失败 '%s': %v\n", remotePath, validateErr)
 		// 更新任务状态为失败
-		completeTask(taskID, false, "", fmt.Sprintf("路径不存在: %s", remotePath))
+		completeTask(taskID, false, "", validateErr.Error())
 		if callbackURL != "" {
-			sendCompletionCallback(callbackURL, taskID, false, "", fmt.Sprintf("路径不存在: %s", remotePath))
+			sendCompletionCallback(callbackURL, taskID, false, "", validateErr.Error())
 		}
 		writeJSONResponse(w, r, http.StatusBadRequest, BDInfoResponse{
 			Success: false,
-			Message: fmt.Sprintf("路径不存在: %s", remotePath),
+			Message: validateErr.Error(),
 			TaskID:  taskID,
 		})
 		return
@@ -630,9 +694,9 @@ func bdinfoHandler(w http.ResponseWriter, r *http.Request) {
 			sendProgressCallback(callbackURL, taskID, 5, "初始化BDInfo", "1s", "估算中...")
 		}
 
-		bdinfoContent, err := extractBDInfoWithProgress(remotePath, taskID, callbackURL)
+		bdinfoContent, err := extractBDInfoWithProgress(resolvedPath, taskID, callbackURL)
 		if err != nil {
-			fmt.Printf("BDInfo异步请求: 提取失败 '%s': %v\n", remotePath, err)
+			fmt.Printf("BDInfo异步请求: 提取失败 '%s': %v\n", resolvedPath, err)
 			// 更新任务状态为失败
 			completeTask(taskID, false, "", fmt.Sprintf("BDInfo提取失败: %v", err))
 			if callbackURL != "" {
@@ -640,7 +704,7 @@ func bdinfoHandler(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
-		fmt.Printf("BDInfo异步请求: 成功提取BDInfo，路径: '%s', 内容长度: %d 字节\n", remotePath, len(bdinfoContent))
+		fmt.Printf("BDInfo异步请求: 成功提取BDInfo，路径: '%s', 内容长度: %d 字节\n", resolvedPath, len(bdinfoContent))
 		// 更新任务状态为完成
 		completeTask(taskID, true, strings.TrimSpace(bdinfoContent), "")
 		if callbackURL != "" {

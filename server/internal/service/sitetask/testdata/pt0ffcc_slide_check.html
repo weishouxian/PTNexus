@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<title>滑动认证</title>
+<style>
+#dragContainer {position:absolute;top:50%;left:50%;transform:translate(-50%, -50%);display:inline-block;background:#e8e8e8;width:300px;height:33px;border:2px solid #e8e8e8;}
+#dragBg {position:absolute;background-color:#7ac23c;height:100%;}
+#dragText {position:absolute;width:100%;height:100%;text-align:center;line-height:33px;user-select:none;-webkit-user-select:none;}
+#dragHandler {position:absolute;width:40px;height:100%;cursor:pointer;box-sizing:border-box;overflow:hidden;}
+#dragHandler.dragHandlerBg {background-color:#c0c0c0;}
+</style>
+</head>
+<body>
+<!-- 样本来源：https://pt.0ff.cc/attendance.php（带登录 cookie 仍是滑动认证门）。
+     站点对所有人下这道门：页面没有签到表单，只有拖滑块组件，验证通过后 JS 调
+     set_access_token-*.js 拿 access_token cookie 再 reload。set_access_token 对
+     非浏览器 TLS 指纹一律 CF 520，服务端穿不透，交给浏览器代签。 -->
+<div>
+    <div id="dragContainer">
+        <div id="dragBg"></div>
+        <div id="dragText"></div>
+        <div id="dragHandler" class="dragHandlerBg"></div>
+    </div>
+</div>
+<script type="text/javascript" src="/slide_check_a101e431b465f9a9b151db80647abce9-YWNs-562+5Yiw-.js"></script>
+</body>
+</html>

@@ -49,6 +49,9 @@ var (
 	nexusPHPSignedKeywords = []string{
 		"今天已经签到", "今日已经签到", "已经签到过", "您已经签到",
 		"请勿重复刷新", "明天再来", "明日再来",
+		// 繁体站（老師 nicept / 蝶粉 discfan 等 NexusPHP 繁体语言包）同一批文案的繁体写法。
+		"今天已經簽到", "今日已經簽到", "已經簽到過", "您已經簽到",
+		"請勿重複刷新", "明天再來", "明日再來",
 		"no refresh please",
 	}
 	// nexusPHPSuccessKeywords 是「本次签到成功」的文案。
@@ -59,13 +62,21 @@ var (
 	nexusPHPSuccessKeywords = []string{
 		"签到成功",
 		"本次签到获得",
+		// 繁体语言包：頁面寫「簽到成功」「本次簽到獲得」。
+		"簽到成功",
+		"本次簽到獲得",
+		// 海棠（htpt）自定义签到页：签完/已签都只写「今日已签到 ✓（连续 N 天，今日获得 M 魔力值）」，
+		// 没有标准页那套「这是您的第 N 次签到」。放在成功表里而不是已签表：
+		// 本机当天首次看到它记 success（更新 last_sign_at），再次看到由 signedToday 判 skip。
+		"今日已签到",
+		"今日已簽到",
 		"this time you will get",
 	}
 	// nexusPHPSuccessPattern 匹配 attend_info 正文「这是您的第 <b>391</b> 次签到」。
 	// 皮肤改得动标题（「签到成功」可能被换掉），但这段正文由语言包填充，改不动。
-	nexusPHPSuccessPattern = regexp.MustCompile(`第\s*[0-9,]+\s*次签到`)
+	nexusPHPSuccessPattern = regexp.MustCompile(`第\s*[0-9,]+\s*次[签簽]到`)
 	// nexusPHPCaptchaErrorKeywords 是验证码没过时站点吐的文案（check_code 走 stderr）。
-	nexusPHPCaptchaErrorKeywords = []string{"安全码", "验证码", "图片代码", "image code", "captcha"}
+	nexusPHPCaptchaErrorKeywords = []string{"安全码", "验证码", "图片代码", "安全碼", "驗證碼", "圖片代碼", "image code", "captcha"}
 	// nexusPHPTurnstileSiteKeyPattern 抓 Turnstile 组件的 data-sitekey。
 	// 实测 OurBits 的写法：<div class="cf-turnstile" data-sitekey="0x4AAAAAAAD..." data-callback="...">
 	nexusPHPTurnstileSiteKeyPattern = regexp.MustCompile(`(?i)data-sitekey="([^"]+)"`)
@@ -91,6 +102,47 @@ type nexusPHPAttendancePage struct {
 	Turnstile bool
 	// TurnstileSiteKey 是 data-sitekey（排查用：能直接确认站点用的是哪个 CF 站点密钥）。
 	TurnstileSiteKey string
+	// SlideCheck 表示签到页被站点的「滑动认证」门挡住了（pt0ffcc 自研滑块验证）：
+	// 页面没有签到表单，只有一个拖滑块的 div + slide_check JS，验证通过后站点下发
+	// access_token cookie 再 reload 到签到页。set_access_token 接口对非浏览器 TLS
+	// 指纹一律 520（CF 边缘拒），服务端无法穿透，和 Turnstile 一样只能交给浏览器代签。
+	SlideCheck bool
+}
+
+// visiblePageText 提取页面可见正文（供关键词判定用）。
+//
+// 为什么不用 stripHTMLTags：它按「< 进、> 出」数尖括号，页面脚本里只要出现
+// `i<c` / `k<ds.length` 这类小于号，就会把后面整页正文都当成标签吞掉。
+// 海棠（htpt）的轮播脚本恰好排在签到内容之前，导致已签页的「今日已签到」完全提取不到。
+// 这里改用 xhtml 解析，跳过 script/style/noscript/template 节点，只保留文本节点。
+// 解析失败时退回 stripHTMLTags（老行为，不更差）。
+func visiblePageText(page string) string {
+	if strings.TrimSpace(page) == "" {
+		return ""
+	}
+	root, err := xhtml.Parse(strings.NewReader(page))
+	if err != nil {
+		return normalizeText(stripHTMLTags(page))
+	}
+	var builder strings.Builder
+	var walk func(node *xhtml.Node)
+	walk = func(node *xhtml.Node) {
+		if node.Type == xhtml.ElementNode {
+			switch node.Data {
+			case "script", "style", "noscript", "template":
+				return
+			}
+		}
+		if node.Type == xhtml.TextNode {
+			builder.WriteString(node.Data)
+			builder.WriteString(" ")
+		}
+		for child := node.FirstChild; child != nil; child = child.NextSibling {
+			walk(child)
+		}
+	}
+	walk(root)
+	return normalizeText(builder.String())
 }
 
 // isNexusPHPSuccessText 判断一段纯文本是不是「签到成功」页。
@@ -131,10 +183,11 @@ func parseNexusPHPAttendance(pageURL, page string) nexusPHPAttendancePage {
 	if strings.TrimSpace(page) == "" {
 		return result
 	}
-	text := normalizeText(stripHTMLTags(page))
+	text := visiblePageText(page)
 	result.Signed = hasAnyKeyword(text, nexusPHPSignedKeywords)
 	result.Succeeded = isNexusPHPSuccessText(text)
 	result.Turnstile, result.TurnstileSiteKey = detectNexusPHPTurnstile(page)
+	result.SlideCheck = detectNexusPHPSlideCheck(page)
 	root, err := xhtml.Parse(strings.NewReader(page))
 	if err != nil {
 		return result
@@ -189,6 +242,19 @@ func detectNexusPHPTurnstile(page string) (bool, string) {
 	return true, siteKey
 }
 
+// detectNexusPHPSlideCheck 判断签到页是不是被站点的「滑动认证」门挡住了。
+//
+// 判据：页面 title 含「滑动认证」、或出现 id="dragContainer"（滑块容器）、
+// 或引了 /slide_check-*.js —— 三者任一命中即认定是自研滑动验证形态。
+// 这种页面没有签到表单，服务端拿不到 set_access_token 下发的 access_token
+// （该接口对非浏览器 TLS 指纹一律返回 CF 520），和 Turnstile 一样只能交给浏览器代签。
+func detectNexusPHPSlideCheck(page string) bool {
+	lower := strings.ToLower(page)
+	return strings.Contains(lower, "滑动认证") || strings.Contains(lower, "滑動認證") ||
+		strings.Contains(lower, `id="dragcontainer"`) ||
+		strings.Contains(lower, "slide_check")
+}
+
 // looksLikeNexusPHPAttendanceForm 判断一个 form 是不是签到表单。
 // 优先认字段：NexusPHP 签到表单哪怕没有按钮文案（英文皮肤写 Check in），
 // 也一定带 imagehash/imagestring 隐藏域。没有验证码的站则退回看按钮文案与 action。
@@ -204,7 +270,7 @@ func looksLikeNexusPHPAttendanceForm(form *xhtml.Node, values url.Values) bool {
 	if label == "" {
 		return false
 	}
-	for _, keyword := range []string{"签到", "打卡", "check in", "checkin", "sign in", "signin", "attendance"} {
+	for _, keyword := range []string{"签到", "簽到", "打卡", "check in", "checkin", "sign in", "signin", "attendance"} {
 		if strings.Contains(strings.ToLower(label), keyword) {
 			return true
 		}
@@ -297,8 +363,8 @@ func (s *Service) signinNexusPHP(ctx context.Context, target siteTarget, spec si
 
 	signedToday := s.signinSignedToday(target.SiteCode)
 	state := parseNexusPHPAttendance(pageURL, page)
-	logx.Infof(logModule, "NexusPHP 签到探测 site=%s signed_today=%v succeeded=%v signed=%v form=%v captcha=%v",
-		target.Nickname, signedToday, state.Succeeded, state.Signed, state.HasForm, state.CaptchaHash != "")
+	logx.Infof(logModule, "NexusPHP 签到探测 site=%s signed_today=%v succeeded=%v signed=%v form=%v captcha=%v slide=%v",
+		target.Nickname, signedToday, state.Succeeded, state.Signed, state.HasForm, state.CaptchaHash != "", state.SlideCheck)
 	// 刚打开签到页就已经是「签完」的状态：先按下面的口径定性，没法定性才继续提交。
 	// 这一段不能省 —— 关掉验证码的站（绝大多数）就是在这次 GET 里把签到做掉的，
 	// 通用逻辑会把它判成「没有可提交的动作 = 失败」。
@@ -313,6 +379,12 @@ func (s *Service) signinNexusPHP(ctx context.Context, target siteTarget, spec si
 	// 这里不再当成失败反复重试，而是标成「需浏览器代签」，交给浏览器扩展去点。
 	if state.Turnstile {
 		return s.signinNeedsBrowser(target, probe, pageURL, state.TurnstileSiteKey)
+	}
+	// 自研滑动认证门（pt0ffcc 这类）：页面没有签到表单，只有一个滑块组件，
+	// 验证通过后站点下发 access_token cookie 再 reload 到签到页。set_access_token
+	// 接口对非浏览器 TLS 指纹一律 520，服务端穿不透，和 Turnstile 一样交给浏览器代签。
+	if state.SlideCheck {
+		return s.signinNeedsBrowser(target, probe, pageURL, "slide-check")
 	}
 	if !state.HasForm {
 		return fail("签到页上没有识别到签到表单")
@@ -446,7 +518,7 @@ func (s *Service) postNexusPHPAttendance(ctx context.Context, target siteTarget,
 	if isLoginPage(text) {
 		return "fail", "登录态已失效（站点返回登录页）", text
 	}
-	plain := normalizeText(stripHTMLTags(text))
+	plain := visiblePageText(text)
 	if hasAnyKeyword(plain, nexusPHPCaptchaErrorKeywords) && !isNexusPHPSuccessText(plain) {
 		// 验证码没过：站点同时给「安全码不正确」和「重新签到」的链接，不算 Cookie 问题。
 		return "captcha", firstNonEmptyText(snippet(plain), "站点提示验证码不正确"), text

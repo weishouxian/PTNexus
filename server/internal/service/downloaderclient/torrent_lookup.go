@@ -108,6 +108,47 @@ func (d Downloader) transmissionTorrentExists(hash string) (bool, error) {
 	return len(rows) > 0, nil
 }
 
+// LookupTorrentSnapshot 在下载器种子快照中按 infohash（优先）或名称定位任务。
+// 参数/返回：hash 为 infohash，name 为种子名（两者可只给一个，但不能同时为空）；返回匹配到的快照与是否命中。
+// 失败场景：拉取快照失败或未命中时返回 false（失败已记日志，调用方按「未命中」降级）。
+// 副作用：可能触发一次全量种子拉取（走 FetchTorrentsCached 的短期缓存，代理模式下首次可能耗时较久）。
+//
+// 为什么要查快照：下载器上的真实路径以 content_path 为准。种子名经过 TrimSpace 入库后可能和磁盘目录名不一致
+// （真实案例：qB 目录名「…-LuckWeb 」末尾带空格），拿库里的 name 去拼路径会拼错。
+func (d Downloader) LookupTorrentSnapshot(hash, name string) (TorrentSnapshot, bool) {
+	trimmedHash := strings.ToLower(strings.TrimSpace(hash))
+	trimmedName := strings.TrimSpace(name)
+	if trimmedHash == "" && trimmedName == "" {
+		return TorrentSnapshot{}, false
+	}
+	items, err := d.FetchTorrentsCached()
+	if err != nil {
+		logx.Warnf(torrentLookupLogModule, "查询种子快照失败 hash=%s name=%s err=%v", trimmedHash, trimmedName, err)
+		return TorrentSnapshot{}, false
+	}
+	if trimmedHash != "" {
+		for _, item := range items {
+			if strings.EqualFold(strings.TrimSpace(item.Hash), trimmedHash) {
+				return item, true
+			}
+		}
+	}
+	if trimmedName != "" {
+		// 快照 Name 可能已 TrimSpace，先按原样匹配，再按去空白比较；content_path 保持原始大小写与首尾空格。
+		for _, item := range items {
+			if item.Name == name {
+				return item, true
+			}
+		}
+		for _, item := range items {
+			if strings.TrimSpace(item.Name) == trimmedName {
+				return item, true
+			}
+		}
+	}
+	return TorrentSnapshot{}, false
+}
+
 // snapshotsContainHash 在种子快照列表里按 infohash 查找任务。
 // 参数/返回：items 为快照列表；hash 为小写 infohash；返回是否命中。
 // 失败场景：无。

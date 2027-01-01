@@ -713,6 +713,82 @@ func ReconcileHDRTagsWithMediaText(tags []string, mediaText string, isBDInfo boo
 	return result
 }
 
+// isMediaDerivedHDRStandardTag 判断标准标签是否属于「只认 MediaInfo/BDInfo」的 HDR 类标签。
+// 口径（2026-12-28 老卫确认）：HDR / HDR10 / HDR10+ / 杜比 四类标签完全由媒体文本识别，
+// 源站徽章、标题组件、副标题、已存标签等非媒体线索一律不得产出这些标签。
+func isMediaDerivedHDRStandardTag(tag string) bool {
+	trimmed := strings.TrimSpace(tag)
+	switch {
+	case strings.EqualFold(trimmed, "tag.HDR"),
+		strings.EqualFold(trimmed, "tag.HDR10"),
+		strings.EqualFold(trimmed, "tag.HDR10+"):
+		return true
+	case trimmed == "tag.杜比":
+		return true
+	}
+	return false
+}
+
+// StripMediaDerivedHDRRawTags 从非媒体来源的原始标签候选中剔除 HDR 类标签。
+// 参数/返回：rawTags 为源站标签/标题组件/副标题/简介/已存标签等候选；siteCode 用于站点标签映射；
+// 返回剔除后的候选列表（媒体文本产出的标签由调用方在之后单独追加）。
+// 失败场景：无（映射表缺失时仅按标准键精确匹配剔除）。
+// 副作用：无。
+func StripMediaDerivedHDRRawTags(rawTags []string, siteCode string) []string {
+	if len(rawTags) == 0 {
+		return rawTags
+	}
+	siteTable := loadSiteTagMappingTable(siteCode)
+	globalTable := loadGlobalTagMappingTable()
+	result := make([]string, 0, len(rawTags))
+	for _, raw := range rawTags {
+		if standard := normalizeStandardTagKey(raw); standard != "" {
+			if isMediaDerivedHDRStandardTag(standard) {
+				continue
+			}
+			result = append(result, raw)
+			continue
+		}
+		tag := normalizeRawTagForMapping(raw)
+		if tag != "" {
+			if mapped, ok := resolveTagMapping(tag, siteTable, globalTable); ok && isMediaDerivedHDRStandardTag(mapped) {
+				continue
+			}
+		}
+		result = append(result, raw)
+	}
+	return result
+}
+
+// ApplyMediaDerivedHDRTags 以 MediaInfo/BDInfo 为唯一来源重建标准标签里的 HDR 类标签。
+// 用途：手工回写等「直接拿着标准标签列表」的链路，先移除其中的 HDR 类标签，再按媒体文本补回。
+// 参数/返回：standardTags 为已标准化的标签；mediaText 为媒体文本（为空时不补任何 HDR 标签）；
+// siteCode 用于站点标签映射；返回重建后的标签列表。
+// 失败场景：无。
+// 副作用：无。
+func ApplyMediaDerivedHDRTags(standardTags []string, mediaText string, siteCode string) []string {
+	result := make([]string, 0, len(standardTags)+2)
+	for _, tag := range standardTags {
+		if isMediaDerivedHDRStandardTag(tag) {
+			continue
+		}
+		result = append(result, tag)
+	}
+	trimmedMedia := strings.TrimSpace(mediaText)
+	if trimmedMedia == "" {
+		return result
+	}
+	_, isBDInfo, _ := processingmedia.ValidateMediaInfoFormat(trimmedMedia)
+	mapped, _ := MapTagsToStandard(ExtractRawTagsFromMediaText(trimmedMedia, isBDInfo), siteCode)
+	for _, tag := range mapped {
+		if !isMediaDerivedHDRStandardTag(tag) {
+			continue
+		}
+		result = appendUniqueStringLocal(result, tag)
+	}
+	return result
+}
+
 // isChineseSubtitleLanguageValue 判断字幕轨的语种值是否属于中文（含简繁与 ISO 639 代码）。
 // 参数/返回：value 为 `Language:` / `Title:` 行冒号后的原始值；返回 true 表示中文轨。
 // 失败场景：空值返回 false。

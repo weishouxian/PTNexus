@@ -322,7 +322,9 @@ func splitTitleAndTeamPythonish(title string, releaseGroup string) (string, stri
 	trimmed := strings.TrimSpace(title)
 	team := strings.TrimSpace(releaseGroup)
 	if team != "" {
-		return trimmed, team
+		// 外部已给出制作组时同样要剥掉标题尾部的 `-GROUP` / ` GROUP`，
+		// 否则分隔符与制作组残留进 techZone，被归进「无法识别」（如 `-NHDWEB`）。
+		return stripReleaseGroupSuffix(trimmed, team), team
 	}
 	if trimmed == "" {
 		return "", ""
@@ -369,6 +371,31 @@ func splitTitleAndTeamPythonish(title string, releaseGroup string) (string, stri
 	}
 
 	return trimmed, ""
+}
+
+// stripReleaseGroupSuffix 剥掉标题末尾的 `-GROUP` / ` GROUP` / `@GROUP` 后缀（大小写不敏感）。
+// 参数/返回：title 为原始标题；group 为已确认的制作组；返回去掉尾部制作组后的标题。
+// 失败场景：group 为空、标题不以该制作组结尾、或剥完会变空时原样返回。
+// 副作用：无。
+func stripReleaseGroupSuffix(title string, group string) string {
+	trimmed := strings.TrimSpace(title)
+	group = strings.TrimSpace(group)
+	if trimmed == "" || group == "" {
+		return trimmed
+	}
+	lowerTitle := strings.ToLower(trimmed)
+	lowerGroup := strings.ToLower(group)
+	for _, sep := range []string{"-", " ", "@"} {
+		suffix := sep + lowerGroup
+		if !strings.HasSuffix(lowerTitle, suffix) {
+			continue
+		}
+		before := strings.TrimSpace(trimmed[:len(trimmed)-len(suffix)])
+		if before != "" {
+			return before
+		}
+	}
+	return trimmed
 }
 
 // isAudioDTSHDSplit 判断 text[idx] 处的 "-" 是否属于 `DTS-HD` 音频 token（"-" 左端为 DTS、右端为 HD）。
@@ -541,6 +568,22 @@ func isStandaloneTokenBoundary(text string, start int, end int) bool {
 	return true
 }
 
+// tagHasNonWordEdge 判断标签首/尾字符是否为非单词字符（如 HDR10+ 的 `+`、Apple TV+ 的 `+`）。
+// 此类标签无法用 `\b...\b` 匹配：RE2 的 `\b` 只认 ASCII 单词字符与其它字符之间的跳变，
+// 标签尾部的非单词字符紧邻空格时不存在边界，正则会静默匹配失败。
+func tagHasNonWordEdge(tag string) bool {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return false
+	}
+	isWordRune := func(r rune) bool {
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+	}
+	first, _ := utf8.DecodeRuneInString(tag)
+	last, _ := utf8.DecodeLastRuneInString(tag)
+	return !isWordRune(first) || !isWordRune(last)
+}
+
 func extractMainTitleAndUnrecognized(titlePart string, values map[string]string) (string, string) {
 	trimmed := strings.TrimSpace(titlePart)
 	if trimmed == "" {
@@ -675,8 +718,11 @@ func extractMainTitleAndUnrecognized(titlePart string, values map[string]string)
 			continue
 		}
 		// 片源平台 token 可能包含非单词字符（例如 Apple TV+ / AMC+），这里用更稳健的边界规则移除。
+		// 同理任何首/尾为非单词字符的标签（如 HDR10+ 的 `+`）都不能用 `\b`：
+		// `\b` 只识别 ASCII 单词字符边界，`+` 与紧随的空格之间没有边界，
+		// 导致 `\bHDR10\+\b` 永远匹配不到，已识别成 HDR 格式的 HDR10+ 仍残留进「无法识别」。
 		var compiled *regexp.Regexp
-		if strings.EqualFold(tag, strings.TrimSpace(values["片源平台"])) {
+		if strings.EqualFold(tag, strings.TrimSpace(values["片源平台"])) || tagHasNonWordEdge(tag) {
 			compiled = regexp.MustCompile(`(?i)(?:^|[^\p{L}\p{N}_])` + regexp.QuoteMeta(tag) + `(?:$|[^\p{L}\p{N}_])`)
 		} else {
 			// Go regexp (RE2) 不支持 lookahead，这里用 \b...\b 近似 Python 的 \b...(?!\w) 行为。

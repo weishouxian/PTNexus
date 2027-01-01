@@ -482,10 +482,14 @@ func (s *Service) DeleteTaskPlan(siteCode, taskID string) error {
 }
 
 // ListLogs 分页查询执行日志。
+// 签到有独立的签到页与日汇总，执行日志页不展示 task_id=builtin:signin 的成功/跳过记录；
+// 但签到失败要留在执行日志里让人看到（老卫 2026-12-31 要求）。
 func (s *Service) ListLogs(query repository.SiteTaskLogQuery) (repository.SiteTaskLogPage, error) {
 	if s == nil || s.configRepo == nil {
 		return repository.SiteTaskLogPage{Items: []repository.SiteTaskLog{}}, nil
 	}
+	query.ExcludeTaskID = builtinSigninTaskID
+	query.ExcludeTaskKeepStatus = signinLogStatusFail
 	return s.configRepo.QueryLogs(query)
 }
 
@@ -497,6 +501,9 @@ func (s *Service) ClearLogs(query repository.SiteTaskLogQuery) (int64, error) {
 	if s == nil || s.configRepo == nil {
 		return 0, nil
 	}
+	// 清空时保留签到全部记录（含失败）：签到页/日汇总还要用，清空执行日志不动签到数据。
+	query.ExcludeTaskID = builtinSigninTaskID
+	query.ExcludeTaskKeepStatus = ""
 	removed, err := s.configRepo.ClearLogs(query)
 	if err != nil {
 		return removed, err

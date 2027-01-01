@@ -34,6 +34,9 @@ type signinTargetSpec struct {
 	// TokenFromCredential 为 true 时，把站点「Cookie」字段当作 Bearer Token，
 	// 请求里发 Authorization 头而不是 Cookie 头（sunnypt 这类 JWT 站点）。
 	TokenFromCredential bool
+	// APIBase 是业务 API 的基址（仅 Flow 型站点使用；如 Sunny 网页在 sunnypt.top、
+	// API 在 api.sunnypt.top，需要分别拼 /api/auth/session 与 /api/v1/attendance*）。
+	APIBase string
 	// SignURL 非空表示「签名接口」型签到：先 GET URL 打开签到页，
 	// 从页面里按 SignFields 提取一次性签名参数，再 POST 到 SignURL。
 	// （TTG 的 /signed.php 属于这种：参数由首页 JS 现生成，写死必然失效。）
@@ -48,6 +51,9 @@ type signinTargetSpec struct {
 	// SignedMarkRegex 匹配页面里表示「今天已签到」的状态块（第 1 个捕获组是块内 HTML），
 	// 命中且块内含已签到文案时直接跳过，不再提交，避免重复打卡。
 	SignedMarkRegex string
+	// Flow 非空表示该站点走专用签到链路（页面结构特殊，套不进通用/插件/NexusPHP 套路）。
+	// URL 指向该链路自己解析的入口页（如首页）；目前取值：hdsky（首页弹框 showup.php）。
+	Flow string
 	// Note 是给页面/日志看的补充说明（可空）。
 	Note string
 }
@@ -60,9 +66,7 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 	// ── NexusPHP 标准签到页（GET 页面 → 解析表单/链接 → 提交）──
 	"qingwapt":     {URL: "https://www.qingwapt.com/attendance.php"},
 	"siqi":         {URL: "https://si-qi.xyz/attendance.php"},
-	"pt0ffcc":      {URL: "https://pt.0ff.cc/attendance.php"},
 	"hdkyl":        {URL: "https://www.hdkyl.in/attendance.php"},
-	"ourbits":      {URL: "https://ourbits.club/attendance.php"},
 	"agsv":         {URL: "https://pt.agsvpt.cn/attendance.php"},
 	"ds":           {URL: "https://dstudio.me/attendance.php"},
 	"hhanclub":     {URL: "https://hhanclub.net/attendance.php"},
@@ -93,8 +97,20 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 	// 樱花：标准 NexusPHP 图片验证码签到（form POST attendance.php + imagehash / imagestring），
 	// 验证码图片走 image.php?action=regimage&imagehash=…，交给 NexusPHP 专用链路还原。
 	"yinghua": {URL: "https://pt.yinghuapt.top/attendance.php"},
-	// 52pt 的签到页不是 attendance.php，而是这个固定入口。
-	"52pt": {URL: "https://52pt.site/bakatestfinal.php"},
+	// 慕雪阁：标准 NexusPHP 签到页（已签页文案「签到成功 这是您的第 N 次签到…」），无验证码，走 NexusPHP 专用链路。
+	"muxuege": {URL: "https://pt.muxuege.org/attendance.php"},
+	// 海棠：自定义 NexusPHP 每日签到页（日历/连续签到/补签卡），无验证码与 Turnstile；
+	// 已签页显示「今日已签到 ✓」，未签页按通用 NexusPHP 表单/按钮解析提交。
+	"htpt": {URL: "https://www.htpt.cc/attendance.php"},
+	// PT Hive：TCloud 主题 NexusPHP，签到是 attendance.php 表单 POST（验证码图仍是标准
+	// image.php?action=regimage，已签页是「签到成功 · 第 N 次签到」+ 日历），走 NexusPHP 专用链路。
+	"pthive": {URL: "https://pthive.site/attendance.php"},
+	// 躺平（TangPT）：NexusPHP 标准签到页，未签页是 POST attendance.php 表单（按钮「立即签到」，
+	// 无验证码、无隐藏域），提交后是标准成功页「签到成功 / 这是您的第 N 次签到…」，走 NexusPHP 专用链路。
+	"tangpt": {URL: "https://www.tangpt.top/attendance.php"},
+	// 三月传媒（March）：NexusPHP 新版标准签到页（带补签日历），打开 attendance.php 即签，
+	// 成功页「签到成功 / 这是您的第 N 次签到，已连续签到 N 天，本次签到获得 N 个魔力值」，走 NexusPHP 专用链路。
+	"march": {URL: "https://duckboobee.org/attendance.php"},
 	// 星陨阁：站点代码是 xingyunge，域名是 xingyungept.org。
 	"xingyunge": {URL: "https://pt.xingyungept.org/attendance.php"},
 	// 包子：Laravel 版 NexusPHP（c_secure_pass 会话），签到验证码默认关，
@@ -104,15 +120,30 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 	// 返回 JSON。URL 指首页是有意的 —— 首页「簽到」变「查看簽到記錄」就说明今天签过了，
 	// 已签的那天只要 1 个请求，不用白跑一轮验证码识别（见 signin_signinplugin.go）。
 	"opencd": {URL: "https://open.cd/index.php", Note: "签到在 plugin_sign-in.php 弹框，先看首页按钮状态"},
+	// 天空（HDSky）：签到是首页头部「签到」弹框（showup.php），验证码走标准 imagehash/imagestring，
+	// 已签后首页服务端直接渲染「已签到」。URL 指向首页，专用链路见 signin_hdsky.go。
+	"hdsky": {
+		URL:  "https://hdsky.me/index.php",
+		Flow: "hdsky",
+		Note: "首页弹框签到：image_code_ajax 取 hash → 验证码 → showup.php",
+	},
+	// 好学（HXPT）：FluxTorrent（Next.js + JSON API），/checkin 只是个前端页，
+	// 签到必须走 GET/POST /api/v1/attendance*（Cookie 会话 + x-csrf-token），专用链路见 signin_hxpt.go。
+	// ⚠️ Cookie 里的 flux_token 是 JWT，约 30 天过期，失效后需重新登录更新站点 Cookie。
+	"hxpt": {
+		URL:  "https://www.hxpt.org/checkin",
+		Flow: "hxpt",
+		Note: "API 签到：GET /api/v1/attendance → POST /api/v1/attendance/checkin（需 Cookie + flux_csrf）",
+	},
+	// 猫站（PTerClub）：首页「签到得猫粮」按钮直接 GET attendance-ajax.php 返回 JSON
+	// （status=1 签成 / status=0 已签或出错），无表单、无验证码；专用链路见 signin_pterclub.go。
+	"pterclub": {
+		URL:  "https://pterclub.net/",
+		Flow: "pterclub",
+		Note: "首页「签到得猫粮」按钮：GET attendance-ajax.php（JSON：status=1 签成 / status=0 已签）",
+	},
 
 	// ── 非标准页面 ──
-	// 猪猪：签到在日历页上，交给页面解析（按钮/表单文案「签到」）。
-	"piggo": {URL: "https://piggo.me/calendar", Note: "签到在日历页"},
-	// 野马：SPA 站点，页面本身没有可提交的表单；后续补签到接口后把 URL 换成 API 并填 Method/Body。
-	"yemapt": {
-		URL:  "https://www.yemapt.org/#/user/growth",
-		Note: "SPA 站点：页面无可提交表单，需补签到接口（URL/Method/Body）",
-	},
 
 	// ── AJAX / API 型 ──
 	// 好大：NexusPHP 的 sign_in.php，需要 X-Requested-With 才会走 AJAX 分支。
@@ -128,21 +159,15 @@ var signinTargetSpecs = map[string]signinTargetSpec{
 		},
 		Note: "AJAX 签到接口",
 	},
-	// sunnypt：自研 API，鉴权是 Bearer JWT（站点 Cookie 字段填登录后的 JWT，
-	// 直接填 AuthSession= 整串也认，见 resolveSigninToken）。
-	// 签到响应只有 code/msg（已签时 400001「今天已经签到过了」），成功与否以状态接口为准：
-	// 先 GET /attendance/status 判已签则跳过，提交后再 GET 一次确认 checked_in=true。
+	// sunnypt：自研 REST（Next.js 0.0.24 升级后鉴权拆两层）：
+	// 先用 Cookie（AuthSession=…）GET https://sunnypt.top/api/auth/session 换 data.accessToken，
+	// 再以 Bearer 调 api.sunnypt.top 的 /api/v1/attendance/status 与 /check-in。
+	// ⚠️ AuthSession 直接当 Bearer 会 401「用户未登录」（2026-12-29 实测），专用链路见 signin_sunny.go。
 	"sunny": {
-		URL:                 "https://api.sunnypt.top/api/v1/attendance/check-in",
-		Method:              http.MethodPost,
-		TokenFromCredential: true,
-		VerifyURL:           "https://api.sunnypt.top/api/v1/attendance/status",
-		Headers: map[string]string{
-			"Accept":  "*/*",
-			"Origin":  "https://sunnypt.top",
-			"Referer": "https://sunnypt.top/",
-		},
-		Note: "API 签到：Cookie 填登录 JWT（AuthSession 整串也认），签完按 /attendance/status 回读确认",
+		URL:     "https://sunnypt.top/home",
+		APIBase: "https://api.sunnypt.top",
+		Flow:    "sunny",
+		Note:    "API 签到：Cookie 换 /api/auth/session 的 accessToken，再查状态并 POST /attendance/check-in，提交后回读确认",
 	},
 
 	// ── 签名接口型（先取页面里的签名参数，再 POST 接口）──

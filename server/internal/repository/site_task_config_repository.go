@@ -90,12 +90,17 @@ func (SiteTaskLog) TableName() string { return "site_task_logs" }
 type SiteTaskLogQuery struct {
 	SiteCode string
 	TaskID   string
-	Status   string
-	Keyword  string
-	From     string
-	To       string
-	Page     int
-	PageSize int
+	// ExcludeTaskID 非空时排除该任务类型的日志（执行日志页不展示签到记录）。
+	ExcludeTaskID string
+	// ExcludeTaskKeepStatus 与 ExcludeTaskID 配合：排除该任务时保留这个状态的记录，
+	// 其余状态仍隐藏（执行日志页只展示签到失败，成功/跳过不展示）。
+	ExcludeTaskKeepStatus string
+	Status                string
+	Keyword               string
+	From                  string
+	To                    string
+	Page                  int
+	PageSize              int
 }
 
 // SiteTaskLogPage 是日志分页结果。
@@ -319,6 +324,14 @@ func (r *SiteTaskConfigRepository) applyLogFilter(tx *gorm.DB, query SiteTaskLog
 	}
 	if taskID := strings.TrimSpace(query.TaskID); taskID != "" {
 		tx = tx.Where("task_id = ?", taskID)
+	}
+	if excluded := strings.TrimSpace(query.ExcludeTaskID); excluded != "" {
+		if keep := strings.TrimSpace(query.ExcludeTaskKeepStatus); keep != "" {
+			// 只隐藏该任务的其它状态，保留 keep（用 COALESCE 兜住 status 为 NULL 的行）。
+			tx = tx.Where("NOT (task_id = ? AND COALESCE(status, '') <> ?)", excluded, keep)
+		} else {
+			tx = tx.Where("task_id <> ?", excluded)
+		}
 	}
 	if status := strings.TrimSpace(query.Status); status != "" {
 		tx = tx.Where("status = ?", status)

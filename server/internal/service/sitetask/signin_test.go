@@ -331,10 +331,15 @@ func TestBuildSpecSigninActionForHDArea(t *testing.T) {
 	}
 }
 
-// TestBuildSpecSigninActionForSunnyJWT 验证「sunnypt」这类 API 站点的 Bearer 鉴权。
-func TestBuildSpecSigninActionForSunnyJWT(t *testing.T) {
-	spec := mustSpecForTest(t, "sunny")
-	action, err := buildSpecSigninAction(siteTarget{SiteCode: "sunny", Cookie: "eyJhbGciOiJIUzI1NiJ9.payload.sig"}, spec)
+// TestBuildSpecSigninActionForBearerJWT 验证 TokenFromCredential 站点的 Bearer 鉴权。
+// （sunnypt 2026-12 升级后改走 Flow sunny 专用链路，这里用内联 spec 保留通用能力覆盖。）
+func TestBuildSpecSigninActionForBearerJWT(t *testing.T) {
+	spec := signinTargetSpec{
+		URL:                 "https://api.example.test/check-in",
+		Method:              http.MethodPost,
+		TokenFromCredential: true,
+	}
+	action, err := buildSpecSigninAction(siteTarget{SiteCode: "example", Cookie: "eyJhbGciOiJIUzI1NiJ9.payload.sig"}, spec)
 	if err != nil {
 		t.Fatalf("err = %v", err)
 	}
@@ -346,7 +351,7 @@ func TestBuildSpecSigninActionForSunnyJWT(t *testing.T) {
 	}
 
 	// 没填令牌时要报错，而不是发一个空 Authorization 出去。
-	if _, err := buildSpecSigninAction(siteTarget{SiteCode: "sunny"}, spec); err == nil {
+	if _, err := buildSpecSigninAction(siteTarget{SiteCode: "example"}, spec); err == nil {
 		t.Fatal("缺少 JWT 应该报错")
 	}
 }

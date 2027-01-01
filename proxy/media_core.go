@@ -89,11 +89,12 @@ func buildPixhostUploadAPIURL(directHost string) string {
 }
 
 func normalizePath(path string) string {
-	trimmed := strings.TrimSpace(path)
-	if trimmed == "" {
+	if strings.TrimSpace(path) == "" {
 		return ""
 	}
-	return filepath.Clean(trimmed)
+	// 不能对整条路径做 TrimSpace：下载器上的目录/文件名可能以空格结尾（真实遇到过 qB 目录「…-LuckWeb 」），
+	// 裁掉空格后 os.Stat 会找不到对应文件，请求会被误判成「路径不存在」。
+	return filepath.Clean(path)
 }
 
 func isISOFileInput(path string) bool {

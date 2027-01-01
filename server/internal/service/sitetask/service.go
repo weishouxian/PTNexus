@@ -716,6 +716,13 @@ func fetchTaskPage(ctx context.Context, siteCode, base, cookie, preferPath strin
 // 失败场景：构造请求失败、网络错误、读取失败。
 // 副作用：发起网络请求。
 func doTaskRequest(ctx context.Context, method, rawURL string, headers map[string]string, body string) ([]byte, int, error) {
+	return doTaskRequestWithClient(ctx, &http.Client{Timeout: taskRequestTimeout}, method, rawURL, headers, body)
+}
+
+// doTaskRequestWithClient 用调用方持有的客户端发请求。
+// 签名签到这类多步接口必须复用同一个客户端及其 CookieJar：首页下发的会话 Cookie
+// 要原样带到后续提交和回读，不能每一步都新建客户端丢掉会话。
+func doTaskRequestWithClient(ctx context.Context, client *http.Client, method, rawURL string, headers map[string]string, body string) ([]byte, int, error) {
 	start := time.Now()
 	var reader io.Reader
 	if body != "" {
@@ -731,7 +738,6 @@ func doTaskRequest(ctx context.Context, method, rawURL string, headers map[strin
 			req.Header.Set(key, value)
 		}
 	}
-	client := &http.Client{Timeout: taskRequestTimeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		logx.Warnf(logModule, "请求站点失败 method=%s url=%s cost=%s err=%v", method, rawURL, time.Since(start).Round(time.Millisecond), err)

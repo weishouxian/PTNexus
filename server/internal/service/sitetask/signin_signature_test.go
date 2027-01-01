@@ -117,17 +117,26 @@ func TestSigninByPageSignatureFlow(t *testing.T) {
 	withFastSigninRetry(t)
 	signed := false
 	var gotForm url.Values
+	var gotCookies map[string]string
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
 			return
 		}
+		// TTG 首页会下发/轮换 PHPSESSID，后续签名提交必须使用这个新会话。
+		w.Header().Add("Set-Cookie", "PHPSESSID=session-from-get; Path=/; HttpOnly")
 		fmt.Fprint(w, ttgHomePage(signed))
 	})
 	mux.HandleFunc("/signed.php", func(w http.ResponseWriter, r *http.Request) {
 		_ = r.ParseForm()
 		gotForm = r.PostForm
+		gotCookies = map[string]string{}
+		for _, name := range []string{"uid", "pass", "PHPSESSID"} {
+			if cookie, err := r.Cookie(name); err == nil {
+				gotCookies[name] = cookie.Value
+			}
+		}
 		signed = true
 		fmt.Fprint(w, "签到成功，获得 1 点魔力值")
 	})
@@ -150,6 +159,12 @@ func TestSigninByPageSignatureFlow(t *testing.T) {
 	}
 	if gotForm.Get("signed_timestamp") != "1797094444" || gotForm.Get("signed_token") == "" {
 		t.Fatalf("提交的表单缺少签名参数: %v", gotForm)
+	}
+	if gotCookies["uid"] != "1" || gotCookies["pass"] != "x" {
+		t.Fatalf("签到接口必须携带站点登录 Cookie，实际 %v", gotCookies)
+	}
+	if gotCookies["PHPSESSID"] != "session-from-get" {
+		t.Fatalf("签到接口必须复用首页下发的 PHPSESSID，实际 %v", gotCookies)
 	}
 	cap1, err := capRepo.GetBySiteCode("ttg")
 	if err != nil {

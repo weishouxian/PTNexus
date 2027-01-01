@@ -66,8 +66,10 @@ func ApplyManualUpdateFromPayload(
 	standardized := buildResult.Standardized
 	record := buildResult.Record
 
-	if officialSite, err := repo.FindOfficialSiteByGroup(toStringAny(record["team"], "")); err != nil {
-		logx.Warnf("迁移-官种站", "手工回写解析官种站失败 torrent_id=%s team=%s err=%v", torrentID, toStringAny(record["team"], ""), err)
+	// 官种站只认标题解析出的真实制作组；record["team"] 是 team.* 枚举键，不能拿来匹配官组。
+	rawReleaseGroup := resolveStatementReleaseGroup(record)
+	if officialSite, err := repo.FindOfficialSiteByGroup(rawReleaseGroup); err != nil {
+		logx.Warnf("迁移-官种站", "手工回写解析官种站失败 torrent_id=%s team=%s err=%v", torrentID, rawReleaseGroup, err)
 	} else {
 		record["official_site"] = officialSite
 		standardized["official_site"] = officialSite

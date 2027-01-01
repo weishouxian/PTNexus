@@ -149,7 +149,7 @@ type siteNicknameGroupRow struct {
 }
 
 // FindSiteNicknameByGroup 根据制作组名称匹配 sites.group，并返回命中的站点 nickname。
-// 参数/返回：releaseGroup 为制作组名（支持包含 '@' 或前导 '-'）；命中返回 nickname，未命中返回空字符串。
+// 参数/返回：releaseGroup 为真实制作组名（支持包含 '@' 或前导 '-'）；命中返回 nickname，未命中返回空字符串。
 // 失败场景：数据库查询失败时返回 error。
 // 副作用：无副作用，仅读取 sites 表。
 func (r *MigrateRepository) FindSiteNicknameByGroup(releaseGroup string) (string, error) {
@@ -186,8 +186,16 @@ func normalizeReleaseGroup(value string) string {
 	if v == "" {
 		return ""
 	}
-	if strings.HasPrefix(strings.ToLower(v), "team.") {
-		v = strings.TrimSpace(v[len("team."):])
+	lower := strings.ToLower(v)
+	// ⚠️ team.* 是标准化制作组枚举键（如 team.nhdweb），不是真实制作组名：
+	// 绝不能剥掉 team. 前缀再参与官组匹配，否则 team.nhdweb → nhdweb 会撞上站点官组 -NHDWeb，
+	// 把普通种子误判成该站官种（2026-12-25 Vitória ... -NOGROUP 实测）。
+	if strings.HasPrefix(lower, "team.") {
+		return ""
+	}
+	// NOGROUP 是无制作组占位符，不参与官组匹配。
+	if lower == "nogroup" || lower == "n/a" {
+		return ""
 	}
 	if strings.Contains(v, "@") {
 		parts := strings.Split(v, "@")
@@ -195,7 +203,11 @@ func normalizeReleaseGroup(value string) string {
 			v = strings.TrimSpace(parts[1])
 		}
 	}
-	return strings.TrimSpace(strings.TrimLeft(v, "-"))
+	v = strings.TrimSpace(strings.TrimLeft(v, "-"))
+	if strings.EqualFold(v, "nogroup") {
+		return ""
+	}
+	return v
 }
 
 func groupMatches(siteGroup string, releaseGroup string) bool {

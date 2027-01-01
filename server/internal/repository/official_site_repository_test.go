@@ -95,3 +95,35 @@ func TestTransferForbiddenByForbiddenList(t *testing.T) {
 		}
 	}
 }
+
+// TestFindOfficialSiteByGroupRejectsStandardTeamKey 验证 team.* 枚举键与占位符不会被当成真实制作组匹配官组。
+// 回归：team.nhdweb 剥前缀后撞上 -NHDWeb，导致 NOGROUP 标题的普通种子被误判成 NovaHD 官种。
+func TestFindOfficialSiteByGroupRejectsStandardTeamKey(t *testing.T) {
+	repo := newOfficialSiteTestRepo(t)
+	insert := `INSERT INTO sites (nickname, site, "group", forbidden_transfer_sites) VALUES
+		('NovaHD', 'novahd', '-NHDWeb', '[]')`
+	if err := repo.store.DB.Exec(insert).Error; err != nil {
+		t.Fatalf("insert sites failed: %v", err)
+	}
+
+	for _, raw := range []string{"team.nhdweb", "TEAM.NHDWeb", "NOGROUP", "-NOGROUP", "N/A", ""} {
+		got, err := repo.FindOfficialSiteByGroup(raw)
+		if err != nil {
+			t.Fatalf("解析失败 raw=%q err=%v", raw, err)
+		}
+		if got != "" {
+			t.Fatalf("枚举键/占位符不应命中官种站 raw=%q got=%q", raw, got)
+		}
+	}
+
+	// 真实官组名仍应正常命中。
+	for _, raw := range []string{"-NHDWeb", "NHDWeb", "team@NHDWeb"} {
+		got, err := repo.FindOfficialSiteByGroup(raw)
+		if err != nil {
+			t.Fatalf("解析失败 raw=%q err=%v", raw, err)
+		}
+		if got != "NovaHD" {
+			t.Fatalf("真实官组应命中 NovaHD raw=%q got=%q", raw, got)
+		}
+	}
+}

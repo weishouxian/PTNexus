@@ -119,8 +119,8 @@ func TestBrowserSigninTargetsFilters(t *testing.T) {
 	yesterday := time.Now().In(taskLocation()).AddDate(0, 0, -1).Format("2006-01-02") + " 08:00:00"
 
 	seed := []repository.SiteSigninCap{
-		// 今天还没签、需要浏览器 → 进清单
-		{SiteCode: "ourbits", Nickname: "我堡", Support: signinSupportAttendance, Status: signinStatusUnsigned, BrowserRequired: true, LastResult: signinResultBrowser},
+		// 今天还没签、需要浏览器 → 进清单（ourbits 2026-12-31 已下线签到，改用清单内的 pthive）
+		{SiteCode: "pthive", Nickname: "PT Hive", Support: signinSupportAttendance, Status: signinStatusUnsigned, BrowserRequired: true, LastResult: signinResultBrowser},
 		// 今天已经签过（浏览器代签成功过） → 不进
 		{SiteCode: "baozi", Nickname: "包子", Support: signinSupportAttendance, Status: signinStatusSigned, BrowserRequired: true, LastSignAt: today + " 09:00:00"},
 		// 不需要浏览器（服务端自己能签） → 不进
@@ -142,8 +142,8 @@ func TestBrowserSigninTargetsFilters(t *testing.T) {
 	for _, item := range targets {
 		got[item.SiteCode] = item
 	}
-	if _, ok := got["ourbits"]; !ok {
-		t.Fatal("ourbits 应进待代签清单")
+	if _, ok := got["pthive"]; !ok {
+		t.Fatal("pthive 应进待代签清单")
 	}
 	if _, ok := got["xingyunge"]; !ok {
 		t.Fatal("xingyunge（昨天签过、今天没签）应进待代签清单")
@@ -154,8 +154,8 @@ func TestBrowserSigninTargetsFilters(t *testing.T) {
 	if _, ok := got["opencd"]; ok {
 		t.Fatal("opencd 不需要浏览器，不该进待代签清单")
 	}
-	if !strings.Contains(got["ourbits"].URL, "attendance.php") {
-		t.Fatalf("代签地址 = %q，应为签到页地址", got["ourbits"].URL)
+	if !strings.Contains(got["pthive"].URL, "attendance.php") {
+		t.Fatalf("代签地址 = %q，应为签到页地址", got["pthive"].URL)
 	}
 }
 

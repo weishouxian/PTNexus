@@ -762,10 +762,32 @@
                   </template>
                 </el-table-column>
 
-                <el-table-column label="操作" width="110" align="center" fixed="right">
+                <el-table-column label="操作" width="150" align="center" fixed="right">
                   <template #default="scope">
+                    <template
+                      v-if="
+                        scope.row.signin?.browser_required &&
+                        scope.row.signin?.status !== 'signed'
+                      "
+                    >
+                      <el-button
+                        link
+                        size="small"
+                        type="primary"
+                        @click="openBrowserSignin(scope.row)"
+                        >去签到</el-button
+                      >
+                      <el-button
+                        link
+                        size="small"
+                        type="success"
+                        :disabled="scope.row.running"
+                        @click="verifyBrowserSignin(scope.row)"
+                        >复查</el-button
+                      >
+                    </template>
                     <el-button
-                      v-if="canSigninNow(scope.row)"
+                      v-else-if="canSigninNow(scope.row)"
                       link
                       size="small"
                       type="success"
@@ -823,8 +845,23 @@
                     {{ row.signin.message }}
                   </div>
                   <div class="mobile-actions">
+                    <template
+                      v-if="row.signin?.browser_required && row.signin?.status !== 'signed'"
+                    >
+                      <el-button size="small" type="primary" plain @click="openBrowserSignin(row)"
+                        >去签到</el-button
+                      >
+                      <el-button
+                        size="small"
+                        type="success"
+                        plain
+                        :disabled="row.running"
+                        @click="verifyBrowserSignin(row)"
+                        >复查</el-button
+                      >
+                    </template>
                     <el-button
-                      v-if="canSigninNow(row)"
+                      v-else-if="canSigninNow(row)"
                       size="small"
                       type="success"
                       plain
@@ -1834,6 +1871,8 @@ const signinTagType = (row: SiteTaskRow): 'success' | 'warning' | 'danger' | 'in
   const signin = row.signin
   if (!signin || signin.support !== 'attendance') return 'info'
   if (signin.status === 'signed') return 'success'
+  // 需浏览器代签的站用主色，和普通「待签到」的 warning 区分开。
+  if (signin.browser_required) return 'primary'
   if (signin.status === 'unsigned') return 'warning'
   return 'primary'
 }
@@ -1844,15 +1883,21 @@ const signinTip = (row: SiteTaskRow): string => {
   if (!signin) return ''
   const parts: string[] = []
   if (signin.path) parts.push(`签到页 ${signin.path}`)
+  if (signin.browser_required && signin.status !== 'signed') {
+    parts.push('需浏览器代签：点「去签到」在新标签打开签到页，签完回来点「复查」')
+  }
   if (signin.message) parts.push(signin.message)
   if (signin.last_sign_at) parts.push(`上次签到 ${signin.last_sign_at}`)
   if (signin.checked_at) parts.push(`最近检查 ${signin.checked_at}`)
   return parts.join(' · ')
 }
 
-/** 只有「已配置签到页且今天还没签」才给「签到」按钮。 */
+/** 只有「已配置签到页、今天还没签、且不需要浏览器代签」才给普通「签到」按钮。
+ *  browser_required 的站走「去签到 / 复查」分支，不能直接 POST /run（点了也只是再标一次 browser_required）。 */
 const canSigninNow = (row: SiteTaskRow): boolean =>
-  row.signin?.support === 'attendance' && row.signin?.status !== 'signed'
+  row.signin?.support === 'attendance' &&
+  row.signin?.status !== 'signed' &&
+  !row.signin?.browser_required
 
 // ── 签到页签：多选与批量动作 ──
 
@@ -1885,6 +1930,54 @@ const signinSite = async (row: SiteTaskRow) => {
     startPolling()
   } catch (error) {
     ElMessage.error(`签到失败：${errorReason(error)}`)
+  }
+}
+
+/**
+ * 浏览器代签：撞 Cloudflare Turnstile 的站点服务端签不了，
+ * 这里在新标签打开签到页，让用户在自己的浏览器里完成人机验证与提交。
+ * 用户在 Firefox 里本来就登录着该站，Cookie 自动带上，CF 的 JS 自动跑 Turnstile 并提交。
+ */
+const openBrowserSignin = (row: SiteTaskRow) => {
+  const url = signinPageUrl(row)
+  if (!url) {
+    ElMessage.warning(`未配置签到页地址：${row.nickname || row.site_code}`)
+    return
+  }
+  window.open(url, '_blank', 'noopener,noreferrer')
+}
+
+/**
+ * 浏览器代签复查：用户在新标签完成签到后，回来点「复查」让后端用存储的 Cookie
+ * 重新抓签到页，按页面真实状态判定签成没有（见 VerifyBrowserSignin）。
+ * 后端结论权威：扩展/按钮回报都改不了，只认服务端读到的那一帧。
+ */
+const verifyBrowserSignin = async (row: SiteTaskRow) => {
+  try {
+    row.running = true
+    const response = await axios.post('/api/sites/tasks/signin/browser_report', {
+      sites: [row.site_code],
+    })
+    const result = response.data?.data?.results?.[0]
+    const name = row.nickname || row.site_code
+    if (result) {
+      if (result.status === 'success') {
+        ElMessage.success(`复查通过：${name} 签到成功`)
+      } else if (result.status === 'skip') {
+        ElMessage.info(`复查：${name} ${result.message || '今日已签到'}`)
+      } else if (result.status === 'browser') {
+        ElMessage.warning(`复查未通过：${name} ${result.message || '仍需在浏览器里完成验证'}`)
+      } else {
+        ElMessage.error(`复查失败：${name} ${result.message || ''}`)
+      }
+    } else {
+      ElMessage.error(`复查失败：${name}`)
+    }
+    startPolling()
+  } catch (error) {
+    ElMessage.error(`复查失败：${errorReason(error)}`)
+  } finally {
+    row.running = false
   }
 }
 

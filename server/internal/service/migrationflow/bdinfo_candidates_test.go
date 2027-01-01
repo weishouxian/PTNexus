@@ -1,0 +1,53 @@
+package migrationflow
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestBuildBDInfoProxyCandidatesUsesContentPathFirstAndKeepsTrailingSpace(t *testing.T) {
+	contentPath := "/downloads/Ghosts -LuckWeb /Ghosts -LuckWeb.mkv"
+	save := "/downloads"
+	name := "Ghosts -LuckWeb"
+
+	got := buildBDInfoProxyCandidates([]string{save, save}, name, contentPath)
+	if len(got) == 0 {
+		t.Fatal("candidates empty")
+	}
+	if got[0] != contentPath {
+		t.Fatalf("first candidate = %q, want raw content_path %q", got[0], contentPath)
+	}
+	wantJoined := "/downloads/Ghosts -LuckWeb"
+	if len(got) != 2 || got[1] != wantJoined {
+		t.Fatalf("candidates = %v, want [contentPath %q]", got, wantJoined)
+	}
+	for _, c := range got {
+		if c == save {
+			t.Fatalf("bare save_path 不能作为 BDInfo 候选: %v", got)
+		}
+	}
+}
+
+func TestBuildBDInfoProxyCandidatesFallsBackToSavePathJoin(t *testing.T) {
+	got := buildBDInfoProxyCandidates([]string{"/downloads", "/mnt/downloads"}, "Movie.2024", "")
+	want := []string{"/downloads/Movie.2024", "/mnt/downloads/Movie.2024"}
+	if len(got) != len(want) {
+		t.Fatalf("candidates = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("candidates[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+}
+
+func TestBuildBDInfoRemoteCandidatesKeepsContentPathRaw(t *testing.T) {
+	contentPath := "/downloads/Movie /Movie.mkv"
+	got := buildBDInfoRemoteCandidates("/downloads", "Movie", contentPath)
+	if len(got) == 0 || got[0] != contentPath {
+		t.Fatalf("local candidates = %v, want content_path 原样在前", got)
+	}
+	if strings.TrimSpace(got[0]) == "" {
+		t.Fatal("unexpected blank content path")
+	}
+}

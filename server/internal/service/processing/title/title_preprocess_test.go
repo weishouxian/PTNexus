@@ -376,3 +376,33 @@ func TestBuildSimpleTitleComponentsYearNumericCutToReleaseVersion(t *testing.T) 
 		}
 	}
 }
+
+// TestBuildSimpleTitleComponentsHDR10PlusNotUnrecognized 确认末尾带非单词字符的标签
+// （典型：HDR10+ 的 `+`）在识别成「HDR格式」后能从 techZone 正常剔除，不再残留进「无法识别」。
+// 原实现用 `\bHDR10\+\b` 移除，`+` 与紧随的空格之间没有单词边界，正则静默不匹配。
+func TestBuildSimpleTitleComponentsHDR10PlusNotUnrecognized(t *testing.T) {
+	cases := []struct {
+		input   string
+		team    string
+		wantHDR string
+		wantTag string
+	}{
+		{"Tyler Perry s Finding Joy 2025 2160p Amzn WEB-DL HEVC 10bit HDR10+ DDP 5.1-NHDWEB", "", "HDR10+", "NHDWEB"},
+		{"Tyler Perry s Finding Joy 2025 2160p Amzn WEB-DL HEVC 10bit HDR10+ DDP 5.1-NHDWEB", "NHDWEB", "HDR10+", "NHDWEB"},
+		{"Some Movie 2025 2160p WEB-DL HEVC 10bit HDR10+ DDP 5.1-GROUP", "", "HDR10+", "GROUP"},
+		{"Some Movie 2025 2160p WEB-DL HEVC 10bit HDR10+ GROUP", "GROUP", "HDR10+", "GROUP"},
+		{"Some Movie 2025 2160p BluRay x265 10bit DoVi HDR10+ DTS-HD MA 5.1-GROUP", "", "DoVi HDR10+", "GROUP"},
+	}
+	for _, tc := range cases {
+		components := BuildSimpleTitleComponents(tc.input, tc.team)
+		if got := titleComponentValue(components, "HDR格式"); got != tc.wantHDR {
+			t.Errorf("%q(team=%q): HDR格式 got %q, want %q", tc.input, tc.team, got, tc.wantHDR)
+		}
+		if got := titleComponentValue(components, "制作组"); got != tc.wantTag {
+			t.Errorf("%q(team=%q): 制作组 got %q, want %q", tc.input, tc.team, got, tc.wantTag)
+		}
+		if got := titleComponentValue(components, "无法识别"); got != "" {
+			t.Errorf("%q(team=%q): 无法识别 got %q, want 空", tc.input, tc.team, got)
+		}
+	}
+}

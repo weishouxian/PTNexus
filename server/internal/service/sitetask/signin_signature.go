@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"net/http/cookiejar"
 	"net/url"
 	"regexp"
 	"sort"
@@ -44,6 +45,40 @@ var (
 	signinSignatureRetryDelay = 2 * time.Second
 )
 
+// signinSignatureSession 保存一次签名签到流程的 HTTP 会话。
+// TTG 会把 signed_token 绑到 PHPSESSID；首页还可能轮换 PHPSESSID，所以初始 Cookie
+// 和响应 Set-Cookie 都必须进入同一个 Jar，后续 POST /signed.php 与回读继续复用。
+type signinSignatureSession struct {
+	client *http.Client
+}
+
+// newSigninSignatureSession 用站点管理里保存的 Cookie 初始化会话。
+func newSigninSignatureSession(target siteTarget, rawURL string) (*signinSignatureSession, error) {
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		return nil, fmt.Errorf("创建签到会话失败: %w", err)
+	}
+	pageURL, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil, fmt.Errorf("签到页地址无效: %w", err)
+	}
+	cookies := make([]*http.Cookie, 0, 8)
+	for _, pair := range strings.Split(target.Cookie, ";") {
+		name, value, ok := strings.Cut(strings.TrimSpace(pair), "=")
+		name = strings.TrimSpace(name)
+		if !ok || name == "" {
+			continue
+		}
+		cookies = append(cookies, &http.Cookie{Name: name, Value: strings.TrimSpace(value)})
+	}
+	jar.SetCookies(pageURL, cookies)
+	return &signinSignatureSession{client: &http.Client{Timeout: taskRequestTimeout, Jar: jar}}, nil
+}
+
+func (s *signinSignatureSession) request(ctx context.Context, method, rawURL string, headers map[string]string, body string) ([]byte, int, error) {
+	return doTaskRequestWithClient(ctx, s.client, method, rawURL, headers, body)
+}
+
 // signinByPageSignature 执行「签名接口」签到，返回（状态, 说明）。
 //
 // 参数/返回：target 提供 Cookie，spec 提供 URL / SignURL / SignFields / SignedMarkRegex。
@@ -58,8 +93,15 @@ func (s *Service) signinByPageSignature(ctx context.Context, target siteTarget, 
 		PageURL: strings.TrimSpace(spec.URL),
 	}
 	message := "签到未完成"
+	session, err := newSigninSignatureSession(target, spec.URL)
+	if err != nil {
+		probe.Status = signinStatusUnsigned
+		probe.Message = truncateRunes(err.Error(), 200)
+		s.saveSigninState(target, probe, "", "fail")
+		return "fail", err.Error()
+	}
 	for round := 1; round <= signinSignatureRounds; round++ {
-		outcome, detail := s.signinSignatureAttempt(ctx, target, spec)
+		outcome, detail := s.signinSignatureAttempt(ctx, target, session, spec)
 		message = detail
 		switch outcome {
 		case "success":
@@ -99,9 +141,9 @@ func (s *Service) signinByPageSignature(ctx context.Context, target siteTarget, 
 //
 // 参数/返回：返回 success / skip / fail，以及给用户看的说明。
 // 失败场景与副作用同 signinByPageSignature，但不写库（由调用方落状态）。
-func (s *Service) signinSignatureAttempt(ctx context.Context, target siteTarget, spec signinTargetSpec) (string, string) {
+func (s *Service) signinSignatureAttempt(ctx context.Context, target siteTarget, session *signinSignatureSession, spec signinTargetSpec) (string, string) {
 	pageURL := strings.TrimSpace(spec.URL)
-	page, err := loadSigninSignaturePage(ctx, target, pageURL)
+	page, err := loadSigninSignaturePage(ctx, session, pageURL)
 	if err != nil {
 		return "fail", err.Error()
 	}
@@ -126,11 +168,12 @@ func (s *Service) signinSignatureAttempt(ctx context.Context, target siteTarget,
 			headers[key] = resolveSigninHeaderValue(value, target)
 		}
 	}
-	body, status, err := doTaskRequest(ctx, http.MethodPost, actionURL, headers, form.Encode())
+	body, status, err := session.request(ctx, http.MethodPost, actionURL, headers, form.Encode())
 	if err != nil {
 		return "fail", err.Error()
 	}
 	text := string(body)
+	logx.Infof(logModule, "签名签到接口响应 url=%s status=%d bytes=%d", actionURL, status, len(body))
 	if status < 200 || status >= 300 {
 		return "fail", fmt.Sprintf("签到接口返回 HTTP %d：%s", status, snippet(text))
 	}
@@ -148,7 +191,7 @@ func (s *Service) signinSignatureAttempt(ctx context.Context, target siteTarget,
 		if attempt > 1 && !waitSigninDelay(ctx, signinSignatureConfirmDelay) {
 			return "fail", "签到确认已中止（上下文取消）"
 		}
-		confirm, err := loadSigninSignaturePage(ctx, target, pageURL)
+		confirm, err := loadSigninSignaturePage(ctx, session, pageURL)
 		if err != nil {
 			confirmErr = err
 			continue
@@ -186,18 +229,17 @@ func waitSigninDelay(ctx context.Context, delay time.Duration) bool {
 	}
 }
 
-// loadSigninSignaturePage 打开签名页（说明页/首页），返回 HTML。
+// loadSigninSignaturePage 在同一个会话内打开签名页（说明页/首页），返回 HTML。
 //
-// 参数/返回：target 提供 Cookie，pageURL 为页面绝对地址；返回页面 HTML。
+// 参数/返回：session 负责携带初始 Cookie 并接收 Set-Cookie，pageURL 为页面绝对地址。
 // 失败场景：网络失败、HTTP 非 2xx、返回登录页。
-// 副作用：向站点发起 1 次 GET。
-func loadSigninSignaturePage(ctx context.Context, target siteTarget, pageURL string) (string, error) {
+// 副作用：向站点发起 1 次 GET，并更新会话 Cookie。
+func loadSigninSignaturePage(ctx context.Context, session *signinSignatureSession, pageURL string) (string, error) {
 	headers := map[string]string{
-		"Cookie":          target.Cookie,
 		"Accept":          "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		"Accept-Language": "zh-CN,zh;q=0.9,zh-TW;q=0.8",
 	}
-	body, status, err := doTaskRequest(ctx, http.MethodGet, pageURL, headers, "")
+	body, status, err := session.request(ctx, http.MethodGet, pageURL, headers, "")
 	if err != nil {
 		return "", err
 	}

@@ -90,14 +90,39 @@ func (s *MigrateService) startBDInfoTask(seedID string, force bool) (string, err
 	}
 
 	// 对齐 Python：当 downloader.use_proxy=true 时，优先把 BDInfo 任务提交给盒子代理（异步），控制端通过轮询获取进度与结果。
-	// 候选同时包含「下载器原始路径」与「路径映射后的路径」：下载器给的是容器内路径，代理能看到哪一套取决于其部署方式。
+	// 提交放到后台 goroutine：解析真实 content_path 需要读下载器种子快照，代理模式下首次全量可能耗时较久，
+	// 不能卡住 trigger 接口的返回（task_id 已在上面注册，前端按 task_id 轮询）。
 	mappedSavePath := strings.TrimSpace(downloaderclient.TranslateDownloaderPath(rootConfig, downloaderID, launch.SeedSavePath))
-	remoteCandidates := downloaderclient.BuildProxyPathCandidates(
-		[]string{launch.SeedSavePath, mappedSavePath},
-		launch.TorrentName,
-		"",
-		false,
-	)
+	go s.submitBDInfoToProxy(taskID, trimmedSeedID, launch, rootConfig, downloader, mappedSavePath)
+	return taskID, nil
+}
+
+// submitBDInfoToProxy 解析真实内容路径并向盒子代理提交 BDInfo 任务。
+// 参数/返回：taskID/seedID 用于日志与回调；launch 为已注册任务的启动信息；rootConfig 为全局配置；
+// downloader 为盒子代理下载器；mappedSavePath 为路径映射后的保存根；无返回值。
+// 失败场景：所有候选都被代理拒绝时按原逻辑回退本地，或写回失败状态。
+// 副作用：可能拉取下载器种子快照（短期缓存）、发起代理请求、启动轮询 goroutine、更新任务状态。
+func (s *MigrateService) submitBDInfoToProxy(
+	taskID string,
+	seedID string,
+	launch processingbdflow.StartAndRegisterResult,
+	rootConfig map[string]any,
+	downloader downloaderclient.Downloader,
+	mappedSavePath string,
+) {
+	contentPath := ""
+	snapshotName := ""
+	if snapshot, ok := downloader.LookupTorrentSnapshot(launch.Hash, launch.TorrentName); ok {
+		contentPath = snapshot.ContentPath
+		snapshotName = snapshot.Name
+		if strings.TrimSpace(contentPath) != "" {
+			logx.Infof(bdinfoTaskLogModule, "已解析下载器内容路径 task_id=%s hash=%s torrent_name=%s content_path=%s", taskID, launch.Hash, snapshotName, contentPath)
+		}
+	} else {
+		logx.Warnf(bdinfoTaskLogModule, "未找到下载器种子快照，按 save_path/torrent_name 拼接候选 task_id=%s hash=%s torrent_name=%s", taskID, launch.Hash, launch.TorrentName)
+	}
+
+	remoteCandidates := buildBDInfoProxyCandidates([]string{launch.SeedSavePath, mappedSavePath}, launch.TorrentName, contentPath)
 	startErr := error(nil)
 	usedRemotePath := ""
 	for _, candidate := range remoteCandidates {
@@ -108,20 +133,20 @@ func (s *MigrateService) startBDInfoTask(seedID string, force bool) (string, err
 		}
 	}
 	if usedRemotePath != "" {
-		logx.Infof(bdinfoTaskLogModule, "已提交盒子代理BDInfo task_id=%s seed_id=%s remote_path=%s", taskID, trimmedSeedID, usedRemotePath)
-		go s.pollBDInfoProgressByProxy(taskID, trimmedSeedID, downloader)
-		return taskID, nil
+		logx.Infof(bdinfoTaskLogModule, "已提交盒子代理BDInfo task_id=%s seed_id=%s remote_path=%s", taskID, seedID, usedRemotePath)
+		go s.pollBDInfoProgressByProxy(taskID, seedID, downloader)
+		return
 	}
 
 	// 远程启动失败时，仅在本机路径确实可访问时才回退本地，避免在“只挂盒子不挂载”的环境里反复 stat 失败。
-	localCandidates := buildBDInfoRemoteCandidates(mappedSavePath, launch.TorrentName)
+	localCandidates := buildBDInfoRemoteCandidates(mappedSavePath, launch.TorrentName, contentPath)
 	if hasAnyExistingLocalPath(localCandidates) {
-		logx.Warnf(bdinfoTaskLogModule, "盒子代理BDInfo启动失败，回退本地BDInfo task_id=%s seed_id=%s err=%v", taskID, trimmedSeedID, startErr)
+		logx.Warnf(bdinfoTaskLogModule, "盒子代理BDInfo启动失败，回退本地BDInfo task_id=%s seed_id=%s err=%v", taskID, seedID, startErr)
 		go s.runLocalBDInfoTask(taskID, launch, rootConfig)
-		return taskID, nil
+		return
 	}
 
-	logx.Warnf(bdinfoTaskLogModule, "盒子代理BDInfo启动失败且本地不可访问：任务标记失败 task_id=%s seed_id=%s remote_candidates=%v mapped_save_path=%s err=%v", taskID, trimmedSeedID, remoteCandidates, mappedSavePath, startErr)
+	logx.Warnf(bdinfoTaskLogModule, "盒子代理BDInfo启动失败且本地不可访问：任务标记失败 task_id=%s seed_id=%s remote_candidates=%v mapped_save_path=%s err=%v", taskID, seedID, remoteCandidates, mappedSavePath, startErr)
 	errText := ""
 	if startErr != nil {
 		errText = startErr.Error()
@@ -137,15 +162,64 @@ func (s *MigrateService) startBDInfoTask(seedID string, force bool) (string, err
 			return "，错误=" + strings.TrimSpace(errText)
 		}(),
 	})
-	return taskID, nil
 }
 
-// buildBDInfoRemoteCandidates 生成 BDInfo 远程/本地路径候选。
-// 参数/返回：savePath 为保存路径；torrentName 为种子名称；返回候选路径列表（优先 save_path/torrent_name）。
-func buildBDInfoRemoteCandidates(savePath, torrentName string) []string {
+// buildBDInfoProxyCandidates 生成盒子代理 BDInfo 的路径候选列表（按尝试顺序）。
+// 参数/返回：savePaths 为保存路径根（下载器原始路径在前、映射后的路径在后）；torrentName 为库里的种子名；
+// contentPath 为下载器返回的真实内容路径（可为空）。返回去重后的候选路径。
+// 失败场景：无。
+// 副作用：无。
+//
+// 说明：
+//   - contentPath 原样保留（不裁剪首尾空格），因为磁盘目录名可能以空格结尾；
+//   - 不再追加裸 save_path：那是共享下载根，代理会扫描目录里「最大的 ISO」而命中的是别的种子
+//     （2027-01-01 幸运种子误抓《倩女幽魂II》BDInfo 的根因之一）。宁可报失败，也不能扫错盘。
+func buildBDInfoProxyCandidates(savePaths []string, torrentName, contentPath string) []string {
+	candidates := make([]string, 0, len(savePaths)+1)
+	seen := make(map[string]struct{}, len(savePaths)+1)
+	appendCandidate := func(candidate string) {
+		if strings.TrimSpace(candidate) == "" {
+			return
+		}
+		key := normalizeBDInfoCandidateKey(candidate)
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		candidates = append(candidates, candidate)
+	}
+	appendCandidate(contentPath)
+	for _, rawSavePath := range savePaths {
+		trimmedSavePath := strings.TrimSpace(rawSavePath)
+		if trimmedSavePath == "" {
+			continue
+		}
+		if strings.TrimSpace(torrentName) != "" {
+			appendCandidate(joinBDInfoProxyRemotePath(trimmedSavePath, torrentName))
+		}
+	}
+	return candidates
+}
+
+// normalizeBDInfoCandidateKey 归一化候选路径用于去重比较（统一分隔符、压缩重复斜杠、去尾部斜杠）。
+// 不做 TrimSpace：末尾空格是路径的一部分。
+func normalizeBDInfoCandidateKey(value string) string {
+	normalized := strings.ReplaceAll(value, "\\", "/")
+	for strings.Contains(normalized, "//") {
+		normalized = strings.ReplaceAll(normalized, "//", "/")
+	}
+	return strings.TrimRight(normalized, "/")
+}
+
+// buildBDInfoRemoteCandidates 生成 BDInfo 本地回退候选路径（用于判断本机是否可访问）。
+// 参数/返回：savePath 为映射后的保存路径；torrentName 为种子名；contentPath 为真实内容路径（可为空）。
+func buildBDInfoRemoteCandidates(savePath, torrentName, contentPath string) []string {
+	candidates := make([]string, 0, 3)
+	if trimmed := strings.TrimSpace(contentPath); trimmed != "" {
+		candidates = append(candidates, contentPath)
+	}
 	trimmedSavePath := strings.TrimSpace(savePath)
 	trimmedTorrentName := strings.TrimSpace(torrentName)
-	candidates := make([]string, 0, 2)
 	if trimmedSavePath != "" && trimmedTorrentName != "" {
 		candidates = append(candidates, joinBDInfoProxyRemotePath(trimmedSavePath, trimmedTorrentName))
 	}

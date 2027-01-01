@@ -295,6 +295,183 @@ func TestParseNexusPHPBaoziSignedPage(t *testing.T) {
 	}
 }
 
+// TestParseNexusPHPHtptSignedPage 用海棠（www.htpt.cc）已签页的真实片段回归。
+//
+// 海棠是自定义每日签到页（日历 + 连续签到 + 补签卡），已签时只写「今日已签到 ✓」，
+// 没有标准页的「这是您的第 N 次签到」，也不是任何一条旧已签文案；漏掉它会把
+// 「已签」判成「没认出成功」，先记 fail。
+func TestParseNexusPHPHtptSignedPage(t *testing.T) {
+	page := `<html><body><table><tr><td align='center'>` +
+		`<span style='font-size:16px;color:#1e7e34;'><b>今日已签到 &#10003;</b>（连续 1 天，今日获得 10 魔力值）</span>` +
+		`</td></tr></table></body></html>`
+	pageURL := "https://www.htpt.cc/attendance.php"
+	state := parseNexusPHPAttendance(pageURL, page)
+	if !state.Succeeded {
+		t.Fatalf("Succeeded = false，「今日已签到」文案没被识别成已签")
+	}
+	if outcome, decided := classifyNexusPHPLanding(state, false); !decided || outcome != "success" {
+		t.Fatalf("classify(signedToday=false) = %q decided=%v，want success", outcome, decided)
+	}
+	if outcome, decided := classifyNexusPHPLanding(state, true); !decided || outcome != "skip" {
+		t.Fatalf("classify(signedToday=true) = %q decided=%v，want skip", outcome, decided)
+	}
+}
+
+// TestSigninTargetsHtpt 确认海棠站在签到清单里（清单是唯一的能力来源）。
+func TestSigninTargetsHtpt(t *testing.T) {
+	spec, ok := signinSpecFor("htpt")
+	if !ok {
+		t.Fatalf("signinSpecFor(htpt) 未命中，整站会被判成不可签到")
+	}
+	if !strings.Contains(spec.URL, "attendance.php") {
+		t.Fatalf("海棠签到入口 = %q，应为 attendance.php", spec.URL)
+	}
+}
+
+// TestParseNexusPHPPTHiveSignedPage 用 PT Hive（pthive.site）已签页真实片段回归。
+//
+// 它是 TCloud 主题 NexusPHP（v1.9+）：已签页是「签到成功 / 这是您的第 N 次签到…蜂蜜」+
+// 签到日历（FullCalendar），页面里没有标准表单；未签页是 attendance.php 的表单 POST
+// （带 imagehash/imagestring 验证码字段，由 NexusPHP 通用链路处理）。
+func TestParseNexusPHPPTHiveSignedPage(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "pthive_attendance_signed.html"))
+	if err != nil {
+		t.Fatalf("读取样本失败：%v", err)
+	}
+	pageURL := "https://pthive.site/attendance.php"
+	state := parseNexusPHPAttendance(pageURL, string(raw))
+	if !state.Succeeded {
+		t.Fatalf("Succeeded = false，PT Hive 已签页没被识别成签到成功")
+	}
+	if state.Signed {
+		t.Fatalf("Signed = true，成功页不该同时判成「今日已签到」文案")
+	}
+	if state.HasForm {
+		t.Fatalf("HasForm = true，已签页没有签到表单（action=%q）", state.ActionURL)
+	}
+	if outcome, decided := classifyNexusPHPLanding(state, false); !decided || outcome != "success" {
+		t.Fatalf("classify(signedToday=false) = %q decided=%v，want success", outcome, decided)
+	}
+	if outcome, decided := classifyNexusPHPLanding(state, true); !decided || outcome != "skip" {
+		t.Fatalf("classify(signedToday=true) = %q decided=%v，want skip", outcome, decided)
+	}
+}
+
+// TestParseNexusPHPPTHiveUnsignedForm 验证 PT Hive 未签页的 TCloud 表单能被解析：
+// 表单 POST 到 attendance.php，带 imagehash/imagestring 与标准验证码图地址。
+func TestParseNexusPHPPTHiveUnsignedForm(t *testing.T) {
+	const hash = "2f5a1b3c4d5e6f708192a3b4c5d6e7f8"
+	page := `<html><body class="console" data-page="attendance"><div id="outer"><table class="main"><tr><td class="embedded">` +
+		`<div class="tc-at-hero"><div class="tc-at-hero-body"><div class="tc-at-hero-t">今日签到</div>` +
+		`<p class="tc-at-hero-d">今日还未签到，点击下方按钮完成签到。</p></div></div>` +
+		`<form method="post" action="attendance.php">` +
+		`<input type="hidden" name="imagehash" value="` + hash + `" />` +
+		`<input type="text" name="imagestring" value="" autocomplete="off" />` +
+		`<img src="image.php?action=regimage&imagehash=` + hash + `&secret=abc" border="0" alt="CAPTCHA" />` +
+		`<button type="submit" class="tc-attbtn">签到</button>` +
+		`</form></td></tr></table></div></body></html>`
+	pageURL := "https://pthive.site/attendance.php"
+	state := parseNexusPHPAttendance(pageURL, page)
+	if !state.HasForm {
+		t.Fatal("HasForm = false，未签页的签到表单没被识别")
+	}
+	if state.ActionURL != pageURL {
+		t.Fatalf("ActionURL = %q，want %q", state.ActionURL, pageURL)
+	}
+	if state.CaptchaHash != hash {
+		t.Fatalf("CaptchaHash = %q，want %q", state.CaptchaHash, hash)
+	}
+	if !strings.Contains(state.CaptchaURL, "image.php?action=regimage") || !strings.Contains(state.CaptchaURL, hash) {
+		t.Fatalf("CaptchaURL = %q，应指向 image.php?action=regimage 并带 hash", state.CaptchaURL)
+	}
+	if state.Succeeded || state.Signed {
+		t.Fatalf("未签页不该被判成 success/skip：Succeeded=%v Signed=%v", state.Succeeded, state.Signed)
+	}
+}
+
+// TestSigninTargetsPTHive 确认 PT Hive 在签到清单里（清单是唯一的能力来源）。
+func TestSigninTargetsPTHive(t *testing.T) {
+	spec, ok := signinSpecFor("pthive")
+	if !ok {
+		t.Fatalf("signinSpecFor(pthive) 未命中，整站会被判成不可签到")
+	}
+	if !strings.Contains(spec.URL, "pthive.site/attendance.php") {
+		t.Fatalf("PT Hive 签到入口 = %q，应为 https://pthive.site/attendance.php", spec.URL)
+	}
+	if got := signinSupportOf("pthive"); got != signinSupportAttendance {
+		t.Fatalf("signinSupportOf(pthive) = %q，want %q", got, signinSupportAttendance)
+	}
+}
+
+// TestParseNexusPHPDstudioSignedPage 用 DS（dstudio.me，site=DS）已签页真实片段回归。
+//
+// 它是 NexusPHP 签到日历皮肤（ModernLight）：已签页是「签到成功 / 这是您的第 N 次签到…魔力值」+
+// 签到日历（FullCalendar + attendanceRetroactive 补签），页面里没有表单；未签页是
+// attendance.php 的 standard 表单（见 TestParseNexusPHPDstudioUnsignedForm）。
+func TestParseNexusPHPDstudioSignedPage(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("testdata", "dstudio_attendance_signed.html"))
+	if err != nil {
+		t.Fatalf("读取样本失败：%v", err)
+	}
+	pageURL := "https://dstudio.me/attendance.php"
+	state := parseNexusPHPAttendance(pageURL, string(raw))
+	if !state.Succeeded {
+		t.Fatalf("Succeeded = false，DS 已签页没被识别成签到成功")
+	}
+	if state.Signed {
+		t.Fatalf("Signed = true，已签成功页不该同时判成「今日已签到」文案")
+	}
+	if state.HasForm {
+		t.Fatalf("HasForm = true，已签页没有签到表单（action=%q）", state.ActionURL)
+	}
+	if outcome, decided := classifyNexusPHPLanding(state, false); !decided || outcome != "success" {
+		t.Fatalf("classify(signedToday=false) = %q decided=%v，want success", outcome, decided)
+	}
+	if outcome, decided := classifyNexusPHPLanding(state, true); !decided || outcome != "skip" {
+		t.Fatalf("classify(signedToday=true) = %q decided=%v，want skip", outcome, decided)
+	}
+}
+
+// TestParseNexusPHPDstudioUnsignedForm 验证 DS 未签页的 standard 表单能被解析：
+// 表单 POST 到 attendance.php，无验证码时只有提交按钮。
+func TestParseNexusPHPDstudioUnsignedForm(t *testing.T) {
+	page := `<html><body class="page-attendance">` +
+		`<section class="attendance-page"><div class="attendance-shell">` +
+		`<div style="margin-top: 20px; text-align: center;">` +
+		`<form method="post" action="attendance.php" style="display: inline-block;">` +
+		`<table border="0" cellpadding="5">` +
+		`<tr><td class="toolbox" colspan="2" align="center"><input type="submit" value="签到" class="btn" /></td></tr>` +
+		`</table></form></div></div></section></body></html>`
+	pageURL := "https://dstudio.me/attendance.php"
+	state := parseNexusPHPAttendance(pageURL, page)
+	if !state.HasForm {
+		t.Fatal("HasForm = false，未签页的签到表单没被识别")
+	}
+	if state.ActionURL != pageURL {
+		t.Fatalf("ActionURL = %q，want %q", state.ActionURL, pageURL)
+	}
+	if state.CaptchaHash != "" || state.CaptchaURL != "" {
+		t.Fatalf("无验证码页不该有验证码字段：hash=%q url=%q", state.CaptchaHash, state.CaptchaURL)
+	}
+	if state.Succeeded || state.Signed {
+		t.Fatalf("未签页不该被判成 success/skip：Succeeded=%v Signed=%v", state.Succeeded, state.Signed)
+	}
+}
+
+// TestSigninTargetsDstudio 确认 DS（dstudio.me，站点码是大写 DS）在签到清单里且匹配大小写不敏感。
+func TestSigninTargetsDstudio(t *testing.T) {
+	spec, ok := signinSpecFor("DS")
+	if !ok {
+		t.Fatalf("signinSpecFor(DS) 未命中，整站会被判成不可签到")
+	}
+	if !strings.Contains(spec.URL, "dstudio.me/attendance.php") {
+		t.Fatalf("DS 签到入口 = %q，应为 https://dstudio.me/attendance.php", spec.URL)
+	}
+	if got := signinSupportOf("ds"); got != signinSupportAttendance {
+		t.Fatalf("signinSupportOf(ds) = %q，want %q", got, signinSupportAttendance)
+	}
+}
+
 // TestSigninTargetsBaozi 确认包子站在签到清单里（清单是唯一的能力来源，漏了就等于「不可签到」）。
 func TestSigninTargetsBaozi(t *testing.T) {
 	spec, ok := signinSpecFor("baozi")

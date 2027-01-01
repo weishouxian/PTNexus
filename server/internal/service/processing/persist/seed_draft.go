@@ -376,6 +376,8 @@ func (d *SeedDraft) CompleteAndMapTags(siteIdentifier string, formatIsBDInfo boo
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromDescriptionLanguage(descriptionForTags)...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractTagsFromDescriptionCategory(descriptionForTags)...)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractTagsFromDescriptionScore(descriptionForTags)...)
+	// HDR / HDR10 / HDR10+ / 杜比 只认 MediaInfo（BDInfo）识别结果：先剔除源站徽章/标题等非媒体线索带来的同类标签，再追加媒体文本产出。
+	rawTagCandidates = processingtagging.StripMediaDerivedHDRRawTags(rawTagCandidates, siteIdentifier)
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromMediaText(d.Mediainfo, formatIsBDInfo)...)
 	// 音频编码标签（Atmos）与标准值同源补齐：标题漏写 Atmos 时靠 MediaInfo/BDInfo 兜底。
 	rawTagCandidates = append(rawTagCandidates, processingtagging.ExtractRawTagsFromAudioCodec(d.Title, d.Mediainfo)...)

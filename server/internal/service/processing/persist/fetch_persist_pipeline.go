@@ -179,10 +179,9 @@ func normalizeAndApplyTeamAcknowledgment(draft *SeedDraft, siteIdentifier string
 	draft.Team = teamKey
 	record["team"] = teamKey
 
+	// 官种站只认标题解析出的真实制作组；teamKey 是 team.* 枚举键（如 team.nhdweb），
+	// 不能当组名兜底，否则会撞上站点官组（如 -NHDWeb）把普通种子误判成官种。
 	releaseGroup := strings.TrimSpace(rawReleaseGroup)
-	if releaseGroup == "" {
-		releaseGroup = teamKey
-	}
 	officialSite, officialSiteErr := deps.Repo.FindOfficialSiteByGroup(releaseGroup)
 	if officialSiteErr != nil {
 		logx.Warnf("迁移-官种站", "解析官种站失败 torrent_id=%s team=%s err=%v", draft.TorrentID, releaseGroup, officialSiteErr)

@@ -40,10 +40,16 @@ export type SiteSigninState = {
   /** 签到页路径（如 /attendance.php，接口型站点为 API 路径）。 */
   path: string
   message: string
-  /** 后端直出的中文文案（可签到 / 今日已签到 / 无签到）。 */
+  /** 后端直出的中文文案（可签到 / 今日已签到 / 需浏览器代签 / 无签到）。 */
   label: string
   checked_at: string
   last_sign_at: string
+  /**
+   * 该站签到撞上 Cloudflare Turnstile 这类人机验证，服务端签不了，
+   * 必须由用户在真实浏览器里打开签到页完成。签到列表给这种站显示
+   * 「去签到 / 复查」按钮而不是普通「签到」。
+   */
+  browser_required?: boolean
 }
 
 /** 站点行：该站有哪些任务、上次抓取结果。 */

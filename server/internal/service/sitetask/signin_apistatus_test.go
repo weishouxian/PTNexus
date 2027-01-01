@@ -52,14 +52,20 @@ func TestResolveSigninTokenUnwrapsAuthSession(t *testing.T) {
 	}
 }
 
-// TestSunnySpecHasVerifyURL 确认 Sunny 配了状态回读接口（否则只剩「响应文案」这一条判据）。
-func TestSunnySpecHasVerifyURL(t *testing.T) {
+// TestSunnySpecUsesSessionFlow 确认 Sunny 走专用 Flow（新版必须先用 Cookie 换 accessToken）。
+func TestSunnySpecUsesSessionFlow(t *testing.T) {
 	spec, ok := signinSpecFor("sunny")
 	if !ok {
 		t.Fatal("sunny 未配置签到入口")
 	}
-	if spec.VerifyURL != "https://api.sunnypt.top/api/v1/attendance/status" {
-		t.Fatalf("sunny 状态接口不对: %q", spec.VerifyURL)
+	if spec.Flow != "sunny" {
+		t.Fatalf("sunny Flow=%q，期望 sunny", spec.Flow)
+	}
+	if spec.URL != "https://sunnypt.top/home" {
+		t.Fatalf("sunny URL=%q，期望站点网页首页", spec.URL)
+	}
+	if spec.APIBase != "https://api.sunnypt.top" {
+		t.Fatalf("sunny APIBase=%q，期望 https://api.sunnypt.top", spec.APIBase)
 	}
 }
 
@@ -134,9 +140,14 @@ func TestSigninByAPIStatusFailsWhenStillUnsigned(t *testing.T) {
 }
 
 // TestSigninByAPIStatusRejectsTokenMissing 无凭据时应报「缺少签到令牌」而不是发请求。
+// （sunny 已改走 Flow 专用链路，这里用内联 spec 覆盖 TokenFromCredential 通用能力。）
 func TestSigninByAPIStatusRejectsTokenMissing(t *testing.T) {
-	spec, _ := signinSpecFor("sunny")
-	if _, err := buildSpecSigninAction(siteTarget{SiteCode: "sunny"}, spec); err == nil {
+	spec := signinTargetSpec{
+		URL:                 "https://api.example.test/check-in",
+		Method:              http.MethodPost,
+		TokenFromCredential: true,
+	}
+	if _, err := buildSpecSigninAction(siteTarget{SiteCode: "example"}, spec); err == nil {
 		t.Fatal("空凭据应报缺少签到令牌")
 	}
 }

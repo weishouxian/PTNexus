@@ -42,6 +42,9 @@ const (
 	signinSupportAttendance = "attendance" // 已配置签到页
 	signinSupportNone       = "none"       // 没有配置签到页
 
+	// 签到失败的日志状态（site_task_logs.status 的取值；其余为 success / skip）。
+	signinLogStatusFail = "fail"
+
 	// 当日签到状态（signin_status）。
 	signinStatusSigned   = "signed"
 	signinStatusUnsigned = "unsigned"
@@ -55,12 +58,19 @@ var (
 		"今天已经签", "今日已经签", "今天已签", "今日已签",
 		"已签到", "已经签到", "签到过了", "明天再来", "明日再来",
 		"签到已结束", "已完成签到",
+		// 好大：重复提交时接口回纯文本「请不要重复签到哦！」。
+		"请不要重复签到", "不要重复签到",
 	}
 	// signinActionKeywords 是签到按钮/链接的文案。
 	signinActionKeywords = []string{"签到", "打卡"}
 	// signinSuccessKeywords 是签到响应里的「成功」文案。
 	// 「获得」不列入：页面上到处都是它，会把失败页误判成功。
-	signinSuccessKeywords = []string{"签到成功", "签到完成", "签到奖励", "签到获得"}
+	signinSuccessKeywords = []string{
+		"签到成功", "签到完成", "签到奖励", "签到获得",
+		// 好大：接口签成后回纯文本「已连续签到 N 天，此次签到您获得了 M 魔力值奖励!」，
+		// 没有「签到成功/获得」这些通用词，只能认「此次签到您获得」。
+		"此次签到您获得", "此次签到你获得",
+	}
 )
 
 // signinAction 描述一次签到动作（GET 链接或 POST 表单）。
@@ -105,6 +115,10 @@ type SigninSnapshot struct {
 	Label      string `json:"label"`
 	CheckedAt  string `json:"checked_at"`
 	LastSignAt string `json:"last_sign_at"`
+	// BrowserRequired 表示该站签到撞上了 Cloudflare Turnstile 这类人机验证，
+	// 服务端签不了，必须由用户在真实浏览器里打开签到页完成（见 signin_browser.go）。
+	// 透传给前端后，签到列表会给这种站显示「去签到 / 复查」按钮而不是普通「签到」。
+	BrowserRequired bool `json:"browser_required"`
 }
 
 // signinLabel 把「能力 + 当日状态」翻成一句中文。
@@ -143,12 +157,13 @@ func signinSnapshotOf(state repository.SiteTaskState) SigninSnapshot {
 // signinSnapshotFromCap 由独立的签到能力表拼出前端快照。
 func signinSnapshotFromCap(cap repository.SiteSigninCap) SigninSnapshot {
 	return normalizeSigninSnapshot(SigninSnapshot{
-		Support:    strings.TrimSpace(cap.Support),
-		Status:     strings.TrimSpace(cap.Status),
-		Path:       strings.TrimSpace(cap.Path),
-		Message:    strings.TrimSpace(cap.Message),
-		CheckedAt:  strings.TrimSpace(cap.CheckedAt),
-		LastSignAt: strings.TrimSpace(cap.LastSignAt),
+		Support:         strings.TrimSpace(cap.Support),
+		Status:          strings.TrimSpace(cap.Status),
+		Path:            strings.TrimSpace(cap.Path),
+		Message:         strings.TrimSpace(cap.Message),
+		CheckedAt:       strings.TrimSpace(cap.CheckedAt),
+		LastSignAt:      strings.TrimSpace(cap.LastSignAt),
+		BrowserRequired: cap.BrowserRequired,
 	})
 }
 
@@ -224,6 +239,11 @@ func normalizeSigninSnapshot(snapshot SigninSnapshot) SigninSnapshot {
 	snapshot.Support = support
 	snapshot.Status = status
 	snapshot.Label = signinLabel(support, status)
+	// 撞 Turnstile 的站今天还没签时，标签换成「需浏览器代签」，
+	// 让前端签到列表一眼能看出这种站不能直接点签到、得走浏览器。
+	if snapshot.BrowserRequired && status != signinStatusSigned {
+		snapshot.Label = "需浏览器代签"
+	}
 	return snapshot
 }
 
@@ -791,6 +811,11 @@ func (s *Service) signinOnce(ctx context.Context, target siteTarget, base string
 		Path:    signinSpecPath(spec),
 		PageURL: spec.URL,
 	}
+	// 0) Sunny（sunnypt）：新版先 Cookie 换 /api/auth/session 的 accessToken，再调 API，
+	//    不能按静态 Method 直接发（AuthSession 当 Bearer 会 401），专用链路见 signin_sunny.go。
+	if strings.EqualFold(strings.TrimSpace(spec.Flow), "sunny") {
+		return s.signinSunny(ctx, target, spec)
+	}
 	// 1) 显式接口（AJAX / API）：直接提交，是否已签由响应判断。
 	if strings.TrimSpace(spec.Method) != "" {
 		action, err := buildSpecSigninAction(target, spec)
@@ -811,6 +836,16 @@ func (s *Service) signinOnce(ctx context.Context, target siteTarget, base string
 	if strings.TrimSpace(spec.SignURL) != "" {
 		return s.signinByPageSignature(ctx, target, spec)
 	}
+	// 1.6) 好学（hxpt）：签到只走 JSON API（/api/v1/attendance*），/checkin 只是 Next.js 前端页。
+	// 不需要先抓页面（抓了也只是骨架，多了 170KB 和一个失效时的误报入口），直接进专用链路。
+	if strings.EqualFold(strings.TrimSpace(spec.Flow), "hxpt") {
+		return s.signinHXPT(ctx, target, spec)
+	}
+	// 1.7) 猫站（pterclub）：首页按钮点击后 GET attendance-ajax.php 返回 JSON，
+	// 没有可提交的页面表单（抓首页只会得到「首页无签到入口」），直接进专用链路。
+	if strings.EqualFold(strings.TrimSpace(spec.Flow), "pterclub") {
+		return s.signinPterclub(ctx, target, spec)
+	}
 	// 2) 页面模式：先打开签到页，已签就直接跳过，否则按页面里的表单/链接提交。
 	page, err := fetchSigninPage(ctx, target, spec)
 	if err != nil {
@@ -818,6 +853,12 @@ func (s *Service) signinOnce(ctx context.Context, target siteTarget, base string
 		probe.Message = truncateRunes(err.Error(), 200)
 		s.saveSigninState(target, probe, "", "fail")
 		return "fail", err.Error()
+	}
+	// 2.3) 专用链路（spec.Flow 非空，如 HDSky 首页弹框签到）：页面不是签到表单本身，
+	// 走平台自带界面里点按钮才弹出来的接口，必须由各站自己的流程处理。
+	switch strings.ToLower(strings.TrimSpace(spec.Flow)) {
+	case "hdsky":
+		return s.signinHDSky(ctx, target, spec, strings.TrimSpace(spec.URL), page)
 	}
 	// 2.4) NexusPHP 老版插件签到（plugin_sign-in.php，皇后那套）先分流：
 	// 它返回 JSON、必须带 csrf_token、验证码仍是 imagehash/imagestring，

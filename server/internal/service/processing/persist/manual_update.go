@@ -82,6 +82,12 @@ func BuildManualUpdatedSeedRecord(input BuildManualUpdateInput) BuildManualUpdat
 	} else {
 		standardized["tags"] = []string{}
 	}
+	// HDR / HDR10 / HDR10+ / 杜比 只认 MediaInfo：手工回写不保留请求里带的同类标签，按媒体文本重新判定。
+	standardized["tags"] = processingtagging.ApplyMediaDerivedHDRTags(
+		parseStringArray(standardized["tags"]),
+		toStringAny(updated["mediainfo"], toStringAny(existing["mediainfo"], "")),
+		siteName,
+	)
 
 	titleComponents := parseAnyArray(updated["title_components"])
 	if len(titleComponents) == 0 {

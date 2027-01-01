@@ -315,10 +315,12 @@ func (d Downloader) fetchQBTorrentsByProxy() ([]TorrentSnapshot, int64, error) {
 		}
 
 		result = append(result, TorrentSnapshot{
-			Hash:        hash,
-			Name:        name,
-			SavePath:    strings.TrimSpace(toString(row["save_path"], "")),
-			ContentPath: strings.TrimSpace(toString(row["content_path"], "")),
+			Hash:     hash,
+			Name:     name,
+			SavePath: strings.TrimSpace(toString(row["save_path"], "")),
+			// content_path 不做 TrimSpace：下载器上的目录/文件名可能以空格结尾（例如「…-LuckWeb 」），
+			// 裁掉后拼出的真实路径会 stat 不到，回退到共享下载根就会扫错盘。
+			ContentPath: toString(row["content_path"], ""),
 			Size:        toInt64Any(row["size"]),
 			Progress:    progress,
 			State:       formatTorrentState(toString(row["state"], "")),
@@ -386,10 +388,12 @@ func (d Downloader) fetchQBTorrents() ([]TorrentSnapshot, int64, error) {
 		}
 
 		result = append(result, TorrentSnapshot{
-			Hash:        hash,
-			Name:        name,
-			SavePath:    strings.TrimSpace(toString(row["save_path"], "")),
-			ContentPath: strings.TrimSpace(toString(row["content_path"], "")),
+			Hash:     hash,
+			Name:     name,
+			SavePath: strings.TrimSpace(toString(row["save_path"], "")),
+			// content_path 不做 TrimSpace：下载器上的目录/文件名可能以空格结尾（例如「…-LuckWeb 」），
+			// 裁掉后拼出的真实路径会 stat 不到，回退到共享下载根就会扫错盘。
+			ContentPath: toString(row["content_path"], ""),
 			Size:        toInt64Any(row["size"]),
 			Progress:    progress,
 			State:       formatTorrentState(toString(row["state"], "")),

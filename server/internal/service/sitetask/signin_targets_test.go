@@ -140,16 +140,16 @@ func TestSigninSpecsForSpecialSites(t *testing.T) {
 		t.Fatal("好大是 Cookie 鉴权，不该走 JWT 分支")
 	}
 
-	// sunnypt：API + Bearer JWT，凭据字段里填的是 token。
+	// sunnypt：Cookie 换 session accessToken 的专用链路（Flow sunny），API 在 api.sunnypt.top。
 	sunny, ok := signinSpecFor("sunny")
 	if !ok {
 		t.Fatal("sunnypt（sunny）没配置签到入口")
 	}
-	if sunny.Method != http.MethodPost || !sunny.TokenFromCredential {
+	if sunny.Flow != "sunny" || sunny.APIBase != "https://api.sunnypt.top" {
 		t.Fatalf("sunnypt 配置不对: %+v", sunny)
 	}
-	if sunny.URL != "https://api.sunnypt.top/api/v1/attendance/check-in" {
-		t.Fatalf("sunnypt 签到地址不对: %q", sunny.URL)
+	if sunny.URL != "https://sunnypt.top/home" {
+		t.Fatalf("sunnypt 签到入口地址不对: %q", sunny.URL)
 	}
 }
 
