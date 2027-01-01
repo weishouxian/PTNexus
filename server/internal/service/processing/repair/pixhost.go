@@ -35,6 +35,8 @@ var (
 	rePixhostImageTag    = regexp.MustCompile(`(?is)<img[^>]+id=["']image["'][^>]*src=["']([^"']+)["']`)
 	rePixhostThumbSuffix = regexp.MustCompile(`_[^.]{1,3}\.(jpg|jpeg|png|gif|webp)$`)
 	rePixhostDirectURL   = regexp.MustCompile(`^https://img\d+\.pixhost\.(?:to|cc)/images/\d+/[^/]+\.(jpg|jpeg|png|gif|webp)$`)
+	rePixhostThumbHost    = regexp.MustCompile(`(?i)^t(\d+)\.pixhost\.(?:to|cc)$`)
+	rePixhostImgHost      = regexp.MustCompile(`(?i)^img\d+\.pixhost\.(?:to|cc)$`)
 )
 
 // posterTransferProxyPrefixes 仅用于剥离历史数据里已被代理包装的图片地址（还原成原图）。
@@ -669,6 +671,23 @@ func classifyPixhostUploadError(err error) string {
 	}
 }
 
+// pixhostDirectHostFromThumbURL 由缩略图/og:image 的主机（如 t3.pixhost.cc）或 imgN 直链推导图片直链主机（img3.pixhost.cc）。
+// Pixhost 会把上传落到不同镜像节点，直链必须与缩略图同节点；写死 img2 会 302 到 removed.png。
+func pixhostDirectHostFromThumbURL(raw string) string {
+	parsed, err := neturl.Parse(strings.TrimSpace(raw))
+	if err != nil || parsed == nil {
+		return ""
+	}
+	host := strings.ToLower(strings.TrimSpace(parsed.Host))
+	if rePixhostImgHost.MatchString(host) {
+		return host
+	}
+	if m := rePixhostThumbHost.FindStringSubmatch(host); len(m) == 2 {
+		return "img" + m[1] + ".pixhost.cc"
+	}
+	return ""
+}
+
 // ResolvePixhostImageURL 将 show_url 解析为可访问的直链 URL。
 func ResolvePixhostImageURL(showURL string) (string, error) {
 	return ResolvePixhostImageURLWithConfig(showURL, DefaultPixhostUploadConfig())
@@ -698,6 +717,9 @@ func ResolvePixhostImageURLWithConfig(showURL string, cfg PixhostUploadConfig) (
 			candidate := AbsolutizeURL(trimmed, strings.TrimSpace(match[1]))
 			if candidate == "" {
 				continue
+			}
+			if host := pixhostDirectHostFromThumbURL(candidate); host != "" {
+				cfg.DirectHost = host
 			}
 			if isPixhostShowOrThumbURL(candidate) {
 				candidate = PixhostShowToDirectURLWithConfig(candidate, cfg)
@@ -784,6 +806,12 @@ func NormalizePixhostDirectHostWithConfig(value string, cfg PixhostUploadConfig)
 		parsed.Scheme = "https"
 	}
 	host := strings.ToLower(strings.TrimSpace(parsed.Host))
+	if rePixhostImgHost.MatchString(host) && strings.Contains(parsed.Path, "/images/") {
+		// 已经是 imgN 直链：不同上传落在不同镜像节点（img1/img2/img3…），
+		// 强制改回配置里的默认 host 会 302 到 removed.png，因此保留原节点。
+		parsed.Scheme = "https"
+		return parsed.String()
+	}
 	if strings.HasPrefix(host, "img") && (strings.Contains(host, ".pixhost.to") || strings.Contains(host, ".pixhost.cc")) && strings.Contains(parsed.Path, "/images/") {
 		parsed.Host = cfg.DirectHost
 		parsed.Scheme = "https"
@@ -907,6 +935,9 @@ func IsImageURLReachable(target string) bool {
 		if resp, headErr := client.Do(headReq); headErr == nil {
 			ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
 			_ = resp.Body.Close()
+			if resp.Request != nil && resp.Request.URL != nil && strings.Contains(strings.ToLower(resp.Request.URL.String()), "/image/removed") {
+				return false
+			}
 			if resp.StatusCode >= 200 && resp.StatusCode < 400 && strings.HasPrefix(ct, "image/") {
 				return true
 			}
@@ -925,5 +956,8 @@ func IsImageURLReachable(target string) bool {
 	}
 	defer resp.Body.Close()
 	ct := strings.ToLower(strings.TrimSpace(resp.Header.Get("Content-Type")))
+	if resp.Request != nil && resp.Request.URL != nil && strings.Contains(strings.ToLower(resp.Request.URL.String()), "/image/removed") {
+		return false
+	}
 	return resp.StatusCode >= 200 && resp.StatusCode < 400 && strings.HasPrefix(ct, "image/")
 }

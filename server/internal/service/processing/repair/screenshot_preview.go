@@ -905,15 +905,17 @@ func mergeScreenshotPointCandidates(primary []float64, secondary []float64, limi
 func capturePreviewJPEGWithFFmpeg(ffmpegPath, videoPath string, second float64, outputPath string, isHDR bool) error {
 	candidates := buildToneMapFilterCandidates(isHDR, previewToneMapChainOptions)
 	_, output, err := runToneMapFilterAttempts(outputPath, candidates, func(candidate toneMapFilterCandidate) ([]byte, error) {
+		seekStart, seekRel := screenshotSeekWindow(second)
 		args := prependToneMapPreArgs(candidate, []string{
 			"-y",
 			"-v", "error",
-			"-ss", fmt.Sprintf("%.3f", second),
+			"-ss", fmt.Sprintf("%.3f", seekStart),
+			"-accurate_seek",
 			"-i", videoPath,
 			"-frames:v", "1",
 			"-an",
 			"-sn",
-			"-vf", candidate.Filter,
+			"-vf", fmt.Sprintf("select='gte(t,%.3f)',%s", seekRel, candidate.Filter),
 			"-q:v", "14",
 			outputPath,
 		})

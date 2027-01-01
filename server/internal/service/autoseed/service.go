@@ -424,7 +424,7 @@ func (s *Service) processRule(rule *repository.AutoSeedRule) {
 			skippedCount++
 			continue
 		}
-		skipChecking := false
+		skipChecking := true
 		siteSpeedLimit := s.repo.GetSiteSpeedLimit(rule.SourceSite)
 		options := downloaderclient.AddTorrentOptions{
 			Paused:          rule.AutoPause,
@@ -1293,7 +1293,7 @@ func (s *Service) pushFetchedItemToDownloader(item *repository.AutoSeedItem, fet
 // 失败场景：无。
 // 副作用：无。
 func newAutoSeedAddTorrentOptions(paused bool, tags []string, uploadLimitMBps int) downloaderclient.AddTorrentOptions {
-	skipChecking := false
+	skipChecking := true
 	return downloaderclient.AddTorrentOptions{
 		Paused:          paused,
 		Tags:            compactStrings(tags),
