@@ -117,9 +117,24 @@ func (s *MigrateService) submitBDInfoToProxy(
 		snapshotName = snapshot.Name
 		if strings.TrimSpace(contentPath) != "" {
 			logx.Infof(bdinfoTaskLogModule, "已解析下载器内容路径 task_id=%s hash=%s torrent_name=%s content_path=%s", taskID, launch.Hash, snapshotName, contentPath)
+		} else {
+			logx.Warnf(bdinfoTaskLogModule, "下载器种子快照缺少 content_path（代理未返回或字段为空），回退 save_path/torrent_name 拼接 task_id=%s hash=%s torrent_name=%s", taskID, launch.Hash, launch.TorrentName)
 		}
 	} else {
 		logx.Warnf(bdinfoTaskLogModule, "未找到下载器种子快照，按 save_path/torrent_name 拼接候选 task_id=%s hash=%s torrent_name=%s", taskID, launch.Hash, launch.TorrentName)
+	}
+
+	// 单个视频文件（.mkv/.mp4 等）不是原盘结构：直接失败并提示改走 MediaInfo，不再去代理碰运气。
+	if isNonDiscMediaContentPath(contentPath) {
+		errText := "BDInfo 任务启动失败：该种子是单文件视频（" + pathpkg.Base(contentPath) + "），不是蓝光原盘，无需 BDInfo，请改用「刷新媒体信息」抓取 MediaInfo"
+		logx.Warnf(bdinfoTaskLogModule, "非原盘内容跳过BDInfo task_id=%s seed_id=%s content_path=%s", taskID, seedID, contentPath)
+		_, _ = s.BDInfoCompleteCallback(map[string]any{
+			"task_id":       strings.TrimSpace(taskID),
+			"success":       false,
+			"bdinfo":        "",
+			"error_message": errText,
+		})
+		return
 	}
 
 	remoteCandidates := buildBDInfoProxyCandidates([]string{launch.SeedSavePath, mappedSavePath}, launch.TorrentName, contentPath)
@@ -213,8 +228,9 @@ func normalizeBDInfoCandidateKey(value string) string {
 
 // buildBDInfoRemoteCandidates 生成 BDInfo 本地回退候选路径（用于判断本机是否可访问）。
 // 参数/返回：savePath 为映射后的保存路径；torrentName 为种子名；contentPath 为真实内容路径（可为空）。
+// 说明：与代理候选同一口径，不追加裸 save_path（共享下载根会被当原盘目录扫，挑到别的种子的 ISO）。
 func buildBDInfoRemoteCandidates(savePath, torrentName, contentPath string) []string {
-	candidates := make([]string, 0, 3)
+	candidates := make([]string, 0, 2)
 	if trimmed := strings.TrimSpace(contentPath); trimmed != "" {
 		candidates = append(candidates, contentPath)
 	}
@@ -223,10 +239,29 @@ func buildBDInfoRemoteCandidates(savePath, torrentName, contentPath string) []st
 	if trimmedSavePath != "" && trimmedTorrentName != "" {
 		candidates = append(candidates, joinBDInfoProxyRemotePath(trimmedSavePath, trimmedTorrentName))
 	}
-	if trimmedSavePath != "" {
-		candidates = append(candidates, normalizeBDInfoProxyRemotePath(trimmedSavePath))
-	}
 	return candidates
+}
+
+// nonDiscMediaExtensions 列出「单文件视频」后缀：这类内容没有 BDMV/ISO 原盘结构，BDInfo 无从解析。
+var nonDiscMediaExtensions = []string{
+	".mkv", ".mp4", ".m4v", ".avi", ".mov", ".wmv", ".flv", ".webm", ".ts", ".m2ts", ".mpg", ".mpeg",
+}
+
+// isNonDiscMediaContentPath 判断下载器真实内容路径是否是单个视频文件（非原盘）。
+// 参数/返回：contentPath 为下载器 content_path；返回 true 表示单文件视频，不应启动 BDInfo。
+// 失败场景：空路径或没有后缀时返回 false（交给代理端校验兜底）。
+// 副作用：无。
+func isNonDiscMediaContentPath(contentPath string) bool {
+	ext := strings.ToLower(pathpkg.Ext(strings.TrimSpace(contentPath)))
+	if ext == "" {
+		return false
+	}
+	for _, candidate := range nonDiscMediaExtensions {
+		if ext == candidate {
+			return true
+		}
+	}
+	return false
 }
 
 func joinBDInfoProxyRemotePath(base, name string) string {

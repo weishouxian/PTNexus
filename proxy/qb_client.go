@@ -450,12 +450,14 @@ func fetchQBTorrentsByMainData(client *qbHTTPClient, downloaderID string) ([]Nor
 		}
 
 		normalizedList = append(normalizedList, NormalizedTorrent{
-			Hash:         hash,
-			Name:         name,
-			Size:         toInt64Any(row["size"]),
-			Progress:     toFloat64Any(row["progress"]),
-			State:        toStringAny(row["state"], ""),
-			SavePath:     strings.TrimSpace(toStringAny(row["save_path"], "")),
+			Hash:     hash,
+			Name:     name,
+			Size:     toInt64Any(row["size"]),
+			Progress: toFloat64Any(row["progress"]),
+			State:    toStringAny(row["state"], ""),
+			SavePath: strings.TrimSpace(toStringAny(row["save_path"], "")),
+			// content_path 不做 TrimSpace：目录名可能以空格结尾，控制端要拿它原样拼真实路径。
+			ContentPath:  toStringAny(row["content_path"], ""),
 			Trackers:     trackers,
 			Uploaded:     toInt64Any(row["uploaded"]),
 			Downloaded:   toInt64Any(row["downloaded"]),
@@ -487,6 +489,7 @@ func fetchQBTorrentsByInfo(client *qbHTTPClient, downloaderID string) ([]Normali
 			Progress:     torrent.Progress,
 			State:        torrent.State,
 			SavePath:     torrent.SavePath,
+			ContentPath:  torrent.ContentPath,
 			Uploaded:     torrent.Uploaded,
 			Downloaded:   torrent.Downloaded,
 			Ratio:        torrent.Ratio,
@@ -709,6 +712,7 @@ func allTorrentsHandler(w http.ResponseWriter, r *http.Request) {
 				Progress:     item.Progress,
 				State:        item.State,
 				SavePath:     item.SavePath,
+				ContentPath:  item.ContentPath,
 				Comment:      item.Comment,
 				Trackers:     item.Trackers,
 				Uploaded:     item.Uploaded,

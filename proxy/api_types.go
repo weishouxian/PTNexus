@@ -18,12 +18,15 @@ type DownloaderConfig struct {
 }
 
 type NormalizedTorrent struct {
-	Hash         string
-	Name         string
-	Size         int64
-	Progress     float64
-	State        string
-	SavePath     string
+	Hash     string
+	Name     string
+	Size     int64
+	Progress float64
+	State    string
+	SavePath string
+	// ContentPath 是下载器上的真实内容路径（单文件=文件绝对路径，多文件=目录绝对路径）。
+	// 原样保留首尾空格：qB 上目录名可能以空格结尾（如「…-LuckWeb 」），裁掉后控制端拼出的路径 stat 不到。
+	ContentPath  string
 	Comment      string
 	Trackers     []map[string]string
 	Uploaded     int64
@@ -39,6 +42,7 @@ type NormalizedInfo struct {
 	Progress     float64             `json:"progress"`
 	State        string              `json:"state"`
 	SavePath     string              `json:"save_path"`
+	ContentPath  string              `json:"content_path,omitempty"`
 	Comment      string              `json:"comment,omitempty"`
 	Trackers     []map[string]string `json:"trackers"`
 	Uploaded     int64               `json:"uploaded"`
@@ -242,15 +246,16 @@ type subtitleInspectionResult struct {
 }
 
 type QBTorrentInfo struct {
-	Hash       string  `json:"hash"`
-	Name       string  `json:"name"`
-	Size       int64   `json:"size"`
-	Progress   float64 `json:"progress"`
-	State      string  `json:"state"`
-	SavePath   string  `json:"save_path"`
-	Uploaded   int64   `json:"uploaded"`
-	Downloaded int64   `json:"downloaded"`
-	Ratio      float64 `json:"ratio"`
+	Hash        string  `json:"hash"`
+	Name        string  `json:"name"`
+	Size        int64   `json:"size"`
+	Progress    float64 `json:"progress"`
+	State       string  `json:"state"`
+	SavePath    string  `json:"save_path"`
+	ContentPath string  `json:"content_path"`
+	Uploaded    int64   `json:"uploaded"`
+	Downloaded  int64   `json:"downloaded"`
+	Ratio       float64 `json:"ratio"`
 }
 
 // gzipMinSize 以下的小响应不值得压缩（头部开销比压缩收益大）。

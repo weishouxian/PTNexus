@@ -255,6 +255,11 @@ wget -O - https://github.com/weishouxian/PTNexus/releases/latest/download/instal
 
 # 更新日志
 
+### v4.0.30（2027.01.01）
+
+- 修复：盒子代理 `/api/torrents/all` 未返回 `content_path` —— 补上 sync/maindata 与 torrents/info 两条抓取链路的 content_path 映射（不裁剪首尾空格），控制端现在能拿到下载器上的真实文件/目录路径，不再退回 save_path+种子名拼路径
+- 修复：BDInfo 任务遇到单文件视频（mkv/mp4/ts 等）直接失败并提示改用「刷新媒体信息」，不再把普通文件当原盘提交给代理；本地回退候选同步去掉裸 save_path 兜底
+
 ### v4.0.29（2027.01.01）
 
 - 新增：多站点每日签到适配与专用链路 —— 躺平（tangpt）、三月传媒（march）、猫站（pterclub）、好学（hxpt）、晴天（sunny）、天空（hdsky 首页弹框签名/验证码）、好大（hdarea 纯文本文案）、海棠（htpt）、蝶粉（discfan 繁体）、屌丝（dstudio）等；签到页解析改为按可见正文判定，补全繁体关键词；自动任务页对撞人机验证的站点显示「需浏览器代签」，提供「去签到 / 复查」入口；取消 YemaPT、猪猪、52pt、我堡、自由农场的签到

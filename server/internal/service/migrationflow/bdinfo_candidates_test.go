@@ -51,3 +51,32 @@ func TestBuildBDInfoRemoteCandidatesKeepsContentPathRaw(t *testing.T) {
 		t.Fatal("unexpected blank content path")
 	}
 }
+
+func TestIsNonDiscMediaContentPath(t *testing.T) {
+	cases := map[string]bool{
+		"/downloads/Ghosts -LuckWeb /Ghosts -LuckWeb.mkv": true,
+		"/downloads/Movie.2024.mp4":                       true,
+		"/downloads/Movie.2024.MP4":                       true,
+		"/downloads/Movie.2024.iso":                       false,
+		"/downloads/Movie.2024":                           false,
+		"/downloads/Movie 2024/BDMV":                      false,
+		"":                                                false,
+	}
+	for input, want := range cases {
+		if got := isNonDiscMediaContentPath(input); got != want {
+			t.Fatalf("isNonDiscMediaContentPath(%q) = %v, want %v", input, got, want)
+		}
+	}
+}
+
+func TestBuildBDInfoRemoteCandidatesDropsBareSavePath(t *testing.T) {
+	got := buildBDInfoRemoteCandidates("/downloads", "Ghosts -LuckWeb", "")
+	for _, c := range got {
+		if c == "/downloads" {
+			t.Fatalf("裸 save_path 不能进入本地候选: %v", got)
+		}
+	}
+	if len(got) != 1 || got[0] != "/downloads/Ghosts -LuckWeb" {
+		t.Fatalf("local candidates = %v", got)
+	}
+}

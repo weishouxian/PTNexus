@@ -204,3 +204,48 @@ func TestTrackerCacheTTLIsJittered(t *testing.T) {
 		t.Fatalf("抖动没有产生差异，所有 key 都是同一个 TTL")
 	}
 }
+
+// content_path 必须从 maindata / torrents/info 一路透传到 /api/torrents/all，
+// 且保留目录名尾随空格：控制端拿它当 BDInfo/MediaInfo 的真实路径，缺字段就会退化成 save_path+name 拼错路径。
+func TestFetchQBTorrentsKeepsContentPath(t *testing.T) {
+	contentPath := "/downloads/Ghosts -LuckWeb /Ghosts -LuckWeb.mkv"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v2/sync/maindata":
+			_, _ = w.Write([]byte(`{"rid":1,"torrents":{"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa":{"name":"Ghosts -LuckWeb","save_path":"/downloads","content_path":"` + contentPath + `","progress":1,"state":"stalledUP","size":100}}}`))
+		case "/api/v2/torrents/info":
+			_, _ = w.Write([]byte(`[{"hash":"bbbb","name":"Ghosts -LuckWeb","save_path":"/downloads","content_path":"` + contentPath + `","progress":1,"state":"stalledUP","size":100}]`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client, err := newQBHTTPClient(server.URL)
+	if err != nil {
+		t.Fatalf("newQBHTTPClient: %v", err)
+	}
+	maindataItems, err := fetchQBTorrentsByMainData(client, "dl-1")
+	if err != nil {
+		t.Fatalf("fetchQBTorrentsByMainData: %v", err)
+	}
+	if len(maindataItems) != 1 || maindataItems[0].ContentPath != contentPath {
+		t.Fatalf("maindata ContentPath = %+v, want %q", maindataItems, contentPath)
+	}
+	infoItems, err := fetchQBTorrentsByInfo(client, "dl-1")
+	if err != nil {
+		t.Fatalf("fetchQBTorrentsByInfo: %v", err)
+	}
+	if len(infoItems) != 1 || infoItems[0].ContentPath != contentPath {
+		t.Fatalf("torrents/info ContentPath = %+v, want %q", infoItems, contentPath)
+	}
+
+	// 响应 JSON 里字段名必须是 content_path，控制端按这个 key 读。
+	body, err := json.Marshal(NormalizedInfo{Hash: "h", Name: "n", SavePath: "/downloads", ContentPath: contentPath})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	if !strings.Contains(string(body), `"content_path":"`+contentPath+`"`) {
+		t.Fatalf("响应缺少 content_path: %s", body)
+	}
+}
